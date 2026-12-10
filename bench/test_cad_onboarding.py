@@ -3,12 +3,17 @@ from __future__ import annotations
 
 import math
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
-from .cad_onboarding import build_cad_orb_bank, load_textured_ply, render_spherical_cad_views
+from .cad_onboarding import (
+    build_cad_orb_bank, cad_bank_cache_key, load_cad_onboarding_cache,
+    load_or_build_cad_banks, load_textured_ply, render_spherical_cad_views,
+)
 from .relocalizer import MultiViewRelocalizer
 from .test_offline_evidence import box_mesh
 
@@ -210,6 +215,83 @@ end_header
         pts, desc = build_cad_orb_bank(out, verts, faces)
         self.assertEqual((pts.shape, pts.dtype), ((0, 3), np.float64))
         self.assertEqual((desc.shape, desc.dtype), ((0, 32), np.uint8))
+
+    def test_cad_bank_disk_cache_roundtrip_speed_and_corruption_recovery(self):
+        # Substitute only the GPU renderer so cache I/O and actual feature lifting
+        # can be tested and timed on machines without a GL context.
+        verts = np.zeros((520, 3), np.float32)
+        verts[:4, :2] = [(-.5, -.5), (.5, -.5), (.5, .5), (-.5, .5)]
+        uvs = np.zeros((len(verts), 2), np.float32)
+        faces = np.array([[0, 1, 2], [0, 2, 3]], np.int32)
+        texture = np.random.default_rng(42).integers(0, 256, (256, 256, 3), dtype=np.uint8)
+        settings = dict(n_views=6, view_size=256, max_view_features=400, max_orb_features=600)
+
+        def render(_verts, _uvs, _faces, rgb, *, n_views, size):
+            K = np.array([[200., 0., size / 2], [0., 200., size / 2], [0., 0., 1.]])
+            poses = [np.eye(4) for _ in range(n_views)]
+            for i, pose in enumerate(poses):
+                pose[:3, 3] = [.01 * i, 0., .65]
+            grays = [np.roll(rgb[..., 0], 3 * i, axis=1) for i in range(n_views)]
+            grays[1] = np.zeros_like(grays[1])  # A skipped view must not misalign saved metadata.
+            return dict(grays=grays, Ks=[K.copy() for _ in poses], poses=poses,
+                        masks=[np.ones((size, size), dtype=bool)] * n_views,
+                        view_ids=[f'cad_{i:02d}' for i in range(n_views)])
+
+        args = verts, uvs, faces, texture
+        with tempfile.TemporaryDirectory() as directory, patch(
+            'bench.cad_onboarding.render_spherical_cad_views', side_effect=render,
+        ) as renderer:
+            cache_dir = Path(directory)
+            path = cache_dir / f'{cad_bank_cache_key(*args, **settings)}.npz'
+            start = time.perf_counter()
+            cold, cold_pts, cold_desc, hit = load_or_build_cad_banks(*args, **settings, cache_dir=cache_dir)
+            cold_ms = (time.perf_counter() - start) * 1000
+            self.assertIs(hit, False)
+            renderer.assert_called_once()
+            self.assertEqual(list(cache_dir.iterdir()), [path])
+            self.assertGreater(len(cold_pts), 0)
+            self.assertEqual(len(cold.views), settings['n_views'] - 1)
+            self.assertEqual(len(cold.model), 512)
+
+            start = time.perf_counter()
+            warm, warm_pts, warm_desc, hit = load_or_build_cad_banks(*args, **settings, cache_dir=cache_dir)
+            warm_ms = (time.perf_counter() - start) * 1000
+            print(f'\nCAD bank fixture timing: cold={cold_ms:.3f} ms, warm={warm_ms:.3f} ms', flush=True)
+            self.assertIs(hit, True)
+            self.assertLess(warm_ms, 200)
+            renderer.assert_called_once()
+            np.testing.assert_array_equal(warm_pts, cold_pts)
+            np.testing.assert_array_equal(warm_desc, cold_desc)
+            np.testing.assert_array_equal(warm.model, cold.model)
+            self.assertEqual(warm.max_view_features, settings['max_view_features'])
+            self.assertEqual(warm.max_query_features, cold.max_query_features)
+            self.assertEqual(len(warm.views), len(cold.views))
+            for loaded, built in zip(warm.views, cold.views):
+                self.assertEqual(loaded.view_id, built.view_id)
+                self.assertEqual(loaded.image_size, built.image_size)
+                for name in ('points_3d', 'descriptors', 'pose', 'K', 'camera_dir'):
+                    np.testing.assert_array_equal(getattr(loaded, name), getattr(built, name))
+
+            tuned, _, _, hit = load_or_build_cad_banks(*args, **settings, cache_dir=directory,
+                                                       max_query_features=700)
+            self.assertIs(hit, True)
+            self.assertEqual(tuned.max_query_features, 700)
+            renderer.assert_called_once()
+
+            changed = texture.copy()
+            changed[0, 0, 0] ^= 1
+            alternate = (*args[:3], changed)
+            self.assertNotEqual(cad_bank_cache_key(*alternate, **settings), path.stem)
+            self.assertIs(load_or_build_cad_banks(*alternate, **settings, cache_dir=cache_dir)[3], False)
+            self.assertEqual(renderer.call_count, 2)
+            self.assertEqual(len(list(cache_dir.glob('*.npz'))), 2)
+
+            path.write_bytes(b'not an npz')
+            self.assertIsNone(load_cad_onboarding_cache(path, verts.astype(np.float64), faces))
+            self.assertIs(load_or_build_cad_banks(*args, **settings, cache_dir=cache_dir)[3], False)
+            self.assertEqual(renderer.call_count, 3)
+            self.assertIs(load_or_build_cad_banks(*args, **settings, cache_dir=cache_dir)[3], True)
+            self.assertEqual(renderer.call_count, 3)
 
 
 if __name__ == "__main__":

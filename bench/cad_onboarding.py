@@ -6,13 +6,36 @@ re-acquire on real video with ZERO real onboarding images and ZERO GT poses.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+import hashlib
 import math
+import os
 from pathlib import Path
+import tempfile
 from typing import Any
 
 import cv2
 import numpy as np
 from PIL import Image
+
+from .relocalizer import MultiViewRelocalizer, ReferenceView
+
+
+DEFAULT_CAD_BANK_CACHE = Path(".cache/cad-banks")
+_CAD_BANK_SCHEMA = "cad-bank-v1"
+
+
+@dataclass
+class _CADReferenceView(ReferenceView):
+    pose: np.ndarray
+    K: np.ndarray
+    image_size: tuple[int, int]  # (width, height)
+
+
+class _CADRelocalizer(MultiViewRelocalizer):
+    def __init__(self, views, model_positions, *, bank_max_view_features, **kwargs):
+        super().__init__(views, model_positions, **kwargs)
+        self.max_view_features = int(bank_max_view_features)
 
 
 def load_textured_ply(path: Path | str, *, scale: float = 0.001,
@@ -338,3 +361,147 @@ def build_cad_orb_bank(
     pts = np.concatenate(pts_all, axis=0)
     desc = np.concatenate(desc_all, axis=0)
     return compact_bank(pts, desc, maximum=int(max_features))
+
+
+def cad_bank_cache_key(verts, uvs, faces, texture_rgb, *, n_views, view_size,
+                       max_view_features, max_orb_features) -> str:
+    """Hash canonical mesh/texture bytes and bank-building parameters."""
+    if isinstance(texture_rgb, Image.Image):
+        texture_rgb = texture_rgb.convert('RGB')
+    digest = hashlib.sha256(_CAD_BANK_SCHEMA.encode('ascii'))
+    settings = tuple(map(int, (n_views, view_size, max_view_features, max_orb_features)))
+    digest.update(str(settings).encode('ascii'))
+    for value, dtype in ((verts, '<f4'), (uvs, '<f4'), (faces, '<i4'), (texture_rgb, 'u1')):
+        arr = np.ascontiguousarray(value, dtype=dtype)
+        digest.update(str(arr.shape).encode('ascii'))
+        digest.update(arr)
+    return digest.hexdigest()[:24]
+
+
+def save_cad_onboarding_cache(path: Path, reloc: MultiViewRelocalizer,
+                              orb_pts: np.ndarray, orb_desc: np.ndarray) -> None:
+    """Atomically save the feature banks from CAD onboarding, without rendered images."""
+    if not isinstance(reloc, _CADRelocalizer):
+        raise ValueError('CAD cache requires a relocalizer with CAD view metadata')
+    views = reloc.views
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, suffix='.tmp', delete=False) as stream:
+            temporary = Path(stream.name)
+            np.savez_compressed(
+                stream, schema_version=_CAD_BANK_SCHEMA,
+                orb_pts=np.asarray(orb_pts, dtype=np.float64),
+                orb_desc=np.asarray(orb_desc, dtype=np.uint8),
+                view_ids=np.asarray([view.view_id for view in views], dtype='U'),
+                poses=np.asarray([view.pose for view in views], dtype=np.float64),
+                Ks=np.asarray([view.K for view in views], dtype=np.float64),
+                image_sizes=np.asarray([view.image_size for view in views], dtype=np.int64),
+                camera_dirs=np.asarray([view.camera_dir for view in views], dtype=np.float64),
+                offsets=np.cumsum([0, *(len(view.points_3d) for view in views)], dtype=np.int64),
+                points_3d=np.concatenate([view.points_3d for view in views]).astype(np.float64, copy=False),
+                descriptors=np.concatenate([view.descriptors for view in views]).astype(np.float32, copy=False),
+                max_view_features=np.int64(reloc.max_view_features),
+                max_query_features=np.int64(reloc.max_query_features),
+            )
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def load_cad_onboarding_cache(path: Path, verts64: np.ndarray,
+                              faces: np.ndarray) -> tuple[MultiViewRelocalizer, np.ndarray, np.ndarray] | None:
+    """Load validated banks without rendering; any unreadable entry is a miss."""
+    try:
+        with Path(path).open('rb') as stream, np.load(stream, allow_pickle=False) as cache:
+            schema = cache['schema_version']
+            if schema.shape != () or schema.item() != _CAD_BANK_SCHEMA:
+                return None
+            view_ids = cache['view_ids']
+            if view_ids.ndim != 1 or view_ids.dtype.kind != 'U' or not len(view_ids):
+                return None
+            if len(set(view_ids)) != len(view_ids) or '' in view_ids:
+                return None
+
+            def read(name, dtype, *shape):
+                arr = cache[name]
+                if (arr.dtype != dtype or arr.ndim != len(shape)
+                        or any(want is not None and size != want for size, want in zip(arr.shape, shape))
+                        or (arr.dtype.kind == 'f' and not np.isfinite(arr).all())):
+                    raise ValueError(f'Invalid CAD cache array: {name}')
+                return arr
+
+            n = len(view_ids)
+            offsets = read('offsets', np.int64, n + 1)
+            if offsets[0] != 0 or (offsets < 0).any() or (np.diff(offsets) < 4).any():
+                return None
+            points = read('points_3d', np.float64, offsets[-1], 3)
+            descriptors = read('descriptors', np.float32, len(points), 128)
+            orb_pts = read('orb_pts', np.float64, None, 3)
+            orb_desc = read('orb_desc', np.uint8, len(orb_pts), 32)
+            poses = read('poses', np.float64, n, 4, 4)
+            Ks = read('Ks', np.float64, n, 3, 3)
+            image_sizes = read('image_sizes', np.int64, n, 2)
+            if (image_sizes <= 0).any():
+                return None
+            camera_dirs = read('camera_dirs', np.float64, n, 3)
+            max_view_features = read('max_view_features', np.int64).item()
+            max_query_features = read('max_query_features', np.int64).item()
+
+        views = []
+        for i, view_id in enumerate(view_ids):
+            rows = slice(offsets[i], offsets[i + 1])
+            views.append(_CADReferenceView(str(view_id), points[rows], descriptors[rows], camera_dirs[i],
+                                           poses[i], Ks[i], tuple(map(int, image_sizes[i]))))
+        # Match from_posed_images' 512-vertex sample. Faces are only needed when lifting features.
+        model = np.asarray(verts64, dtype=np.float64)
+        if len(model) > 512:
+            model = model[np.linspace(0, len(model) - 1, 512, dtype=int)]
+        return _CADRelocalizer(views, model, bank_max_view_features=max_view_features,
+                              max_query_features=max_query_features), orb_pts, orb_desc
+    except Exception:
+        # Invalid/truncated archives can fail in ZIP decompression or array decoding.
+        return None
+
+
+def load_or_build_cad_banks(
+    verts, uvs, faces, texture_rgb, *, n_views=48, view_size=640, max_view_features=900,
+    max_orb_features=3000, max_query_features=2000,
+    cache_dir: Path | str | None = DEFAULT_CAD_BANK_CACHE,
+) -> tuple[MultiViewRelocalizer, np.ndarray, np.ndarray, bool]:
+    """Return the CAD relocalizer, ORB bank, and whether disk avoided feature extraction."""
+    # Lift points from the same canonical geometry that the renderer and key see.
+    verts = np.ascontiguousarray(verts, dtype=np.float32)
+    faces = np.ascontiguousarray(faces, dtype=np.int32)
+    max_query_features = int(max_query_features)
+    path = None
+    if cache_dir is not None:
+        key = cad_bank_cache_key(verts, uvs, faces, texture_rgb, n_views=n_views, view_size=view_size,
+                                 max_view_features=max_view_features, max_orb_features=max_orb_features)
+        path = Path(cache_dir) / f'{key}.npz'
+        cached = load_cad_onboarding_cache(path, verts, faces)
+        if cached is not None:
+            reloc, orb_pts, orb_desc = cached
+            reloc.max_query_features = max_query_features  # Query budget does not affect the banks.
+            return reloc, orb_pts, orb_desc, True
+
+    rendered = render_spherical_cad_views(verts, uvs, faces, texture_rgb, n_views=int(n_views), size=int(view_size))
+    reloc = _CADRelocalizer.from_posed_images(
+        rendered['grays'], rendered['poses'], rendered['Ks'], verts, faces,
+        masks=rendered['masks'], view_ids=rendered['view_ids'],
+        max_view_features=int(max_view_features), bank_max_view_features=max_view_features,
+        max_query_features=max_query_features,
+    )
+    metadata = {vid: (pose, K, (gray.shape[1], gray.shape[0])) for vid, pose, K, gray in
+                zip(rendered['view_ids'], rendered['poses'], rendered['Ks'], rendered['grays'])}
+    reloc.views = [_CADReferenceView(view.view_id, view.points_3d, view.descriptors, view.camera_dir,
+                                     *metadata[view.view_id]) for view in reloc.views]
+    orb_pts, orb_desc = build_cad_orb_bank(rendered, verts, faces, max_features=int(max_orb_features))
+    if path is not None:
+        try:
+            save_cad_onboarding_cache(path, reloc, orb_pts, orb_desc)
+        except OSError:
+            pass  # A read-only or temporarily unavailable cache must not prevent onboarding.
+    return reloc, orb_pts, orb_desc, False
