@@ -5,6 +5,7 @@ import math
 import threading
 import time
 import unittest
+from dataclasses import replace
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -202,6 +203,80 @@ class RelocalizerTests(unittest.TestCase):
 
     def test_async_strided_catchup_reduces_hops_and_tracks_current_frame(self):
         self._check_delayed_worker_catchup(8, (None,), expected_hops=4)
+
+    def test_async_lk_bridge_recovers_pose_across_camera_motion_delay(self):
+        K = np.array([[520., 0., 240.], [0., 520., 180.], [0., 0., 1.]])
+        verts, faces = box_mesh()
+        poses = [rigid(rot_y(28. + 1.4 * i) @ rot_x(21.), [-.022 + .004*i, .001*i, .42])
+                 for i in range(12)]
+        frames = [render_box(verts, faces, K, p, 480, 360)[0] for p in poses]
+        reloc = MultiViewRelocalizer.from_posed_images(frames[:1], poses[:1], [K], verts, faces)
+        source = reloc.relocalize(frames[0], K)
+        self.assertTrue(source.success, source.reason)
+        truth = poses[10]
+        expected, _ = PredictiveRigidTracker._project(verts, K, (truth[:3, :3], truth[:3, 3]))
+        old, _ = PredictiveRigidTracker._project(verts, K, (source.rotation, source.translation))
+        self.assertGreater(np.mean(np.linalg.norm(expected-old, axis=1)), 40.)
+        # A box textured on opposite faces has the SAME silhouette after a half turn.
+        # Merely ray-lifting fresh corners onto this corrupted pose would validate the wrong face.
+        flip = rot_z(180.)
+        corrupt = replace(source, rotation=source.rotation @ flip)
+        winner = source.hypotheses[0]
+        twin = replace(winner, rotation=winner.rotation @ flip, points_3d=winner.points_3d @ flip)
+        # A wrong face can even carry internally consistent image/anchor pairs. When only
+        # a thin strip of depth supports the delayed tilt, a lone hypothesis must not lock.
+        strip = winner.points_3d[:, 2] < verts[:, 2].min() + .005
+        weak = replace(corrupt, points_3d=twin.points_3d[strip], pixels=twin.pixels[strip],
+                       inliers=int(strip.sum()), hypotheses=[twin])
+        ambiguous = replace(source, success=False, ambiguous=True, rotation=None, translation=None,
+                            hypotheses=[winner, twin])
+        for case, job in [('valid', source), ('corrupt', corrupt), ('evicted', source),
+                          ('weak', weak), ('masked', source), ('resolved', ambiguous), ('tie', ambiguous)]:
+            with self.subTest(case=case):
+                # Inject only worker latency and (for an ambiguous source) the appearance oracle;
+                # correspondence extraction, optical flow, PnP and the live handoff are real.
+                appearance = Mock()
+                appearance.score_pose.side_effect = lambda rgb, k, R, t: (
+                    .8 if case == 'tie' or R[0, 0] > 0 else .2, 0., 0.)
+                for hyp in ambiguous.hypotheses:
+                    hyp.appearance_score = None
+                runner = Mock()
+                runner.submit.side_effect = lambda fid, *a, **kw: fid == 0
+                runner.poll.side_effect = lambda *, current_frame_id, **kw: (0, job) if current_frame_id == 10 else None
+                fast = PredictiveRigidTracker([], [], verts)
+                with HybridRelocalizingTracker(fast, reloc, verts, faces, async_mode=True,
+                                               max_catchup_frames=10 if case == 'evicted' else 24,
+                                               appearance_scorer=appearance) as hybrid:
+                    hybrid._async_runner = runner
+                    for i in range(10):
+                        mask = np.ones(frames[i].shape[:2], bool) if case == 'masked' and i == 8 else None
+                        self.assertEqual(hybrid.update(frames[i], K, i, exclude_mask=mask).state, 'lost')
+                    result = hybrid.update(frames[10], K, 10)
+                    if case in ('corrupt', 'evicted', 'masked', 'weak', 'tie'):
+                        self.assertEqual(result.state, 'lost')
+                        self.assertIsNone(result.rotation)
+                        self.assertIsNone(hybrid.fast.previous_gray)
+                        continue
+                    self.assertEqual(result.state, 'tracking')
+                    self.assertEqual(result.statistics['asyncCatchupMethod'], 'lk_bridge')
+                    self.assertEqual(result.statistics['asyncCatchupHops'], 10)
+                    self.assertGreaterEqual(result.statistics['flowInliers'], 12)
+                    self.assertEqual(result.frame_id, 10)
+                    self.assertEqual(hybrid.fast._verified_frame_id, 10)
+                    np.testing.assert_array_equal(hybrid.fast.previous_gray, cv2.cvtColor(frames[10], cv2.COLOR_RGB2GRAY))
+                    measured, _ = fast._project(verts, K, (result.rotation, result.translation))
+                    # Reference: the camera pose used to render frame 10, NOT the worker's frame 0.
+                    self.assertLess(float(np.mean(np.linalg.norm(measured-expected, axis=1))), 3.)
+                    angle = np.arccos(np.clip((np.trace(result.rotation @ truth[:3, :3].T)-1.)/2., -1., 1.))
+                    self.assertLess(np.degrees(angle), 3.)
+                    self.assertEqual(hybrid.update(frames[11], K, 11).statistics['poseSource'], 'tracked')
+                    if case == 'resolved':
+                        self.assertTrue(any(c.args[0] is frames[10] for c in appearance.score_pose.call_args_list))
+                    hybrid.reset()
+                    self.assertFalse(hybrid._frame_ring)
+                    self.assertIsNone(hybrid.fast.previous_gray)
+                    runner.invalidate.assert_called_once()
+                self.assertFalse(hybrid._frame_ring)
 
     def _check_delayed_worker_catchup(self, lag, blackout_frames, *, expected_hops=None):
         K = np.array([[500., 0., 240.], [0., 500., 180.], [0., 0., 1.]])

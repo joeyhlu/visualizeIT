@@ -24,9 +24,9 @@ from typing import Any
 
 import numpy as np
 
-from .fast_tracker import PredictiveRigidTracker, _unmasked_pixels
+from .fast_tracker import PredictiveRigidTracker, _spatial_grid_subsample, _unmasked_pixels
 from .motion_model import _project_so3, make_pose
-from .tracker import TrackingResult, _support_nonplanarity
+from .tracker import RigidTracker, TrackingResult, _support_nonplanarity
 from .vision import cv2
 
 
@@ -759,8 +759,9 @@ class HybridRelocalizingTracker:
         twin_audit_interval: int = 0,
         async_mode: bool = False,
         async_submit_interval: int = 3,
-        async_max_age_frames: int = 16,
+        async_max_age_frames: int = 24,
         async_catchup_stride: int = 2,
+        max_catchup_frames: int | None = None,
         appearance_scorer: Any | None = None,
         replenish_tracks_below: int = 65,
         replenish_min_inliers: int = 24,
@@ -802,11 +803,30 @@ class HybridRelocalizingTracker:
         self._async_runner: AsyncRelocalizerRunner | None = None
         self._last_submit: int | None = None
         self._last_async_blackout: int | None = None
-        self._async_input = None   # source RGB + prior for the single outstanding check
-        ring_size = max(24, self.async_max_age_frames + 2)
+        self._async_input = None   # source RGB/prior and latest RGB for a possible twin check
+        ring_size = (max(24, self.async_max_age_frames + 1) if max_catchup_frames is None
+                     else max(1, int(max_catchup_frames)))
         self._frame_ring: deque[tuple[int, np.ndarray, np.ndarray, np.ndarray | None]] = deque(maxlen=ring_size)
         self._timestamps = deque(maxlen=ring_size)
         self._closed = False
+
+    def reset(self):
+        """Forget the stream (including outstanding work), retaining the frozen CAD bank."""
+        if self._closed:
+            raise RuntimeError('Hybrid tracker is closed')
+        if self._async_runner is not None:
+            self._async_runner.invalidate()
+        self.fast.reset_temporal()
+        self.fast._last_frame_id = self.fast._last_timestamp_s = self.fast._last_timestamp_frame_id = None
+        self._frame_ring.clear()
+        self._timestamps.clear()
+        self._async_input = self._last_async_blackout = self._last_submit = None
+        self._last_frame_id = self._last_pose_frame_id = self._last_pose_time_s = self._last_pose = None
+        self._step_count = self._last_pose_step = self._lock_support = self._replenish_without_anchor = 0
+        self._last_reloc_iter = -999
+        self._twin_tracks.clear()
+        self._challenger = None
+        self._had_symmetry_competitor = False
 
     def close(self):
         if self._async_runner is not None:
@@ -822,7 +842,7 @@ class HybridRelocalizingTracker:
     def __exit__(self, *_):
         self.close()
 
-    def _vote_twins(self, rel, frame_id, rgb, K):
+    def _vote_twins(self, rel, frame_id, rgb, K, *, appearance_only=False):
         hyps = rel.hypotheses[:2]
         _score_candidates(hyps, rgb, K, self.appearance_scorer)
         tracks = []
@@ -839,7 +859,8 @@ class HybridRelocalizingTracker:
             tracks.append(track)
         self._twin_tracks = tracks
         total = max(1, sum(h.inliers for h in hyps))
-        ranks = [h.inliers / total for h in hyps]
+        # Propagating the same descriptor support does not create independent votes.
+        ranks = [.5, .5] if appearance_only else [h.inliers / total for h in hyps]
         a, b = [h.appearance_score for h in hyps]
         # Chroma/edge scores on nearly identical package faces can differ by
         # only a few thousandths; require the same face to win repeatedly.
@@ -990,17 +1011,174 @@ class HybridRelocalizingTracker:
             kw['exclude_mask'] = exclude_mask
         return tracker.update(gray, K, frame_id, **kw)
 
+    def _catchup_frames(self, source_id, frame_id):
+        if self._last_async_blackout is not None and source_id <= self._last_async_blackout:
+            return []
+        frames = [(*frame, ts) for frame, ts in zip(self._frame_ring, self._timestamps) if frame[0] >= source_id]
+        if (not frames or frame_id - source_id > self.async_max_age_frames or frames[0][0] != source_id
+                or frames[-1][0] != frame_id or any(f[1].shape != frames[0][1].shape for f in frames)):
+            return []
+        stamps = [f[-1] for f in frames if f[-1] is not None]
+        if not all(math.isfinite(ts) for ts in stamps) or any(t <= s for s, t in zip(stamps, stamps[1:])):
+            return []
+        return frames
+
+    @staticmethod
+    def _source_support(rel, frame):
+        """Use measured source pixels, not corners ray-lifted through a possibly corrupt pose."""
+        _, gray, K, mask, _ = frame
+        px, pt = rel.pixels, rel.points_3d
+        if len(px) < 12 or pt.shape != (len(px), 3) or px.shape != (len(px), 2):
+            return None
+        R, t = rel.rotation, rel.translation
+        if (not np.isfinite(R).all() or not np.isfinite(t).all()
+                or not np.allclose(R.T @ R, np.eye(3), atol=1e-5) or abs(np.linalg.det(R)-1.) > 1e-5):
+            return None
+        uv, z = PredictiveRigidTracker._project(pt, K, (R, t))
+        scale = max(1., gray.shape[0] / 720.)
+        err = np.linalg.norm(uv - px, axis=1)
+        keep = (z > .03) & (err <= 3.5 * scale)
+        keep &= (px >= 0).all(axis=1) & (px < [gray.shape[1], gray.shape[0]]).all(axis=1)
+        if mask is not None:
+            keep[keep] = _unmasked_pixels(px[keep], mask)
+        if keep.sum() < max(12, .5 * len(px)) or np.median(err[keep]) > 2.45 * scale:
+            return None
+        px, pt = px[keep], pt[keep]
+        idx = _spatial_grid_subsample(px, 160)
+        return px[idx], pt[idx]
+
+    def _bridge_pose_lk(self, rel, frames):
+        """Carry observed, CAD-identified surface features to a *new measurement* on the last image.
+
+        Only LK runs on intervening frames. Do not repeatedly fit a motion prior, match ORB,
+        or invent new 3D identities on an occluder. Failed trials never mutate the live lock.
+        """
+        support = self._source_support(rel, frames[0])
+        if support is None:
+            return None
+        px, pt = support
+        n_source = len(pt)
+        flow = copy(self.fast)
+        prev_gray = frames[0][1]
+        for _, gray, _, mask, _ in frames[1:]:
+            # Build the two pyramids on the same padded object ROI rather than on the whole camera image.
+            # Align decimation phase with the full image and retain the coarsest LK window.
+            # Compare rivals on identical full-image pyramids: cropping each to its
+            # own (potentially very different) support can selectively lose one face.
+            if isinstance(rel, PoseHypothesis):
+                origin = np.zeros(2, dtype=int)
+                bottom, right = gray.shape
+            else:
+                origin = np.maximum(0, np.floor(px.min(axis=0)).astype(int) - 128) // 8 * 8
+                right, bottom = np.ceil(px.max(axis=0)).astype(int) + 129
+            x, y = origin
+            flow.previous_gray = prev_gray[y:bottom, x:right]
+            flow.previous_pixels, flow.previous_points = px - origin, pt
+            px, pt = RigidTracker.flow(flow, gray[y:bottom, x:right], fb_threshold=1., max_level=3)
+            px = px + origin
+            if mask is not None:
+                keep = _unmasked_pixels(px, mask)
+                px, pt = px[keep], pt[keep]
+            if len(pt) < max(12, .32 * n_source):
+                return None
+            prev_gray = gray
+
+        fid, gray, K, _, _ = frames[-1]
+        scale = max(1., gray.shape[0] / 720.)
+        # Reuse the fast tracker's EPnP-RANSAC, unique/nonplanar inlier, positive-depth,
+        # coverage and converged-support gates. No stale pose is supplied as a PnP prior.
+        solved = self.fast.solve(px, pt, K, fid, reproj_threshold=3. * scale, min_feature_coverage=.12,
+                                 relax_coverage_min_inliers=20, allow_subset_convergence=True)
+        if not isinstance(solved, tuple):
+            return None
+        result, xy, xyz = solved
+        try:
+            ok, rv, tv = cv2.solvePnP(xyz, xy, K, None, cv2.Rodrigues(result.rotation)[0],
+                                      result.translation.reshape(3, 1).copy(), True, flags=cv2.SOLVEPNP_ITERATIVE)
+            if not ok:
+                return None
+            R, t = cv2.Rodrigues(rv)[0], tv.reshape(3)
+            uv, z = PredictiveRigidTracker._project(xyz, K, (R, t))
+            errs = np.linalg.norm(uv - xy, axis=1)
+            if (not np.isfinite(errs).all() or np.min(z) <= .03 or np.max(errs) > 3. * scale
+                    or np.median(errs) > 1.75 * scale or np.min(self.verts @ R[2] + t[2]) <= .03):
+                return None
+        except cv2.error:
+            return None
+        fit = replace(rel, rotation=R, translation=t, pixels=xy, points_3d=xyz, inliers=len(xy),
+                      correspondences=result.statistics['correspondences'], inlier_ratio=result.statistics['inlierRatio'],
+                      median_reproj_px=float(np.median(errs)))
+        if isinstance(fit, PoseHypothesis):
+            fit.appearance_score = None  # The source-image score cannot vote on a different image.
+        return fit
+
+    def _install_bridge(self, fit, frames, t_catch, reloc_ms):
+        fid, gray, K, mask, ts = frames[-1]
+        # These are already verified current-image tracks. Re-lifting a new silhouette would
+        # both cost an extra mesh rasterization and replace actual observations with guesses.
+        if hasattr(self.fast, 'seed_external_pose'):
+            self.fast.seed_external_pose(gray, fit.pixels, fit.points_3d, fit.rotation, fit.translation,
+                                         descriptor_inliers=fit.inliers, frame_id=fid, timestamp_s=ts)
+            seeded = fit.inliers
+        else:
+            seeded = self._seed_fast_from_pose(gray, K, fit, fid, ts, exclude_mask=mask)
+        self._remember_pose(fit.rotation, fit.translation, fid, ts)
+        self._replenish_without_anchor = 0
+        self._lock_support = fit.inliers
+        self._twin_tracks.clear()
+        hops = len(frames) - 1
+        self.fast._frames_since_fresh_anchor = hops  # transported support isn't a new descriptor match
+        stats = dict(poseSource='async_relocalized', asyncLagFrames=fid - frames[0][0],
+                     asyncCatchupHops=hops, asyncCatchupStride=1, asyncCatchupMethod='lk_bridge',
+                     asyncCatchupMs=round((time.perf_counter() - t_catch) * 1000., 2), relocMs=round(reloc_ms, 2),
+                     flowInliers=fit.inliers if hops else 0, freshInliers=0 if hops else fit.inliers,
+                     inliers=fit.inliers, inlierRatio=fit.inlier_ratio, correspondences=fit.correspondences,
+                     medianReprojectionErrorPixels=fit.median_reproj_px, seededSurfaceTracks=seeded,
+                     trackingConfidence='relocalized_pnp_verified')
+        return TrackingResult(fid, 'tracking', None, fit.rotation.copy(), fit.translation.copy(), stats)
+
+    def _bridge_twins(self, rel, frames, previous_rgb, rgb, t_catch):
+        # Both rivals must survive. Losing a track is not evidence that the other identity won.
+        hypotheses = rel.hypotheses[:2]
+        checks = [(0, len(frames) - 1, rgb)]
+        if len(frames) >= 3 and previous_rgb is not None and previous_rgb[0] == frames[-2][0]:
+            checks = [(0, len(frames) - 2, previous_rgb[1]), (len(frames) - 2, len(frames) - 1, rgb)]
+        for start, end, image in checks:
+            hypotheses = [self._bridge_pose_lk(h, frames[start:end+1]) for h in hypotheses]
+            if any(h is None for h in hypotheses):
+                return None
+            current = replace(rel, hypotheses=hypotheses)
+            fid, _, K, _, _ = frames[end]
+            vote = self._vote_twins(current, fid, image, K, appearance_only=True)
+        if not _accepted(vote):
+            return None
+        return self._install_bridge(vote, frames, t_catch, rel.elapsed_ms)
+
     def _catch_up(self, rel, source_id, frame_id):
         t_catch = time.perf_counter()
-        # A uniform frame anywhere in the span invalidates the replay, even if the stride skips it.
-        if self._last_async_blackout is not None and source_id <= self._last_async_blackout:
+        frames = self._catchup_frames(source_id, frame_id)
+        if not frames:
             return None
-        frames = [(*frame, ts) for frame, ts in zip(self._frame_ring, self._timestamps) if frame[0] >= source_id]
-        if len(frames) < 2 or frames[0][0] != source_id or frames[-1][0] != frame_id:
+        # Short gaps usually verify cheaply with strided fast tracking; long gaps are
+        # brittle if *every* skipped-hop pose must converge. Use the sparse chain instead.
+        support = self._source_support(rel, frames[0])
+        measured = support is not None
+        if not measured and (rel.correspondences or rel.hypotheses):
             return None
+        # A lone stale match to repeated artwork on (almost) one plane can have
+        # excellent FB flow and reprojection at a badly wrong tilt. For a delayed,
+        # uncorroborated pose require the fast solver's strong depth-spread ratio;
+        # newly lifted corners are not independent evidence for the source pose.
+        if measured and len(frames) > 1 and _support_nonplanarity(support[1])[1] < .04:
+            return None
+        limit = getattr(self.fast, 'max_flow_only_frames', None)
+        can_bridge = measured and (limit is None or len(frames)-1 <= limit)
+        if len(frames) == 1 or (can_bridge and len(frames) > 9):
+            fit = self._bridge_pose_lk(rel, frames) if can_bridge else None
+            return None if fit is None else self._install_bridge(fit, frames, t_catch, rel.elapsed_ms)
         tail = frames[1:]
         stride = self.async_catchup_stride if len(tail) > 2 else 1
-        strides = (stride, 1) if stride > 1 and len(tail) <= 10 else (stride,)
+        strides = (stride, 1) if not can_bridge and stride > 1 and len(tail) <= 10 else (stride,)
         hops_run = 0
         for used_stride in strides:
             schedule = tail[used_stride - 1::used_stride]
@@ -1020,7 +1198,14 @@ class HybridRelocalizingTracker:
                 if intermediate:
                     # Skip only the periodic ORB refresh; poor flow can still trigger ORB.
                     iteration, replay.iteration = replay.iteration, 1
+                # Legacy pose-only producers cannot establish CAD identity with ray-lifted
+                # corners alone. Require a live descriptor refresh before promoting the replay.
+                force_refresh = not intermediate and not measured and hasattr(replay, 'max_flow_only_frames')
+                if force_refresh:
+                    replay.max_flow_only_frames = replay._frames_since_fresh_anchor = 1
                 result = self._track_frame(replay, gray, K, fid, ts, exclude_mask)
+                if force_refresh:
+                    replay.max_flow_only_frames = limit
                 hops_run += 1
                 if intermediate:
                     replay.iteration = iteration + 1
@@ -1030,7 +1215,8 @@ class HybridRelocalizingTracker:
             else:
                 break  # Every hop, including the exact current frame, verified.
         else:
-            return None
+            fit = self._bridge_pose_lk(rel, frames) if can_bridge else None
+            return None if fit is None else self._install_bridge(fit, frames, t_catch, rel.elapsed_ms)
         self.fast = replay
         self._replenish_without_anchor = 0
         self._lock_support = rel.inliers
@@ -1083,6 +1269,8 @@ class HybridRelocalizingTracker:
             is_blackout = gray.size == 0 or cv2.meanStdDev(gray)[1].item() < 4.0
             if is_blackout:
                 self._last_async_blackout = frame_id
+                self._twin_tracks.clear()
+                self._challenger = None
             self._frame_ring.append((frame_id, gray.copy(), K.copy(),
                                      None if exclude_mask is None else exclude_mask.copy()))
             self._timestamps.append(timestamp_s)
@@ -1092,19 +1280,29 @@ class HybridRelocalizingTracker:
             ready = runner.poll(current_frame_id=frame_id, max_age_frames=self.async_max_age_frames)
             if ready is not None:
                 source, rel = ready
-                source_rgb, source_prior = self._async_input
+                source_rgb, source_prior, previous_rgb = self._async_input
                 self._async_input = None
-                source_K = next((k for fid, _, k, _ in self._frame_ring if fid == source), None)
-                if source_K is not None and (not tracked or source_prior is not None):
-                    rel, reversal = self._arbitrate(rel, source_prior, source_rgb, source_K, source, lost=not tracked)
-                    if _accepted(rel) and (not tracked or reversal):
-                        current = self._catch_up(rel, source, frame_id)
-                        if current is not None:
-                            return current
+                frames = self._catchup_frames(source, frame_id)
+                if frames and (not tracked or source_prior is not None):
+                    choice, reversal = self._arbitrate(rel, source_prior, source_rgb, frames[0][2], source,
+                                                       lost=not tracked)
+                    current = None
+                    if (not tracked and self._twin_tracks and rel.ambiguous and len(rel.hypotheses) >= 2
+                            and self.appearance_scorer is not None and rgb_image is not None and len(frames) > 1):
+                        limit = getattr(self.fast, 'max_flow_only_frames', None)
+                        if limit is None or len(frames)-1 <= limit:
+                            current = self._bridge_twins(rel, frames, previous_rgb, rgb_image, time.perf_counter())
+                    elif _accepted(choice) and (not tracked or reversal):
+                        current = self._catch_up(choice, source, frame_id)
+                    if current is not None:
+                        return current
+            elif self._async_input is not None and self.appearance_scorer is not None and rgb_image is not None:
+                # Only one extra color image (not an RGB replay ring) for fresh appearance votes.
+                self._async_input = (*self._async_input[:2], (frame_id, rgb_image.copy()))
             interval_ok = self._last_submit is None or frame_id - self._last_submit >= self.async_submit_interval
             if check and interval_ok and not is_blackout and runner.submit(frame_id, gray, K, prior, only_if_idle=True):
                 self._async_input = (rgb_image.copy() if self.appearance_scorer is not None and rgb_image is not None
-                                     else None, prior)
+                                     else None, prior, None)
                 self._last_submit = frame_id
                 self._last_reloc_iter = self._step_count
         elif check:
