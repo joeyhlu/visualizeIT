@@ -198,7 +198,9 @@ class InstantSurfaceTarget:
             physical_width_m, height_m, shape, K, (x0, y0, x1, y1), t)
         obj.texture_rgb = rgb[y0:y1, x0:x1].copy()
         obj.default_mount = SurfaceMount(np.zeros(3), np.array([-1., 0., 0.]),
-                                          np.array([0., 1., 0.]), np.array([0., 0., -1.]))
+                                         np.array([0., 1., 0.]), np.array([0., 0., -1.]),
+                                         cylinder_radius_m=(float(physical_width_m * .5)
+                                                            if shape == 'cylinder' else None))
         obj.initial_pose = pose.copy()
         obj._snapshot_K = K.copy()
         obj._snapshot_rgb = rgb.copy()

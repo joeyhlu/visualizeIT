@@ -1,7 +1,7 @@
 """Thread-affine, ready-to-run live AR tracking pipeline."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 import threading
 import time
@@ -14,9 +14,9 @@ from PIL import Image
 
 from .cad_onboarding import (
     CADAppearanceScorer,
-    build_cad_orb_bank,
+    DEFAULT_CAD_BANK_CACHE,
+    load_or_build_cad_banks,
     load_textured_ply,
-    render_spherical_cad_views,
 )
 from .design_generator import GeneratedAsset, asset_from_prompt
 from .fast_tracker import PredictiveRigidTracker
@@ -25,7 +25,7 @@ from .gpu_overlay import DecalSpec, GpuDecalCompositor, make_cad_decal
 from .instant_target import InstantSurfaceTarget
 from .motion_model import OverlayPolicy, OverlayStateMachine
 from .occlusion_mask import ForegroundOccluderEstimator
-from .relocalizer import HybridRelocalizingTracker, MultiViewRelocalizer
+from .relocalizer import HybridRelocalizingTracker
 
 
 @dataclass(frozen=True)
@@ -108,40 +108,138 @@ def _automatic_decals(verts: np.ndarray, faces: np.ndarray) -> list[DecalSpec]:
             for direction in (np.eye(3)[axis], -np.eye(3)[axis])]
 
 
+def _estimate_cad_mount_cylinder_radius(verts, mount: SurfaceMount) -> float | None:
+    """Fit a circular outward skin in this mount's horizontal cross-section."""
+    frame = np.column_stack((mount.tangent, mount.bitangent, mount.normal))
+    u, v, z = ((np.asarray(verts) - mount.origin) @ frame).T
+    width, height = np.ptp(u), np.ptp(v)
+    if not width or not height:
+        return None
+    band = np.abs(v) <= .35 * height
+    # A minimal uncapped cylinder can consist of just two rim rings. Those
+    # rings still describe the side wall even with no vertices at mid-height.
+    if not band.any() and np.all(np.minimum(v - v.min(), v.max() - v) < 1e-6):
+        band = np.ones_like(band)
+    keep = band & (np.abs(u) <= .45 * width) & (z > .5 * (z.min() + z.max()))
+    u, drop = u[keep], -z[keep]
+    if len(u) < 7 or u.min() > -.25 * width or u.max() < .25 * width:
+        return None
+
+    # Scans include interior and cap vertices. Sample the outer skin once per
+    # lateral bin so neither these nor uneven tessellation dominate the fit.
+    bins = np.minimum(((u / width + .45) * (24 / .9)).astype(int), 23)
+    samples = []
+    for cell in np.unique(bins):
+        indices = np.flatnonzero(bins == cell)
+        k = int(.15 * len(indices))
+        samples.append(indices[np.argpartition(drop[indices], k)[k]])
+    u, drop = u[samples], drop[samples]
+    if len(u) < 7 or drop.max() < .002 or np.var(drop) < 1e-10:
+        return None
+    # The apex and outward normal are fixed: u² + drop² = 2 R drop.
+    radius = float(np.dot(drop, u*u + drop*drop) / (2 * np.dot(drop, drop)))
+    if not .015 <= radius <= .25 or np.max(np.abs(u)) >= radius:
+        return None
+    predicted = radius - np.sqrt(radius*radius - u*u)
+    mse = np.mean((drop - predicted)**2)
+    return radius if mse < .0015**2 and mse < .12 * np.var(drop) else None
+
+
 def _asset_mounts(
     verts: np.ndarray,
     faces: np.ndarray,
     directions: Sequence[Sequence[float]] | None = None,
 ) -> tuple[SurfaceMount, ...]:
-    if directions is not None:
-        return tuple(make_surface_mount(verts, faces, d) for d in directions)
-    spans = np.ptp(np.asarray(verts, dtype=np.float64), axis=0)
-    axis = int(np.argmin(spans))
-    # For nearly-cylindrical objects (two shortest axes within 15%), mount around all 4 lateral sides.
-    order = np.argsort(spans)
-    if spans[order[1]] <= spans[order[0]] * 1.15:
-        dirs = (np.eye(3)[order[0]], -np.eye(3)[order[0]], np.eye(3)[order[1]], -np.eye(3)[order[1]])
-    else:
-        dirs = (np.eye(3)[axis], -np.eye(3)[axis])
-    return tuple(make_surface_mount(verts, faces, direction) for direction in dirs)
+    if directions is None:
+        spans = np.ptp(np.asarray(verts, dtype=np.float64), axis=0)
+        order = np.argsort(spans)
+        axes = order[:2] if spans[order[1]] <= spans[order[0]] * 1.15 else order[:1]
+        directions = [sign * np.eye(3)[axis] for axis in axes for sign in (1, -1)]
+    mounts = (make_surface_mount(verts, faces, direction) for direction in directions)
+    return tuple(replace(m, cylinder_radius_m=_estimate_cad_mount_cylinder_radius(verts, m))
+                 for m in mounts)
+
+
+class _MountRaycast:
+    """Precompute the fixed terms of Möller–Trumbore for mount-normal rays."""
+
+    def __init__(self, verts, faces, mount):
+        frame = np.column_stack((mount.tangent, mount.bitangent, mount.normal)).astype(np.float64)
+        chart = (np.asarray(verts) - mount.origin) @ frame
+        self.pad = float(np.clip(.35 * np.ptp(chart, axis=0).max(), .005, .1))
+        tri = chart[np.asarray(faces)]
+        a, b, c = tri.transpose(1, 0, 2)
+        e1, e2 = b - a, c - a
+        fn = np.cross(e1, e2)
+        length = np.linalg.norm(fn, axis=1)
+        winding = np.sign(np.linalg.det(frame))
+        front = winding * fn[:, 2] > .25 * length
+        self.normals = (fn[front] * (winding / length[front, None])) @ frame.T
+        self.a, self.e1, self.e2 = a[front], e1[front], e2[front]
+        self.inv_det = 1. / fn[front, 2]
+        uv = tri[front, :, :2]
+        self.lo = np.ascontiguousarray(uv.min(axis=1).T - 1e-9)
+        self.hi = np.ascontiguousarray(uv.max(axis=1).T + 1e-9)
+
+    def hit(self, u, v, flat, normal):
+        # AABB broad phase; only intersect triangles whose chart covers (u,v).
+        ids = np.flatnonzero((self.lo[0] <= u) & (self.hi[0] >= u) &
+                             (self.lo[1] <= v) & (self.hi[1] >= v))
+        if not len(ids):
+            return None
+        a, e1, e2, inv = self.a[ids], self.e1[ids], self.e2[ids], self.inv_det[ids]
+        # In this chart dir=(0,0,-1), so the two barycentric numerators
+        # reduce to 2D cross products. Ray distance from +pad is pad - z.
+        x, y = u - a[:, 0], v - a[:, 1]
+        bu = (x * e2[:, 1] - y * e2[:, 0]) * inv
+        bv = (y * e1[:, 0] - x * e1[:, 1]) * inv
+        z = a[:, 2] + bu * e1[:, 2] + bv * e2[:, 2]
+        hits = np.flatnonzero((bu >= -1e-8) & (bv >= -1e-8) & (bu + bv <= 1 + 1e-8) &
+                              (np.abs(z) <= self.pad))
+        if not len(hits):
+            return None
+        i = hits[np.argmax(z[hits])]
+        return flat + z[i] * normal, self.normals[ids[i]].copy()
 
 
 def _apply_placement(
-    mounts: Sequence[SurfaceMount], placement: PlacementConfig,
+    mounts: Sequence[SurfaceMount], placement: PlacementConfig, *, verts=None, faces=None,
+    _raycasts=None,
 ) -> tuple[SurfaceMount, ...]:
     if not isinstance(placement, PlacementConfig):
         raise TypeError("placement must be a PlacementConfig")
-    return tuple(SurfaceMount(
-        origin=np.asarray(mount.origin, dtype=np.float64)
-        + placement.offset_u_m * np.asarray(mount.tangent, dtype=np.float64)
-        + placement.offset_v_m * np.asarray(mount.bitangent, dtype=np.float64),
-        tangent=np.asarray(mount.tangent, dtype=np.float64).copy(),
-        bitangent=np.asarray(mount.bitangent, dtype=np.float64).copy(),
-        normal=np.asarray(mount.normal, dtype=np.float64).copy(),
-        scale=float(mount.scale) * placement.scale,
-        rotation_deg=float(mount.rotation_deg) + placement.rotation_deg,
-        lift_m=float(mount.lift_m) + placement.lift_m,
-    ) for mount in mounts)
+    u, v = placement.offset_u_m, placement.offset_v_m
+    placed = []
+    for i, mount in enumerate(mounts):
+        t, b, n = (np.array(axis, dtype=np.float64) for axis in
+                   (mount.tangent, mount.bitangent, mount.normal))
+        origin = np.asarray(mount.origin, dtype=np.float64) + v * b
+        radius = mount.cylinder_radius_m
+        if radius is not None:
+            if u:
+                theta = max(-math.pi, min(math.pi, u / radius))
+                cs, sn = math.cos(theta), math.sin(theta)
+                center = origin - radius * n
+                n, t = cs * n + sn * t, cs * t - sn * n
+                origin = center + radius * n
+        else:
+            origin = origin + u * t
+            if u or v:
+                ray = _raycasts[i] if _raycasts is not None else None
+                if ray is None and verts is not None and faces is not None:
+                    ray = _MountRaycast(verts, faces, mount)
+                hit = ray.hit(u, v, origin, n) if ray is not None else None
+                if hit is not None:
+                    origin, n = hit
+                    b -= np.dot(b, n) * n
+                    b /= np.linalg.norm(b)
+                    tangent = np.cross(b, n)
+                    t = tangent if np.dot(tangent, t) >= 0 else -tangent
+        placed.append(replace(mount, origin=origin, tangent=t, bitangent=b, normal=n,
+                              scale=mount.scale * placement.scale,
+                              rotation_deg=mount.rotation_deg + placement.rotation_deg,
+                              lift_m=mount.lift_m + placement.lift_m))
+    return tuple(placed)
 
 
 def _quad_asset() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -182,7 +280,7 @@ def _asset_compositor(verts, faces, mounts, asset: GeneratedAsset,
     if (artwork.dtype != np.uint8 or artwork.ndim != 3 or artwork.shape[2] != 4
             or not min(artwork.shape[:2])):
         raise ValueError("decal_2d artwork_rgba must be a non-empty uint8 RGBA image")
-    if int(artwork[..., 3].min()) >= 245:
+    if int(artwork[..., 3].min()) >= 245 and all(m.cylinder_radius_m is None for m in mounts):
         specs = []
         for mount in mounts:
             angle = math.radians(mount.rotation_deg)
@@ -200,12 +298,8 @@ def _asset_compositor(verts, faces, mounts, asset: GeneratedAsset,
         return GpuDecalCompositor(verts, faces, specs)
 
     quad_v, quad_f, quad_n, quad_uv = _quad_asset()
-    scaled_mounts = tuple(SurfaceMount(
-        mount.origin, mount.tangent, mount.bitangent, mount.normal,
-        scale=float(asset.size_m) * float(mount.scale),
-        rotation_deg=mount.rotation_deg,
-        lift_m=mount.lift_m,
-    ) for mount in mounts)
+    scaled_mounts = tuple(replace(mount, scale=float(asset.size_m) * float(mount.scale))
+                          for mount in mounts)
     return GpuModelOverlayCompositor(
         quad_v, quad_f, model_normals=quad_n, model_uvs=quad_uv,
         model_texture_rgba=artwork, mount=scaled_mounts,
@@ -245,7 +339,12 @@ class LiveARSession:
         self._placement = PlacementConfig() if placement is None else placement
         if not isinstance(self._placement, PlacementConfig):
             raise TypeError("placement must be a PlacementConfig or None")
-        self._asset_mounts = _apply_placement(self._base_mounts, self._placement)
+        self._placement_raycasts = tuple(
+            _MountRaycast(self.verts, self.faces, m)
+            if instant_target is None and m.cylinder_radius_m is None else None
+            for m in self._base_mounts)
+        self._asset_mounts = _apply_placement(self._base_mounts, self._placement,
+                                             _raycasts=self._placement_raycasts)
         self._target_self_occlusion = bool(target_self_occlusion)
         self._closed = False
         self._last_timestamp_s: float | None = None
@@ -270,6 +369,7 @@ class LiveARSession:
         max_query_features=2000,
         asset: GeneratedAsset | None = None,
         placement: PlacementConfig | None = None,
+        cache_dir: Path | str | None = DEFAULT_CAD_BANK_CACHE,
     ) -> "LiveARSession":
         placement = PlacementConfig() if placement is None else placement
         if not isinstance(placement, PlacementConfig):
@@ -277,15 +377,10 @@ class LiveARSession:
         verts, uvs, faces = load_textured_ply(Path(ply_path), scale=scale, require_uv=True)
         with Image.open(texture_path) as image:
             texture_rgb = np.asarray(image.convert("RGB"), dtype=np.uint8).copy()
-        rendered = render_spherical_cad_views(
-            verts, uvs, faces, texture_rgb, n_views=int(n_views), size=int(cad_size)
+        reloc, orb_points, orb_desc, _ = load_or_build_cad_banks(
+            verts, uvs, faces, texture_rgb, n_views=n_views, view_size=cad_size,
+            max_query_features=max_query_features, cache_dir=cache_dir,
         )
-        reloc = MultiViewRelocalizer.from_posed_images(
-            rendered["grays"], rendered["poses"], rendered["Ks"], verts, faces,
-            masks=rendered["masks"], view_ids=rendered["view_ids"],
-            max_view_features=900, max_query_features=int(max_query_features),
-        )
-        orb_points, orb_desc = build_cad_orb_bank(rendered, verts, faces, max_features=3000)
         sampled_model = np.asarray(verts, dtype=np.float64)
         if len(sampled_model) > 512:
             sampled_model = sampled_model[np.linspace(0, len(sampled_model) - 1, 512, dtype=int)]
@@ -306,7 +401,7 @@ class LiveARSession:
             if enable_occlusion:
                 occluder = ForegroundOccluderEstimator(verts, uvs, faces, texture_rgb)
             asset_mounts = _asset_mounts(verts, faces)
-            placed_mounts = _apply_placement(asset_mounts, placement)
+            placed_mounts = _apply_placement(asset_mounts, placement, verts=verts, faces=faces)
             if asset is None:
                 specs = list(decals) if decals is not None else _automatic_decals(verts, faces)
                 compositor = GpuDecalCompositor(verts, faces, specs)
@@ -412,7 +507,7 @@ class LiveARSession:
             raise TypeError("placement must be a PlacementConfig")
         if self.asset is None:
             raise RuntimeError("placement requires a generated asset")
-        placed_mounts = _apply_placement(self._base_mounts, placement)
+        placed_mounts = _apply_placement(self._base_mounts, placement, _raycasts=self._placement_raycasts)
         replacement = _asset_compositor(
             self.verts, self.faces, placed_mounts, self.asset,
             target_self_occlusion=self._target_self_occlusion,

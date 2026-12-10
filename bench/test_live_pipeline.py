@@ -15,7 +15,7 @@ from PIL import Image
 
 from bench.cad_onboarding import _TexturedRenderer
 from bench.design_generator import asset_from_image, asset_from_prompt
-from bench.gpu_model_overlay import GpuModelOverlayCompositor
+from bench.gpu_model_overlay import GpuModelOverlayCompositor, SurfaceMount
 from bench.live_pipeline import (
     DropOldestCamera, LiveARSession, PlacementConfig, estimate_pinhole_K,
 )
@@ -329,6 +329,84 @@ class LivePipelineTests(unittest.TestCase):
             session.close()
         session.close()
         self.assertTrue(all(item._ctx is None for item in current_compositors))
+
+    def test_instant_cylinder_target_auto_wraps_and_slides_around_arc(self):
+        rng = np.random.default_rng(59)
+        snapshot = rng.integers(0, 256, (160, 160, 3), dtype=np.uint8)
+        opaque = np.full((64, 64, 4), 255, np.uint8)
+        decal = asset_from_image(opaque, mode="decal_2d", size_m=.03,
+                                 resolution=64, remove_bg=False)
+        with LiveARSession.from_instant_target(
+            snapshot, estimate_pinhole_K(160, 160), (24, 20, 136, 140), asset=decal,
+            shape="cylinder", physical_width_m=.08,
+        ) as session:
+            base, = session._base_mounts
+            self.assertAlmostEqual(base.cylinder_radius_m, .04)
+            session.set_placement(PlacementConfig(offset_u_m=.02))
+            placed, = session._asset_mounts
+            self.assertAlmostEqual(placed.cylinder_radius_m, .04)
+            center = base.origin - .04 * base.normal
+            radial = math.cos(.5) * base.normal + math.sin(.5) * base.tangent
+            np.testing.assert_allclose(placed.normal, radial, atol=1e-8)
+            np.testing.assert_allclose(placed.origin - center, .04 * radial, atol=1e-8)
+            # The opaque decal's actual rendered corners, not just its mount,
+            # must be on the cylinder at the configured lift.
+            delta = session.compositor.model_vertices - center
+            along_axis = (delta @ base.bitangent)[:, None] * base.bitangent
+            np.testing.assert_allclose(np.linalg.norm(delta - along_axis, axis=1),
+                                       .04 + placed.lift_m, atol=1e-7)
+
+    def test_cad_cylinder_auto_detection_and_flat_box_rejection(self):
+        from bench.live_pipeline import _asset_mounts
+
+        n = 64
+        theta = 2 * math.pi * np.arange(n) / n
+        circle = np.column_stack((np.cos(theta), np.sin(theta)))
+        a = np.arange(4 * n)
+        b = a - a % n + (a + 1) % n
+        faces = np.vstack((np.column_stack((a, b, b+n)), np.column_stack((a, b+n, a+n))))
+        # Same topology, scale and orientation; only the radial profile changes.
+        for cylinder in (True, False):
+            xy = circle if cylinder else circle / np.max(np.abs(circle), axis=1)[:, None]
+            verts = np.column_stack((.04 * np.tile(xy, (5, 1)),
+                                     np.repeat(np.linspace(-.08, .08, 5), n))) + [.1, -.2, .3]
+            mounts = _asset_mounts(verts, faces)
+            self.assertEqual(len(mounts), 4)
+            for mount in mounts:
+                if cylinder:
+                    self.assertAlmostEqual(mount.cylinder_radius_m, .04, delta=.002)
+                else:
+                    self.assertIsNone(mount.cylinder_radius_m)
+
+    def test_cad_surface_snapping_hugs_curved_ridge_when_sliding(self):
+        u = np.linspace(-.06, .06, 61)
+        z = .02 * np.cos(u * 20)
+        verts = np.vstack([np.column_stack((u, np.full_like(u, v), z)) for v in (-.03, .03)])
+        a = np.arange(len(u)-1)
+        b = a + len(u)
+        faces = np.vstack((np.column_stack((a, a+1, b)), np.column_stack((a+1, b+1, b))))
+        # A closer but inward-facing triangle must not steal the hit.
+        faces = np.vstack((faces, len(verts) + np.array([0, 2, 1])))
+        verts = np.vstack((verts, [[0, -.03, .021], [.06, -.03, .021], [.03, .03, .021]]))
+        base = SurfaceMount(np.array([0., 0., .02]), *np.eye(3))
+        with LiveARSession(
+            verts=verts, uvs=[], faces=faces, texture_rgb=[], tracker=None, relocalizer=None,
+            fast_tracker=None, overlay=None, scorer=None, occluder=None, compositor=mock.Mock(),
+            model_points=verts, fps_hint=30, async_mode=False, enable_occlusion=False,
+            asset=asset_from_prompt('gem', size_m=.01, resolution=64), asset_mounts=(base,),
+        ) as session:
+            session.set_placement(PlacementConfig(offset_u_m=.025))
+            placed, = session._asset_mounts
+            np.testing.assert_allclose(placed.origin, [.025, 0, np.interp(.025, u, z)], atol=1e-8)
+            i = np.searchsorted(u, .025)
+            normal = np.array([-(z[i]-z[i-1]) / (u[i]-u[i-1]), 0, 1])
+            np.testing.assert_allclose(placed.normal, normal / np.linalg.norm(normal), atol=1e-6)
+            np.testing.assert_allclose(placed.bitangent, base.bitangent, atol=1e-8)
+            np.testing.assert_allclose(np.cross(placed.tangent, placed.bitangent), placed.normal)
+            session.set_placement(PlacementConfig(offset_u_m=.09))  # beyond the mesh
+            outside, = session._asset_mounts
+            np.testing.assert_allclose(outside.origin, [.09, 0, .02])
+            np.testing.assert_allclose(outside.normal, base.normal)
 
     def test_live_session_instant_target_planar_with_generated_3d_model(self):
         rng = np.random.default_rng(2718)
