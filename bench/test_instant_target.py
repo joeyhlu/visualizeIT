@@ -39,6 +39,66 @@ def _project(pts, K, pose):
 
 
 class TestGpuModelOverlay(unittest.TestCase):
+    def test_contact_shadow_and_scene_lighting_adapt_to_room_tint(self):
+        K = np.array([[500., 0, 100.], [0, 500., 80.], [0, 0, 1.]])
+        pose = _pose(depth=.5)  # 1 mm of the contact plane projects to one pixel.
+        mount = SurfaceMount(np.zeros(3), *np.diag([-1., 1., -1.]))
+        base = np.array([[-.020, -.020, 0], [.020, -.020, 0],
+                         [.020, .020, 0], [-.020, .020, 0]])
+        model = np.vstack([base, [0, 0, .012]])
+        faces = [[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]]
+        opts = dict(mount=mount, model_colors=np.full((5, 3), .6),
+                    target_verts=base * 3, target_faces=[[0, 1, 2], [0, 2, 3]])
+        bright = np.full((160, 200, 3), 215, np.uint8)
+        ring = np.s_[78:83, 122:125]  # 2–4 mm beyond the model, inside the shadow.
+        with GpuModelOverlayCompositor(model, faces, **opts) as renderer:
+            shaded, _ = renderer.composite(bright, K, pose)
+            self.assertGreater(float(bright[ring].mean() - shaded[ring].mean()), 6.)
+            masked, count = renderer.composite(bright, K, pose,
+                                               visibility_alpha=np.zeros(bright.shape[:2]))
+            self.assertEqual(count, 0)
+            np.testing.assert_array_equal(masked, bright)
+            rear, _ = renderer.composite(bright, K, _pose(yaw=180, depth=.5))
+            np.testing.assert_array_equal(rear[ring], bright[ring])
+            warm, _ = renderer.composite(np.full_like(bright, [180, 110, 75]), K, pose)
+            cool, _ = renderer.composite(np.full_like(bright, [75, 110, 180]), K, pose)
+            # Compare opaque interior pixels, never the background or blended rim.
+            for im, sign in ((warm, 1), (cool, -1)):
+                patch = im[73:78, 98:103].astype(float)
+                self.assertGreater(sign * (patch[..., 0] - patch[..., 2]).mean(), 8.)
+            black, _ = renderer.composite(np.zeros_like(bright), K, pose)
+            dim, _ = renderer.composite(np.full_like(bright, 48), K, pose)
+            self.assertLess(dim[75, 100].mean(), .7 * black[75, 100].mean())
+        with GpuModelOverlayCompositor(model, faces, contact_shadow=False,
+                                       scene_lighting=False, **opts) as control:
+            unshaded, _ = control.composite(bright, K, pose)
+            np.testing.assert_array_equal(unshaded[ring], bright[ring])
+            np.testing.assert_array_equal(unshaded[75, 100], black[75, 100])
+
+    def test_cylindrical_wrapping_bends_geometry_and_normals_onto_arc(self):
+        radius = .04
+        quad = np.array([[-.035, -.012, 0], [.035, -.012, 0],
+                         [.035, .012, 0], [-.035, .012, 0]])
+        faces = [[0, 1, 2], [0, 2, 3]]
+        mount = SurfaceMount(np.zeros(3), *np.eye(3), cylinder_radius_m=radius, lift_m=0.)
+        theta = quad[:, 0] / radius
+        expected = np.column_stack((radius * np.sin(theta), quad[:, 1],
+                                    radius * (np.cos(theta) - 1)))
+        with GpuModelOverlayCompositor(quad, faces, mount=mount) as renderer:
+            self.assertTrue(np.all(renderer.model_vertices[:, 2] < 0))
+            np.testing.assert_allclose(renderer.model_vertices, expected, atol=1e-5)
+            # Inspect the actual triangles sent to the shader: just moving the four
+            # corners would still leave a flat chord, behind the cylinder's face.
+            with renderer._ctx:
+                corners = np.frombuffer(renderer._vbo.read(), np.float32).reshape(-1, 12)
+            self.assertAlmostEqual(float(corners[:, 2].max()), 0., places=5)
+            np.testing.assert_allclose(corners[:, 3], corners[:, 0] / radius, atol=1e-5)
+            np.testing.assert_allclose(corners[:, 5], 1 + corners[:, 2] / radius, atol=1e-5)
+        for invalid in (0., -.01, np.inf, np.nan):
+            with self.subTest(radius=invalid), self.assertRaisesRegex(ValueError, 'radius'):
+                GpuModelOverlayCompositor(quad, faces, mount=SurfaceMount(
+                    np.zeros(3), *np.eye(3), cylinder_radius_m=invalid))
+
     def test_depth_projection_alpha_speed_close(self):
         K = np.array([[800., 0, 640.], [0, 800., 360.], [0, 0, 1.]])
         bg = np.full((720, 1280, 3), 54, np.uint8)

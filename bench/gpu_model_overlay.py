@@ -21,14 +21,15 @@ class SurfaceMount:
     scale: float = 1.0
     rotation_deg: float = 0.0
     lift_m: float = 0.0005
+    cylinder_radius_m: float | None = None
 
 
 def make_surface_mount(verts, faces, direction_obj, *, scale=1.0,
-                       rotation_deg=0.0, lift_m=0.0005) -> SurfaceMount:
+                       rotation_deg=0.0, lift_m=0.0005, cylinder_radius_m=None) -> SurfaceMount:
     """Find the outward, upright, centered CAD face without camera/GT data."""
     frame = make_cad_decal(verts, faces, direction_obj, np.zeros((1, 1, 3), np.uint8))
     return SurfaceMount(frame.origin, frame.tangent, frame.bitangent, frame.normal,
-                        float(scale), float(rotation_deg), float(lift_m))
+                        float(scale), float(rotation_deg), float(lift_m), cylinder_radius_m)
 
 
 _VERTEX = """
@@ -57,6 +58,8 @@ _FRAGMENT = """
 #version 330
 uniform sampler2D tex;
 uniform bool textured;
+uniform vec3 u_light_tint;
+uniform float u_light_exposure;
 in vec3 v_normal;
 in vec3 v_view;
 in vec2 v_uv;
@@ -75,8 +78,25 @@ void main() {
     float hemi = 0.30 + 0.20 * (0.5 + 0.5 * dot(n, vec3(0, -1, 0)));
     float specular = pow(max(dot(n, normalize(light_dir + view_dir)), 0.0), 30.0) * 0.16;
     float rim = pow(1.0 - abs(dot(n, view_dir)), 3.0) * 0.10;
-    f_col = vec4(clamp(albedo.rgb * (hemi + 0.58 * diffuse) + specular + rim, 0.0, 1.0), albedo.a);
+    vec3 lit = albedo.rgb * (hemi + 0.58 * diffuse) * u_light_tint + specular + rim;
+    f_col = vec4(clamp(lit * u_light_exposure, 0.0, 1.0) * albedo.a, albedo.a);
 }
+"""
+
+_SHADOW_VERTEX = """
+#version 330
+in vec3 in_pos;
+in vec2 in_xy;
+uniform mat4 mvp;
+out vec2 p;
+void main() { gl_Position = mvp * vec4(in_pos, 1.0); p = in_xy; }
+"""
+
+_SHADOW_FRAGMENT = """
+#version 330
+in vec2 p;
+out vec4 f_col;
+void main() { f_col = vec4(0.0, 0.0, 0.0, 0.48 * exp(-3.2 * dot(p, p))); }
 """
 
 _DEPTH_VERTEX = """
@@ -105,6 +125,9 @@ def _mesh(verts, faces):
 
 
 def _mount_transform(mount: SurfaceMount):
+    if mount.cylinder_radius_m is not None and not (
+            math.isfinite(mount.cylinder_radius_m) and mount.cylinder_radius_m > 0):
+        raise ValueError('cylinder radius must be finite and positive')
     axes = [np.asarray(getattr(mount, key), np.float64).reshape(3)
             for key in ('tangent', 'bitangent', 'normal')]
     origin = np.asarray(mount.origin, np.float64).reshape(3)
@@ -116,7 +139,71 @@ def _mount_transform(mount: SurfaceMount):
     angle = math.radians(mount.rotation_deg)
     spin = np.array([[math.cos(angle), -math.sin(angle), 0],
                      [math.sin(angle), math.cos(angle), 0], [0, 0, 1]])
-    return np.column_stack(axes) @ spin, origin, mount.lift_m * axes[2]
+    return np.column_stack(axes), spin, origin
+
+
+def _apply_mount_geometry(points, frame, origin, radius, normals=None):
+    """Bend spun, metric chart coordinates before moving into target space."""
+    if radius is not None:
+        theta = points[:, 0] / radius
+        s, c = np.sin(theta), np.cos(theta)
+        x, y, z = points.T
+        # Equivalent to (R+z)*cos(theta)-R, without cancellation near the apex.
+        points = np.column_stack(((radius + z) * s, y, z * c - 2 * radius * np.sin(.5 * theta)**2))
+        if normals is not None:
+            nx, ny, nz = normals.T
+            normals = np.column_stack((nx * c + nz * s, ny, -nx * s + nz * c))
+    if normals is not None:
+        normals = normals @ frame.T
+        normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
+    return points @ frame.T + origin, normals
+
+
+def _arc_triangles(corners, radius):
+    """Bisect wide chart edges once at upload, interpolating all corner attributes.
+
+    A two-triangle decal bent only at its corners would draw a flat chord. Use
+    the same angular resolution for the model and its contact patch.
+    """
+    if radius is None:
+        return corners
+    tris = corners.reshape(-1, 3, corners.shape[-1])
+    # Limit work for pathological spans covering many complete turns.
+    step = max(min(.12 * radius, math.sqrt(.0008 * radius)), np.ptp(corners[:, 0]) / 64)
+    finished = []
+    while len(tris):
+        x = tris[:, :, 0]
+        wide = np.ptp(x, axis=1) > step
+        finished.append(tris[~wide])
+        if not wide.any():
+            break
+        tris = tris[wide]
+        x = x[wide]
+        edge = np.abs(x - np.roll(x, -1, axis=1)).argmax(axis=1)
+        a, b, c = (tris[np.arange(len(tris)), (edge + i) % 3] for i in range(3))
+        mid = (a + b) * .5
+        tris = np.concatenate((np.stack((a, mid, c), axis=1), np.stack((mid, b, c), axis=1)))
+    return np.concatenate(finished).reshape(-1, corners.shape[-1])
+
+
+def _shadow_patch(lo, hi, mount, frame, spin, origin):
+    p = np.array([[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]])
+    xy = ((lo[:2] + hi[:2]) * .5 + p * (.675 * (hi[:2] - lo[:2]))) * mount.scale
+    ground = np.column_stack((xy, np.full(4, .0002))) @ spin.T
+    corners = _arc_triangles(np.column_stack((ground, p))[[0, 1, 2, 0, 2, 3]], mount.cylinder_radius_m)
+    corners[:, :3], _ = _apply_mount_geometry(corners[:, :3], frame, origin, mount.cylinder_radius_m)
+    return corners
+
+
+def _scene_light(roi):
+    # Cap the sample grid at 32 x 32, even when the ROI fills a 4K frame.
+    sy, sx = (max(8, (n + 31) // 32) for n in roi.shape[:2])
+    r, g, b = cv2.mean(roi[::sy, ::sx])[:3]
+    luma = .2126 * r + .7152 * g + .0722 * b
+    if luma == 0:
+        return (1., 1., 1.), 1.
+    tint = tuple(.35 + .65 * min(1.5, max(.5, ch / luma)) for ch in (r, g, b))
+    return tint, min(1.25, max(.55, luma / 127.5))
 
 
 class GpuModelOverlayCompositor:
@@ -124,12 +211,15 @@ class GpuModelOverlayCompositor:
 
     def __init__(self, model_verts, model_faces, *, model_normals=None, model_uvs=None,
                  model_colors=None, model_texture_rgba=None, mount: SurfaceMount | Sequence[SurfaceMount],
-                 target_verts=None, target_faces=None):
+                 target_verts=None, target_faces=None, contact_shadow: bool = True,
+                 scene_lighting: bool = True):
         import moderngl
 
         self._ctx = None
         self._fbo = None
         self._resources = []
+        self._scene_lighting = scene_lighting
+        self._shadow_vao = None
         if isinstance(mount, SurfaceMount):
             mounts = (mount,)
         elif isinstance(mount, Sequence):
@@ -180,48 +270,58 @@ class GpuModelOverlayCompositor:
                     min(tex.shape[:2]) < 1 or model_uvs is None):
                 raise ValueError('texture must be HxWx3/4 uint8 with model_uvs')
 
-        # Project the union of per-mount bounds, not a single loose box around
-        # the whole target. Keep exact vertex projection for small/single meshes.
-        local_bounds = None
-        if len(mounts) > 1 and len(verts) > 8:
-            local_bounds = np.array(list(product(*zip(verts.min(axis=0), verts.max(axis=0)))))
-        mounted_verts, mounted_normals, mounted_bounds = [], [], []
-        for item in mounts:
-            transform, origin, lift = _mount_transform(item)
-            mounted_verts.append(verts @ transform.T * item.scale + origin + lift)
-            if local_bounds is not None:
-                mounted_bounds.append(local_bounds @ transform.T * item.scale + origin + lift)
-            if normals is not None:
-                rotated = normals @ transform.T
-                rotated /= np.maximum(np.linalg.norm(rotated, axis=1, keepdims=True), 1e-12)
-                mounted_normals.append(rotated)
-
-        self.model_vertices = verts_all = np.concatenate(mounted_verts)
-        self._bounds_vertices = np.concatenate(mounted_bounds) if mounted_bounds else verts_all
-        faces_all = np.concatenate([faces + idx * len(verts) for idx in range(len(mounts))])
-        uvs_all = np.tile(uv, (len(mounts), 1))
-        colors_all = np.tile(colors, (len(mounts), 1))
+        indices = faces.ravel()
         if normals is None:
-            triangles = verts_all[faces_all]
-            fn = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
-            fn /= np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-12)
-            normals_all = np.repeat(fn, 3, axis=0)
-        else:
-            normals_all = np.concatenate(mounted_normals)
-        indices = faces_all.ravel()
-        data = np.column_stack((verts_all[indices], normals_all,
-                                uvs_all[indices], colors_all[indices])).astype(np.float32)
+            tri = verts[faces]
+            fn = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+            normals = np.repeat(fn, 3, axis=0)
+        lo, hi = verts.min(axis=0), verts.max(axis=0)
+        mounted_verts, mounted_bounds, models, shadows = [], [], [], []
+        for item in mounts:
+            frame, spin, origin = _mount_transform(item)
+            radius = item.cylinder_radius_m
+            local = verts @ spin.T * item.scale
+            local[:, 2] += item.lift_m
+            world, _ = _apply_mount_geometry(local, frame, origin, radius)
+            mounted_verts.append(world)
+            corners = np.column_stack((local[indices], normals @ spin.T, uv[indices], colors[indices]))
+            corners = _arc_triangles(corners, radius)
+            corners[:, :3], corners[:, 3:6] = _apply_mount_geometry(
+                corners[:, :3], frame, origin, radius, corners[:, 3:6])
+            models.append(corners.astype(np.float32))
+            bounds = world if radius is None else corners[:, :3]
+            if contact_shadow and (hi[2] - lo[2]) * item.scale >= 1e-4:
+                patch = _shadow_patch(lo, hi, item, frame, spin, origin)
+                shadows.append(patch.astype(np.float32))
+                bounds = np.vstack((bounds, patch[:, :3]))
+            # Project at most eight points per mount per frame. Bound the bent
+            # triangles (and shadow), not just the original four decal corners.
+            if len(bounds) > 8:
+                bounds = np.array(list(product(*zip(bounds.min(axis=0), bounds.max(axis=0)))))
+            mounted_bounds.append(bounds)
+
+        self.model_vertices = np.concatenate(mounted_verts)
+        self._bounds_vertices = np.concatenate(mounted_bounds)
+        data = np.concatenate(models)
         try:
             self._ctx = moderngl.create_standalone_context()
             with self._ctx:
                 self._ctx.enable(moderngl.DEPTH_TEST)
                 self._ctx.depth_func = '<='
+                self._ctx.blend_func = moderngl.ONE, moderngl.ONE_MINUS_SRC_ALPHA
                 self._program = self._ctx.program(vertex_shader=_VERTEX, fragment_shader=_FRAGMENT)
                 self._depth_program = self._ctx.program(vertex_shader=_DEPTH_VERTEX, fragment_shader=_DEPTH_FRAGMENT)
                 self._vbo = self._ctx.buffer(np.ascontiguousarray(data).tobytes())
                 self._vao = self._ctx.vertex_array(self._program,
                     [(self._vbo, '3f 3f 2f 4f', 'in_pos', 'in_normal', 'in_uv', 'in_color')])
                 self._resources.extend([self._vao, self._vbo, self._program, self._depth_program])
+                if shadows:
+                    self._shadow_program = self._ctx.program(vertex_shader=_SHADOW_VERTEX,
+                                                              fragment_shader=_SHADOW_FRAGMENT)
+                    vbo = self._ctx.buffer(np.concatenate(shadows).tobytes())
+                    self._shadow_vao = self._ctx.vertex_array(self._shadow_program,
+                        [(vbo, '3f 2f', 'in_pos', 'in_xy')])
+                    self._resources.extend([self._shadow_vao, vbo, self._shadow_program])
                 if self._target is not None:
                     target_v, target_f = self._target
                     self._target_vbo = self._ctx.buffer(np.ascontiguousarray(
@@ -238,6 +338,8 @@ class GpuModelOverlayCompositor:
                     self._texture = None
                 self._program['textured'].value = tex is not None
                 self._program['tex'].value = 0
+                self._program['u_light_tint'].value = (1., 1., 1.)
+                self._program['u_light_exposure'].value = 1.
         except Exception:
             self.close()
             raise
@@ -272,20 +374,21 @@ class GpuModelOverlayCompositor:
             return rgb.copy(), 0
         h, w = rgb.shape[:2]
         camera = self._bounds_vertices @ pose[:3, :3].T + pose[:3, 3]
-        if self._bounds_vertices is not self.model_vertices and not np.all(camera[:, 2] > 0.02):
-            # A bound crossing the near plane cannot be projected as a whole.
-            camera = self.model_vertices @ pose[:3, :3].T + pose[:3, 3]
         visible = camera[:, 2] > 0.02
         if not visible.any():
             return rgb.copy(), 0
-        c = camera[visible]
-        px = (c @ K[:2].T) / c[:, 2:3]
-        x0, y0 = np.floor(px.min(axis=0)).astype(int) - 2
-        x1, y1 = np.ceil(px.max(axis=0)).astype(int) + 3
-        x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
-        if x1 <= x0 or y1 <= y0:
-            return rgb.copy(), 0
+        if visible.all():
+            px = (camera @ K[:2].T) / camera[:, 2:3]
+            x0, y0 = np.floor(px.min(axis=0)).astype(int) - 2
+            x1, y1 = np.ceil(px.max(axis=0)).astype(int) + 3
+            x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
+            if x1 <= x0 or y1 <= y0:
+                return rgb.copy(), 0
+        else:
+            # Projecting only surviving corners can crop near-plane intersections.
+            x0, y0, x1, y1 = 0, 0, w, h
         mvp = GpuDecalCompositor._projection(K, w, h) @ pose.astype(np.float32)
+        matrix = mvp.T.astype(np.float32).tobytes()
         with self._ctx:
             self._ensure_fbo((w, h))
             self._fbo.use()
@@ -294,30 +397,52 @@ class GpuModelOverlayCompositor:
             self._fbo.color_mask = (True, True, True, True)
             self._fbo.clear(0, 0, 0, 0, 1)
             if self._target is not None:
-                self._depth_program['mvp'].write(mvp.T.astype(np.float32).tobytes())
+                self._depth_program['mvp'].write(matrix)
                 self._fbo.color_mask = (False, False, False, False)
                 self._target_vao.render()
                 self._fbo.color_mask = (True, True, True, True)
-            self._program['mvp'].write(mvp.T.astype(np.float32).tobytes())
+            self._ctx.enable(self._ctx.BLEND)
+            if self._shadow_vao is not None:
+                self._shadow_program['mvp'].write(matrix)
+                self._fbo.depth_mask = False
+                self._shadow_vao.render()
+                self._fbo.depth_mask = True
+            self._program['mvp'].write(matrix)
             self._program['pose'].write(pose.T.astype(np.float32).tobytes())
+            if self._scene_lighting:
+                tint, exposure = _scene_light(rgb[y0:y1, x0:x1])
+                self._program['u_light_tint'].value = tint
+                self._program['u_light_exposure'].value = exposure
             if self._texture is not None:
                 self._texture.use(0)
             self._vao.render()
             raw = self._fbo.read(viewport=(x0, h-y1, x1-x0, y1-y0), components=4)
         rgba = np.frombuffer(raw, np.uint8).reshape(y1-y0, x1-x0, 4)[::-1]
-        alpha = rgba[..., 3].astype(np.float32) * (alpha_mult / 255.0)
+        weight = alpha_mult
         if visibility_alpha is not None:
             mask = np.asarray(visibility_alpha, dtype=np.float32)
-            if mask.ndim != 2 or min(mask.shape) == 0 or not np.isfinite(mask).all():
+            # A double sum of finite float32 mask values cannot overflow. This
+            # checks even off-ROI values without allocating a frame-sized bitmap.
+            if mask.ndim != 2 or min(mask.shape) == 0 or not math.isfinite(cv2.sumElems(mask)[0]):
                 raise ValueError('visibility_alpha must be a finite non-empty 2D array')
             if mask.shape != (h, w):
                 mask = cv2.resize(mask, (w, h), interpolation=cv2.INTER_NEAREST)
-            alpha *= np.clip(mask[y0:y1, x0:x1], 0, 1)
-        count = int(np.count_nonzero(alpha > 1 / 255.0))
+            weight = np.clip(mask[y0:y1, x0:x1], 0, 1)
+            if alpha_mult != 1.:
+                weight *= alpha_mult
+        coverage = rgba[..., 3].astype(np.float32) * weight
+        count = int(np.count_nonzero(coverage > 1.))
         out = rgb.copy()
         if count:
             base = out[y0:y1, x0:x1]
-            result = base.astype(np.float32) * (1 - alpha[..., None]) + rgba[..., :3] * alpha[..., None]
+            if not np.any((coverage > 0.) & (coverage < 255.)):
+                # Opaque patches and binary visibility need no float RGB blend.
+                cv2.copyTo(cv2.cvtColor(rgba, cv2.COLOR_RGBA2RGB), coverage.astype(np.uint8), base)
+                return out, count
+            # RGB in the FBO already includes coverage; apply external visibility
+            # and fade to both premultiplied color and alpha exactly once.
+            color_weight = weight[..., None] if visibility_alpha is not None else weight
+            result = base * (1 - coverage[..., None] / 255.) + rgba[..., :3].astype(np.float32) * color_weight
             base[:] = np.rint(np.clip(result, 0, 255)).astype(np.uint8)
         return out, count
 
