@@ -22,8 +22,9 @@ import numpy as np
 from PIL import Image
 
 from .design_generator import GeneratedAsset, asset_from_image, asset_from_mesh_bytes, asset_from_prompt, provider_from_env
-from .gpu_model_overlay import GpuModelOverlayCompositor, SurfaceMount
-from .live_pipeline import LiveARSession, PlacementConfig, estimate_pinhole_K
+from .gpu_model_overlay import (GpuModelOverlayCompositor, SurfaceMount, _apply_mount_geometry,
+                                _arc_triangles, _mount_transform, _shadow_patch)
+from .live_pipeline import LiveARSession, PlacementConfig, _quad_asset, estimate_pinhole_K
 
 
 DEFAULT_CACHE = Path('.cache/hd-showcase')
@@ -238,6 +239,69 @@ def _placement_info(cfg):
                 lift_mm=cfg.lift_m * 1000, rotation_deg=cfg.rotation_deg, scale=cfg.scale)
 
 
+def _rounded(array, digits):
+    # Round in double precision so JSON doesn't expand a float32's binary tail.
+    return np.asarray(array, dtype=np.float64).ravel().round(digits).tolist()
+
+
+def _index_corners(corners):
+    # Keep UV seams and discontinuous normals/color when indexing newly bisected edges.
+    vertices, indices = np.unique(corners, axis=0, return_inverse=True)
+    return vertices, indices.ravel()
+
+
+def _mounted_mesh(asset, mounts, revision, texture_png):
+    model = asset.mode == 'model_3d'
+    if model:
+        verts, faces, normals, uv, colors = asset._mesh_attributes()
+        textured = asset.uvs is not None and (asset.source_kind == 'image' or asset.metadata.get('use_texture_rgba') is True)
+        lo, hi = verts.min(axis=0), verts.max(axis=0)
+    else:
+        verts, faces, normals, uv = _quad_asset()
+        verts = verts * asset.size_m
+        textured = True
+
+    material = uv if textured else colors
+    positions, rotated, materials, indices = [], [], [], []
+    shadows, shadow_indices = [], []
+    offset = shadow_offset = 0
+    for mount in mounts:
+        frame, spin, origin = _mount_transform(mount)
+        radius = mount.cylinder_radius_m
+        local = verts @ spin.T * mount.scale
+        local[:, 2] += mount.lift_m
+        local_normals, attrs, triangles = normals @ spin.T, material, faces.ravel()
+        if radius is not None:
+            chart = np.column_stack((local, local_normals, attrs))
+            chart, triangles = _index_corners(_arc_triangles(chart[triangles], radius))
+            local, local_normals, attrs = chart[:, :3], chart[:, 3:6], chart[:, 6:]
+        world, world_normals = _apply_mount_geometry(local, frame, origin, radius, local_normals)
+        positions.append(world)
+        rotated.append(world_normals)
+        materials.append(attrs)
+        indices.append(triangles + offset)
+        offset += len(world)
+        if model:
+            # Same 0.2 mm grounded contact patch and arc resolution as the server renderer.
+            patch, triangles = _index_corners(_shadow_patch(lo, hi, mount, frame, spin, origin))
+            shadows.append(patch)
+            shadow_indices.append(triangles + shadow_offset)
+            shadow_offset += len(patch)
+    attrs = np.concatenate(materials)
+    shadow = np.concatenate(shadows) if model else None
+    rgba = None
+    if not textured:
+        rgba = np.rint(np.clip(attrs * (1 if colors.dtype == np.uint8 else 255), 0, 255)).astype(np.uint8)
+        if rgba.shape[1] == 3:
+            rgba = np.column_stack((rgba, np.full(len(rgba), 255, np.uint8)))
+    return dict(mode=asset.mode, revision=revision, positions=_rounded(np.concatenate(positions), 5),
+                normals=_rounded(np.concatenate(rotated), 4), indices=np.concatenate(indices).tolist(),
+                textured=textured, texture_png_b64=texture_png if textured else None,
+                uvs=_rounded(attrs, 4) if textured else None, colors=None if textured else rgba.ravel().tolist(),
+                shadow_quad=dict(positions=_rounded(shadow[:, :3], 5), uvs=_rounded((shadow[:, 3:] + 1) / 2, 4),
+                                 indices=np.concatenate(shadow_indices).tolist()) if model else None)
+
+
 class _CaptureMask:
     """Keep the observed visibility mask; repainting must not step the temporal occluder."""
 
@@ -283,6 +347,8 @@ class StudioEngine:
         self._clips = _discover(Path(cache_root))
         self.current_asset: GeneratedAsset
         self._placement = PlacementConfig()
+        self._revision = 0
+        self._pose_telemetry = None
         self._still = None
         self._session = None
         self._mode = 'none'
@@ -331,6 +397,8 @@ class StudioEngine:
         self._clip, self._reference = None, None
         self._still = None
         self._latest_frame = None
+        self._pose_telemetry = None
+        self._revision += 1
         if old is not None:
             old.close()
 
@@ -347,15 +415,27 @@ class StudioEngine:
     @_on_gl_thread
     def status(self) -> dict:
         return dict(clips=[c.info() for c in self._clips.values()], asset=self._asset_info.copy(),
-                    target_mode=self._mode, telemetry=self._latest_frame.telemetry if self._index >= 0 else {},
+                    target_mode=self._mode, telemetry=self._telemetry(),
                     placement=_placement_info(self._placement),
                     ai_provider_available=provider_from_env() is not None)
+
+    def _telemetry(self):
+        if self._index < 0:
+            return {}
+        return self._pose_telemetry if self._pose_telemetry is not None else self._latest_frame.telemetry
+
+    @_on_gl_thread
+    def mesh_data(self):
+        mounts = (self._session._asset_mounts if self._session is not None else
+                  (SurfaceMount(np.zeros(3), *np.eye(3), lift_m=0.),))
+        return _mounted_mesh(self.current_asset, mounts, self._revision, self._asset_info['preview_png_b64'])
 
     def _install_asset(self, asset):
         info = _metadata(asset)
         if self._session is not None:
             self._session.set_asset(asset)
         self.current_asset, self._asset_info = asset, info
+        self._revision += 1
 
     def _asset_response(self):
         return self._with_repaint(self._asset_info.copy())
@@ -405,18 +485,21 @@ class StudioEngine:
                                   options.get('compare_split', False), options.get('draw_hud', False))
         t = {k: getattr(result, k) for k in ('display_state', 'measured_state', 'total_ms', 'track_ms',
                                              'occlusion_ms', 'composite_ms', 'occluded_fraction', 'painted_pixels')}
-        source, age = 'none', None
-        if result.display_state == 'TRACKING' and result.measured_pose is not None:
-            source, age = 'measured', 0
-        elif result.display_state in ('COASTING', 'FADING'):
-            # Count observations, not differences in camera frame IDs or placement repaints.
-            previous = self._latest_frame.metrics['pose_age'] if self._index >= 0 and index != 0 else None
-            source, age = 'coasting', (previous or 0) + 1
-        t.update(frame_index=index, n_frames=len(self._clip.frames) if self._clip is not None else None,
-                 pose_age=age, tracking_source=source)
-        self._index = index
+        t.update(self._observation(result, index))
+        self._index, self._pose_telemetry = index, None
         self._latest_frame = _RenderedFrame(self._mode, result.composited_rgb.copy(), t)
         return self._latest_frame
+
+    def _observation(self, overlay, index):
+        source, age = 'none', None
+        if overlay.display_state == 'TRACKING' and overlay.measured_pose is not None:
+            source, age = 'measured', 0
+        elif overlay.display_state in ('COASTING', 'FADING'):
+            # Count observations, not differences in camera frame IDs or placement repaints.
+            previous = self._telemetry().get('pose_age') if index != 0 else None
+            source, age = 'coasting', (previous or 0) + 1
+        return dict(frame_index=index, n_frames=len(self._clip.frames) if self._clip is not None else None,
+                    pose_age=age, tracking_source=source)
 
     @_on_gl_thread
     def set_placement(self, *, offset_u_mm=0.0, offset_v_mm=0.0, lift_mm=0.5, rotation_deg=0.0, scale=1.0) -> dict:
@@ -429,10 +512,13 @@ class StudioEngine:
                               lift_m=lift_mm / 1000, rotation_deg=rotation_deg, scale=scale)
         if self._session is not None:
             self._session.set_placement(cfg)
+        if cfg != self._placement:
+            self._revision += 1
         self._placement = cfg
         return self._with_repaint(dict(ok=True, placement=_placement_info(cfg)))
 
     def _with_repaint(self, reply):
+        reply['revision'] = self._revision
         if self._still is not None:
             start = perf_counter()
             rgb, painted = self._still.repaint(self._session.compositor)
@@ -506,6 +592,11 @@ class StudioEngine:
     @_on_gl_thread
     def step_live_frame_bin(self, image_bytes: bytes, frame_id: int, *, enable_occlusion=True,
                             compare_split=False, draw_hud=False, fov_deg=60.) -> _RenderedFrame:
+        rgb, K = self._live_input(image_bytes, frame_id, fov_deg)
+        return self._render(rgb, K, frame_id, frame_id, enable_occlusion=enable_occlusion,
+                            compare_split=compare_split, draw_hud=draw_hud)
+
+    def _live_input(self, image_bytes, frame_id, fov_deg):
         if self._mode != 'instant':
             raise ValueError('Lock an instant target first')
         if type(frame_id) is not int or frame_id <= self._index:
@@ -514,8 +605,28 @@ class StudioEngine:
         if rgb.shape != self._reference[0].shape:
             raise ValueError('Frame dimensions changed; lock a new instant target')
         K = estimate_pinhole_K(rgb.shape[1], rgb.shape[0], fov_deg)
-        return self._render(rgb, K, frame_id, frame_id, enable_occlusion=enable_occlusion,
-                            compare_split=compare_split, draw_hud=draw_hud)
+        return rgb, K
+
+    @_on_gl_thread
+    def track_pose_bin(self, image_bytes, frame_id, *, fov_deg=60.):
+        start = perf_counter()
+        rgb, K = self._live_input(image_bytes, frame_id, fov_deg)
+        track_start = perf_counter()
+        # LiveARSession's instant tracker owns and steps its overlay state machine.
+        # Calling overlay.step again would advance coasting/fading twice per observation.
+        _, state = self._session.tracker.update(rgb, K, frame_id, timestamp_s=None)
+        track_ms = (perf_counter() - track_start) * 1000
+        observation = self._observation(state, frame_id)
+        reply = dict(display_state=state.display_state, measured_state=state.measured_state,
+                     tracking_source=observation['tracking_source'], pose_age=observation['pose_age'],
+                     alpha_mult=round(float(state.alpha), 4),
+                     pose=_rounded(state.render_pose, 6) if state.render_pose is not None else None,
+                     K=_rounded(K, 5), image_size=[rgb.shape[1], rgb.shape[0]], revision=self._revision,
+                     track_ms=round(track_ms, 3), total_ms=round((perf_counter() - start) * 1000, 3))
+        self._still = self._latest_frame = None  # The browser now owns the composite and snapshot.
+        self._pose_telemetry = dict(reply, **{k: observation[k] for k in ('frame_index', 'n_frames')})
+        self._index = frame_id
+        return reply
 
     @_on_gl_thread
     def reset_session(self) -> dict:
@@ -598,7 +709,7 @@ class _StudioHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _json(self, data, code=200):
-        self._send(json.dumps(data, allow_nan=False).encode(), 'application/json; charset=utf-8', code=code)
+        self._send(json.dumps(data, separators=(',', ':'), allow_nan=False).encode(), 'application/json; charset=utf-8', code=code)
 
     def _body(self, content_type, *, allow_empty=False):
         lengths = self.headers.get_all('Content-Length', [])
@@ -657,6 +768,8 @@ class _StudioHandler(BaseHTTPRequestHandler):
                 return self._send(UI_PATH.read_bytes(), 'text/html; charset=utf-8')
             if url.path == '/api/status':
                 return self._json(engine.status())
+            if url.path == '/api/asset/mesh_data':
+                return self._json(engine.mesh_data())
             if url.path == '/api/snapshot':
                 raw = engine.snapshot_png()
                 if raw is None:
@@ -665,12 +778,15 @@ class _StudioHandler(BaseHTTPRequestHandler):
             if url.path == '/api/export':
                 raw, mime, name = engine.export_asset(parse_qs(url.query).get('format', [''])[0])
                 return self._send(raw, mime, name=name)
-        elif url.path in ('/api/session/step_frame_bin', '/api/session/step_clip_bin'):
-            if url.path == '/api/session/step_frame_bin':
+        elif url.path in ('/api/session/step_frame_bin', '/api/session/track_pose_bin', '/api/session/step_clip_bin'):
+            if url.path != '/api/session/step_clip_bin':
                 raw = self._body('image/jpeg')
                 if not raw.startswith(b'\xff\xd8\xff'):
                     raise ValueError('Expected a JPEG frame')
-                frame = engine.step_live_frame_bin(raw, **_frame_query(url.query))
+                options = _frame_query(url.query)
+                if url.path == '/api/session/track_pose_bin':
+                    return self._json(engine.track_pose_bin(raw, **options))
+                frame = engine.step_live_frame_bin(raw, **options)
             else:
                 frame = engine.step_clip_frame_bin(**self._payload('step_clip_frame_bin', allow_empty=True))
             jpeg = frame.jpeg

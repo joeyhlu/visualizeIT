@@ -572,6 +572,83 @@ class TestStudioServer(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_pose_only_tracking_and_mesh_data_endpoints_for_60fps_webgl(self):
+        self.serve()
+        unpack = lambda: self.api('asset/mesh_data')
+        initial = unpack()
+        rgb = np.random.default_rng(907).integers(30, 230, size=(240, 300, 3), dtype=np.uint8)
+        jpeg = image_b64(rgb, 'JPEG')
+        self.api('session/instant', {'image_b64': jpeg, 'bbox_xyxy': [40, 35, 260, 205]})
+        mesh = unpack()
+        self.assertGreater(mesh['revision'], initial['revision'])
+        self.assertEqual(mesh['mode'], 'model_3d')
+        vertices = np.reshape(mesh['positions'], (-1, 3))
+        np.testing.assert_allclose(vertices, self.engine._session.compositor.model_vertices, atol=5.1e-6)
+        self.assertEqual(len(mesh['normals']), vertices.size)
+        self.assertEqual(len(mesh['colors']), len(vertices) * 4)
+        self.assertFalse(mesh['textured'])
+        self.assertIsNone(mesh['texture_png_b64'])
+        indices = np.reshape(mesh['indices'], (-1, 3))
+        self.assertTrue(len(indices) and indices.min() >= 0 and indices.max() < len(vertices))
+        self.assertEqual(len(mesh['shadow_quad']['positions']), 12)
+        self.assertEqual(len(mesh['shadow_quad']['uvs']), 8)
+        self.api('session/placement', {'offset_u_mm': 12})
+        placed = unpack()
+        self.assertGreater(placed['revision'], mesh['revision'])
+        self.assertNotEqual(placed['positions'], mesh['positions'])
+
+        conn = HTTPConnection('127.0.0.1', self.server.server_port, timeout=10)
+        self.addCleanup(conn.close)
+        path = '/api/session/track_pose_bin?frame_id=1&fov_deg=60'
+        session = self.engine._session
+        update, workers = session.tracker.update, []
+
+        def observe(*args, **kwargs):
+            workers.append(threading.current_thread())
+            return update(*args, **kwargs)
+
+        headers = {'Content-Type': 'image/jpeg'}
+        with patch.object(session.tracker, 'update', side_effect=observe), \
+                patch.object(session.compositor, 'composite') as composite, \
+                patch.object(session.occluder, 'estimate') as estimate, \
+                patch('bench.studio_server._encode_jpeg') as encode:
+            conn.request('POST', path, body=base64.b64decode(jpeg), headers=headers)
+            with conn.getresponse() as res:
+                self.assertEqual((res.status, res.headers.get_content_type()), (200, 'application/json'))
+                raw = res.read()
+                self.assertLess(len(raw), 500)
+                pose = json.loads(raw)
+            self.assertEqual(workers, [self.engine._gl_thread])
+            composite.assert_not_called()
+            estimate.assert_not_called()
+            encode.assert_not_called()
+        self.assertEqual((pose['display_state'], pose['measured_state'], pose['tracking_source'], pose['pose_age']),
+                         ('TRACKING', 'tracking', 'measured', 0))
+        self.assertEqual((len(pose['pose']), len(pose['K']), pose['image_size']), (16, 9, [300, 240]))
+        self.assertTrue(0 < pose['alpha_mult'] <= 1)
+        self.assertTrue(0 < pose['track_ms'] <= pose['total_ms'])
+        self.assertEqual(pose['revision'], placed['revision'])
+        self.assertEqual(self.api('status')['telemetry']['frame_index'], 1)
+        swapped = self.api('generate/prompt', {'prompt': 'gold royal crown', 'mode': 'decal_2d'})
+        self.assertNotIn('frame', swapped)  # No stale server frame to repaint in the native video path.
+        decal = unpack()
+        self.assertGreater(decal['revision'], placed['revision'])
+        self.assertTrue(decal['textured'])
+        self.assertEqual((len(decal['uvs']), len(decal['indices'])), (8, 6))
+        self.assert_image(decal['texture_png_b64'], 'PNG')
+
+        # Both endpoints advance one shared tracker and reject the same frame ID rules.
+        with self.assertRaises(HTTPError) as err:
+            self.api('session/step_frame', {'image_b64': jpeg, 'frame_id': 1})
+        with err.exception as res:
+            self.assertEqual(res.code, 400)
+        next_frame = self.api('session/step_frame', {'image_b64': jpeg, 'frame_id': 2})
+        self.assertEqual(next_frame['telemetry']['display_state'], 'TRACKING')
+        conn.request('POST', path, body=b'', headers={**headers, 'Content-Length': str(MAX_BODY + 1)})
+        with conn.getresponse() as res:
+            self.assertEqual((res.status, res.getheader('Connection')), (413, 'close'))
+            self.assertIn('12 MiB', json.load(res)['error'])
+
     def test_telemetry_exposes_honest_pose_age_and_tracking_source(self):
         sequence = [('TRACKING', 0, 'measured'), ('COASTING', 1, 'coasting'),
                     ('COASTING', 2, 'coasting'), ('FADING', 3, 'coasting'),

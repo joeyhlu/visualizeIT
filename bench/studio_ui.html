@@ -9,7 +9,7 @@
 aside{min-width:0}section.controls{border-bottom:1px solid var(--line);padding:0 0 18px;margin:0 0 18px}h1,h2,p{margin:0}h1{font-size:clamp(22px,2.4vw,36px);letter-spacing:-.04em}h2{font-size:17px;margin-bottom:12px;letter-spacing:-.025em}h2 small{font:12px monospace;color:var(--accent);margin-right:8px}.stack{display:grid;gap:10px}.pair,.segments,.row,.chips,.exports{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.pair>*{flex:1;min-width:0}.segments{padding:3px;gap:3px;background:#0d0f10;border:1px solid var(--line);border-radius:5px}.segments button{flex:1;min-width:0;background:transparent;border-color:transparent;padding:6px 3px;font-size:13px}.segments button[aria-pressed=true]{color:var(--ink);background:#33383a;border-color:#494f51}button,select,input:not([type=checkbox],[type=range],[type=file]),.fileBtn{font:inherit;color:var(--ink);background:var(--panel);border:1px solid #52585a;border-radius:4px;padding:8px 10px}button,.fileBtn,select{cursor:pointer}button:enabled:hover,.fileBtn:hover{border-color:var(--accent)}button.primary{background:var(--accent);border-color:var(--accent);color:#182116;font-weight:650}button:disabled,select:disabled{opacity:.5;cursor:not-allowed}:focus-visible{outline:2px solid var(--accent);outline-offset:3px}input[type=range],input[type=checkbox]{accent-color:var(--accent)}input[type=range]{width:100%;margin:2px 0}label,.hint,.assetMeta,.fileBtn{font-size:13px}.hint,.assetMeta,.meter dt{color:var(--muted)}label.line{display:flex;align-items:center;gap:6px}label.field{display:grid;gap:4px}output{color:var(--accent);font-variant-numeric:tabular-nums}.chips{gap:4px}.chips button{font-size:12px;padding:4px 7px;border-radius:20px}.drop{padding:12px;border:1px dashed #737a7b;border-radius:4px;overflow-wrap:anywhere}.drop.over{border-color:var(--accent);background:var(--active)}input[type=file]{width:100%;font-size:13px}.preview{display:flex;gap:12px;align-items:center}.checker{width:80px;height:80px;flex:none;border:1px solid var(--line);border-radius:4px;background:repeating-conic-gradient(#394044 0 25%,#292e31 0 50%) 0 0/14px 14px}.checker img{width:100%;height:100%;object-fit:contain}.assetMeta{font-variant-numeric:tabular-nums}.exports{gap:10px;margin-top:5px}.exports a{font-size:12px;color:var(--accent);text-underline-offset:3px}.exports a[aria-disabled=true]{color:var(--muted);text-decoration:none}
 .stage{position:sticky;align-self:start;top:18px;min-width:0}.stageHead{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin:0 0 12px}.stageHead span{font:13px monospace;color:var(--muted)}.screen{border:1px solid var(--line);background:#0b0d0e;display:grid;place-items:center;position:relative;min-height:180px}.empty{min-height:clamp(210px,32vw,520px);display:grid;align-content:center;justify-items:center;gap:10px;text-align:center;padding:20px}.empty svg{color:#717a78;margin-bottom:8px}.empty strong{font-size:20px;font-weight:550}.screen canvas{display:block;width:100%;height:auto}.selecting{cursor:crosshair;touch-action:none}.meter{display:flex;flex-wrap:wrap;gap:14px 24px;padding:14px 0;margin:0;border-bottom:1px solid var(--line)}.meter dt{font-size:12px}.meter dd{margin:2px 0 0;font:15px ui-monospace,monospace}.notice{margin:12px 0;color:var(--muted);overflow-wrap:anywhere}.notice.error{color:#ffb1a2}.stageTools{margin:12px 0}.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}[hidden]{display:none!important}
 @media(max-width:820px){main{grid-template-columns:minmax(250px,290px) minmax(0,1fr);gap:16px}.meter{gap:8px 14px}.stageHead{display:block}}@media(max-width:680px){main{display:flex;flex-direction:column}.stage{position:static;order:-1;width:100%}.empty{min-height:170px}.stageHead{display:flex}.screen canvas{max-width:100%}.meter{padding:8px 0}.notice{margin:6px 0}header{padding-block:8px}}
-#view.placeable{cursor:grab;touch-action:none}#view.placeable.dragging{cursor:grabbing}
+.screen.placeable{cursor:grab;touch-action:none}.screen.placeable.dragging{cursor:grabbing}.screen.native{min-height:0}#liveVideo{display:block;width:100%;height:auto;min-width:0}#glOverlay{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 #state{display:inline-block;padding:0 6px;border:1px solid currentColor;border-radius:4px;color:var(--muted)}
 #state[data-source=measured]{color:var(--accent)}#state[data-source=coasting]{color:#e8c148}#state[data-state=LOST]{color:#ffb1a2}
 #meshTint{padding:2px;width:36px;height:24px;cursor:pointer}#assetTitle{overflow-wrap:anywhere}
@@ -72,6 +72,7 @@ summary{cursor:pointer;color:var(--muted);font-size:13px;padding:4px 0}summary:h
   <div class="screen"><div id="empty" class="empty"><strong>See your design in AR</strong><p class="hint" id="startHint">Play a demo clip or try it on an object of your own.</p>
     <div class="quickActions"><button id="quickDemo" class="primary" disabled>▶ Try Instant 3D Demo</button><div class="pair"><button id="quickCam">📷 Start Live Webcam</button><button id="quickPhoto">🖼 Try With a Photo</button></div></div>
   </div><canvas id="view" aria-label="Live frame and target selection area" hidden></canvas>
+    <video id="liveVideo" autoplay muted playsinline hidden aria-label="Live webcam"></video><canvas id="glOverlay" hidden aria-hidden="true"></canvas>
     <div id="busyOverlay" class="busyOverlay" aria-hidden="true" hidden><span class="spinner"></span><strong id="busyMessage"></strong></div>
   </div>
   <div class="stageTools" id="boxTools" hidden><p>Drag a box over your object → then click Lock &amp; Track</p><div class="row"><button id="quickLock" class="primary" disabled>Lock &amp; Track Object</button><button id="redraw">Redraw</button><span class="hint" id="boxInfo">Minimum 32 × 32 px</span></div></div>
@@ -85,19 +86,21 @@ const $ = id => document.getElementById(id);
 const view = $('view'), ctx = view.getContext('2d');
 // The clean source buffer never contains selection chrome or composited artwork.
 const source = document.createElement('canvas'), src = source.getContext('2d');
-const video = document.createElement('video'); video.muted = true; video.playsInline = true;
+const video = $('liveVideo'), overlayCanvas = $('glOverlay'), screenEl = view.parentElement;
 let mode = 'model_3d', designSource = 'prompt', designFile = null, meshFile = null, stream = null, stillImage = null;
 let active = null, selecting = false, frozen = false, box = null, anchor = null;
 let lastAsset = null, lastTelemetry = null, facingMode = 'environment';
 let busy = false, playing = false, inFlight = false, epoch = 0, frameId = 0, lastDisplay = 0, frameRendered = false;
 const displayIntervals = [];
+let renderer, native = false, sample = null, filtered = null, drawTime = 0, nativeRAF = 0;
+let desiredRevision = -1, firstPoseRevision = -1, loadingMesh = false, refreshFrame = false, cameraOcc = false, otherOcc = true;
 const placementInputs = [...document.querySelectorAll('#placement input[type=range]')];
 let placementDue = null;
 let slide = null, wheelInput = null, wheelRemainder = 0;
 const notice = (text, error=false) => { $('notice').textContent = text; $('notice').classList.toggle('error',error); };
 function pressed(first, second, yes) { $(first).setAttribute('aria-pressed',String(yes)); $(second).setAttribute('aria-pressed',String(!yes)); }
 function sync() {
-  view.classList.toggle('placeable', !!active && !selecting);
+  screenEl.classList.toggle('placeable', !!active && !selecting); syncLayers();
   $('busyOverlay').hidden = !busy; $('boxTools').hidden = !selecting;
   $('generate').disabled = busy || (designSource === 'picture' && !designFile) || (designSource === 'mesh' && !meshFile);
   $('designFile').disabled = $('meshFile').disabled = busy;
@@ -112,7 +115,13 @@ function sync() {
 }
 $('snapshot').onclick = () => {
   const link = document.createElement('a');
-  link.href = '/api/snapshot'; link.download = 'visualizeit-snapshot.png';
+  if (native) {
+    const canvas = document.createElement('canvas'); canvas.width=video.videoWidth; canvas.height=video.videoHeight;
+    const context=canvas.getContext('2d'); context.drawImage(video,0,0);
+    drawOverlay(performance.now()); // The default WebGL drawing buffer isn't preserved after presentation.
+    context.drawImage(overlayCanvas,0,0); link.href=canvas.toDataURL('image/png');
+  } else link.href = '/api/snapshot';
+  link.download = 'visualizeit-snapshot.png';
   document.body.append(link); link.click(); link.remove();
 };
 async function api(path, body) {
@@ -125,6 +134,120 @@ async function fetchJpeg(path, type, body) {
   const res = await fetch('/api/session/' + path, {method:'POST', headers:{'Content-Type':type}, body});
   if (!res.ok) throw Error((await res.json()).error || `HTTP ${res.status}`);
   return {telemetry:JSON.parse(res.headers.get('X-Studio-Telemetry')), blob:await res.blob()};
+}
+
+// GPU resources belong to one revision. Tracking only changes uniforms, never buffers.
+function makeRenderer(canvas) {
+  const gl=canvas.getContext('webgl2',{alpha:true,premultipliedAlpha:true});
+  if (!gl) return null;
+  const program=gl.createProgram();
+  function shader(type, source) {
+    const s=gl.createShader(type); gl.shaderSource(s,'#version 300 es\n'+source); gl.compileShader(s);
+    if (!gl.getShaderParameter(s,gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(s));
+    gl.attachShader(program,s); gl.deleteShader(s);
+  }
+  shader(gl.VERTEX_SHADER,`layout(location=0) in vec3 p; layout(location=1) in vec3 n;
+    layout(location=2) in vec2 uv; layout(location=3) in vec4 color;
+    uniform mat4 pose; uniform vec4 intr; uniform float skew; uniform vec2 size;
+    out vec2 texUV; out vec4 tint; out vec3 normal,eye;
+    void main(){ mat4 cv=transpose(pose); vec3 q=(cv*vec4(p,1.)).xyz;
+      vec2 pixel=vec2(intr.x*q.x+skew*q.y,intr.y*q.y)+(intr.zw+0.5)*q.z;
+      const float nearZ=.02,farZ=100.;
+      gl_Position=vec4((2.*pixel/size-q.z)*vec2(1.,-1.),((farZ+nearZ)*q.z-2.*farZ*nearZ)/(farZ-nearZ),q.z);
+      normal=mat3(cv)*n; eye=-q; texUV=uv; tint=color; }`);
+  shader(gl.FRAGMENT_SHADER,`precision highp float; in vec2 texUV; in vec4 tint; in vec3 normal,eye;
+    uniform sampler2D artwork; uniform int kind; uniform float fade; out vec4 outColor;
+    void main(){ if(kind==3){float r=length(2.*texUV-1.); outColor=vec4(0.,0.,0.,.32*(1.-smoothstep(.15,1.,r))*fade);return;}
+      vec4 c=kind==0?tint:texture(artwork,vec2(texUV.x,1.-texUV.y)); if(c.a<.005) discard;
+      if(kind!=2){vec3 n=normalize(normal),v=normalize(eye),l=normalize(vec3(-.4,-.55,-.73));
+        c.rgb=c.rgb*(.40-.10*n.y+.58*max(dot(n,l),0.))+.16*pow(max(dot(n,normalize(l+v)),0.),30.)+.10*pow(1.-abs(dot(n,v)),3.);}
+      outColor=vec4(c.rgb,c.a*fade); }`);
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program,gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program));
+  gl.useProgram(program); gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.enable(gl.BLEND);
+  gl.blendFuncSeparate(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+  const u=Object.fromEntries(['pose','intr','skew','size','fade','kind'].map(k=>[k,gl.getUniformLocation(program,k)]));
+  let mesh=null, shadow=null, texture=null, kind=0;
+  function geometry(data, indices) {
+    const vao=gl.createVertexArray(), buffers=[]; gl.bindVertexArray(vao);
+    function upload(target, array) {
+      const b=gl.createBuffer(); buffers.push(b); gl.bindBuffer(target,b); gl.bufferData(target,array,gl.STATIC_DRAW);
+    }
+    for (const [i,key,num] of [[0,'positions',3],[1,'normals',3],[2,'uvs',2],[3,'colors',4]]) if(data[key]) {
+      const bytes=i===3; upload(gl.ARRAY_BUFFER,bytes?new Uint8Array(data[key]):new Float32Array(data[key]));
+      gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i,num,bytes?gl.UNSIGNED_BYTE:gl.FLOAT,bytes,0,0);
+    }
+    upload(gl.ELEMENT_ARRAY_BUFFER,new Uint32Array(indices)); gl.bindVertexArray(null);
+    return {draw(){gl.bindVertexArray(vao); gl.drawElements(gl.TRIANGLES,indices.length,gl.UNSIGNED_INT,0);},
+      free(){gl.deleteVertexArray(vao); for(const b of buffers)gl.deleteBuffer(b);}};
+  }
+  return {revision:-1, install(data,img) {
+    mesh?.free(); shadow?.free(); gl.deleteTexture(texture); mesh=geometry(data,data.indices); shadow=null;
+    if(data.shadow_quad)shadow=geometry(data.shadow_quad,data.shadow_quad.indices);
+    texture=gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D,texture);
+    if(img) gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,img);
+    else gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array([255,255,255,255]));
+    for(const k of [gl.TEXTURE_MAG_FILTER,gl.TEXTURE_MIN_FILTER])gl.texParameteri(gl.TEXTURE_2D,k,gl.LINEAR);
+    for(const k of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T])gl.texParameteri(gl.TEXTURE_2D,k,gl.CLAMP_TO_EDGE);
+    kind=data.mode==='decal_2d'?2:data.textured?1:0; this.revision=data.revision;
+  }, draw(s,pose) {
+    gl.viewport(0,0,canvas.width,canvas.height); gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+    // Keep this target's installed buffers visible until its replacement is ready.
+    if (!mesh || !s || !pose || s.alpha_mult<=0 || this.revision<firstPoseRevision) return;
+    const k=s.K; gl.uniformMatrix4fv(u.pose,false,pose); gl.uniform4f(u.intr,k[0],k[4],k[2],k[5]); gl.uniform1f(u.skew,k[1]);
+    gl.uniform2f(u.size,...s.image_size); gl.uniform1f(u.fade,s.alpha_mult);
+    if(shadow){gl.depthMask(false); gl.uniform1i(u.kind,3); shadow.draw(); gl.depthMask(true);}
+    gl.uniform1i(u.kind,kind);
+    if(kind!==2 && s.alpha_mult<1){gl.colorMask(false,false,false,false); mesh.draw(); gl.colorMask(true,true,true,true);}
+    mesh.draw(); gl.bindVertexArray(null);
+  }};
+}
+
+function syncLayers() {
+  const eligible=active==='instant' && stream && !$('occ').checked && !$('split').checked;
+  if (eligible && renderer===undefined) { try { renderer=makeRenderer(overlayCanvas); } catch { renderer=null; } }
+  const next=!!(eligible && renderer);
+  if(next===native)return;
+  native=next; sample=filtered=null; drawTime=lastDisplay=0; displayIntervals.length=0;
+  video.hidden=overlayCanvas.hidden=!native; view.hidden=native || !(active || selecting); screenEl.classList.toggle('native',native);
+  cancelAnimationFrame(nativeRAF);
+  if(native) { renderer.draw(null,null); nativeRAF=requestAnimationFrame(presentNative); }
+}
+function fallback(reason) {
+  renderer=null; syncLayers(); refreshFrame=true; notice(`${reason} Using server-rendered frames.`,true);
+}
+overlayCanvas.addEventListener('webglcontextlost',e=>{e.preventDefault(); fallback('WebGL context lost.');});
+overlayCanvas.addEventListener('webglcontextrestored',()=>{renderer=undefined; syncLayers(); refreshFrame=true;});
+async function ensureMesh(revision) {
+  desiredRevision=Math.max(desiredRevision,revision);
+  if(!native || loadingMesh || renderer.revision>=desiredRevision)return;
+  loadingMesh=true; const owner=renderer;
+  try {
+    const data=await api('asset/mesh_data'); let img=null;
+    if(data.textured){img=new Image(); img.src='data:image/png;base64,'+data.texture_png_b64; await img.decode();}
+    if(native && renderer===owner && data.revision>=desiredRevision){owner.install(data,img); desiredRevision=data.revision;}
+  } catch(e) { if(native && renderer===owner)fallback(e.message); }
+  finally { loadingMesh=false; if(native && renderer.revision<desiredRevision)void ensureMesh(desiredRevision); }
+}
+function smoothPose(previous,goal,mix) {
+  if(!previous)return new Float32Array(goal);
+  for(let i=0;i<12;i++)previous[i]+=(goal[i]-previous[i])*mix;
+  // Gram-Schmidt on the interpolated rotation rows; translations are at indices 3, 7 and 11.
+  const p=previous, nx=Math.hypot(p[0],p[1],p[2]); if(nx<1e-5)return new Float32Array(goal);
+  for(let i=0;i<3;i++)p[i]/=nx;
+  const dot=p[0]*p[4]+p[1]*p[5]+p[2]*p[6]; for(let i=0;i<3;i++)p[i+4]-=dot*p[i];
+  const ny=Math.hypot(p[4],p[5],p[6]); if(ny<1e-5)return new Float32Array(goal);
+  for(let i=4;i<7;i++)p[i]/=ny;
+  p[8]=p[1]*p[6]-p[2]*p[5]; p[9]=p[2]*p[4]-p[0]*p[6]; p[10]=p[0]*p[5]-p[1]*p[4]; return p;
+}
+function drawOverlay(now) {
+  if(overlayCanvas.width!==video.videoWidth || overlayCanvas.height!==video.videoHeight){overlayCanvas.width=video.videoWidth; overlayCanvas.height=video.videoHeight;}
+  filtered=sample?.pose ? smoothPose(filtered,sample.pose,1-Math.exp(-Math.max(0,now-drawTime)/45)) : null;
+  drawTime=now; renderer.draw(sample,filtered);
+}
+function presentNative(now) {
+  if(!native)return;
+  drawOverlay(now); if(playing)displayRate(now); nativeRAF=requestAnimationFrame(presentNative);
 }
 async function action(label, fn) {
   if (busy) return; busy = true; $('busyMessage').textContent = label; sync(); notice(label);
@@ -172,7 +295,8 @@ function placementValues() { return Object.fromEntries(placementInputs.map(input
 $('copyDiag').onclick = async () => {
   const snapshot = {state:$('state').dataset.state || 'WAITING', fps:parseFloat($('fps').textContent) || null,
     telemetry:lastTelemetry, placement:placementValues(), asset:lastAsset, target_mode:active || 'none',
-    viewport:{width:window.innerWidth, height:window.innerHeight, frame_width:view.hidden ? null : view.width, frame_height:view.hidden ? null : view.height}};
+    viewport:{width:window.innerWidth, height:window.innerHeight, frame_width:native ? video.videoWidth : view.hidden ? null : view.width,
+      frame_height:native ? video.videoHeight : view.hidden ? null : view.height}, renderer:native ? 'webgl2' : 'server'};
   try { await navigator.clipboard.writeText(JSON.stringify(snapshot,null,2)); notice('Diagnostics copied.'); }
   catch { notice('Could not copy diagnostics. Check clipboard permission or open the studio on localhost.',true); }
 };
@@ -215,13 +339,16 @@ $('generate').onclick = () => action('Generating design…',async () => {
     result = await api('generate/prompt',{...options,prompt:$('prompt').value,use_env_provider:!$('useProvider').disabled && $('useProvider').checked});
   }
   showAsset(result);
-  if (active && !playing && result.frame) await display(result.frame,epoch);
+  if (native) void ensureMesh(result.revision);
+  else if (active && !playing && result.frame) await display(result.frame,epoch);
   notice(active ? 'Design applied to the active target.' : selecting ? 'Design ready. Lock your selection to see it.' : 'Design ready. Try a demo, webcam or photo in the viewport.');
 });
 function pause() {
+  if (active==='instant' && stream) video.pause();
   playing = false; epoch++; lastDisplay = 0; displayIntervals.length = 0; $('fps').textContent = '—'; sync();
 }
-function stopCamera() { if (stream) stream.getTracks().forEach(t => t.stop()); video.srcObject = null; stream = null; }
+function stopCamera() { if(stream){stream.getTracks().forEach(t=>t.stop()); cameraOcc=$('occ').checked; $('occ').checked=otherOcc;}
+  video.srcObject=null; stream=null; }
 function showState(state='WAITING', source='none', age=null) {
   const badge=$('state'); badge.dataset.state=state; badge.dataset.source=source;
   badge.textContent=source==='coasting' && Number.isInteger(age) ? `${state} (+${age}f)` : state;
@@ -229,6 +356,7 @@ function showState(state='WAITING', source='none', age=null) {
 function clearMeter() { lastTelemetry = null; showState(); for (const id of ['times','fraction','painted','fps']) $(id).textContent = '—'; }
 function clearTarget() {
   pause(); stopCamera(); active = stillImage = box = anchor = null; selecting = frozen = false; frameRendered = false;
+  refreshFrame=false;
   endSlide(); wheelInput=null; wheelRemainder=0;
   view.hidden = true; $('empty').hidden = false; view.classList.remove('selecting');
   $('frameNo').textContent = 'No target'; clearMeter(); sync();
@@ -255,8 +383,10 @@ async function display(data, token) {
     if (token !== epoch) return;
     showCanvas(img.width,img.height); ctx.drawImage(img,0,0);
   } finally { if (url) URL.revokeObjectURL(url); } // canvas owns its painted pixels
-  const t = data.telemetry, now = performance.now();
-  lastTelemetry = t;
+  displayRate(performance.now(),data.telemetry.total_ms); updateMeter(data.telemetry);
+  frameRendered = true; sync();
+}
+function displayRate(now, totalMs=0) {
   if (playing) {
     if (lastDisplay) {
       const interval = now - lastDisplay;
@@ -266,14 +396,16 @@ async function display(data, token) {
         const average = displayIntervals.reduce((sum,value) => sum + value, 0) / displayIntervals.length;
         $('fps').textContent = (1000 / average).toFixed(1);
       }
-    } else if (t.total_ms > 0) {
-      $('fps').textContent = (1000 / t.total_ms).toFixed(1);
+    } else if (totalMs > 0) {
+      $('fps').textContent = (1000 / totalMs).toFixed(1);
     }
     lastDisplay = now;
-  } else if (t.total_ms > 0) {
-    $('fps').textContent = (1000 / t.total_ms).toFixed(1);
+  } else if (totalMs > 0) {
+    $('fps').textContent = (1000 / totalMs).toFixed(1);
   }
-  frameRendered = true; sync();
+}
+function updateMeter(t) {
+  lastTelemetry=t;
   showState(t.display_state,t.tracking_source,t.pose_age);
   $('times').textContent=[t.track_ms,t.occlusion_ms,t.composite_ms].map(v=>Number.isFinite(v) ? v.toFixed(1) : '—').join(' / ');
   $('fraction').textContent=Number.isFinite(t.occluded_fraction) ? (100*t.occluded_fraction).toFixed(1)+'%' : '—';
@@ -288,7 +420,8 @@ function capture() {
   const img = stillImage || video;
   const w = stillImage ? img.naturalWidth : img.videoWidth, h = stillImage ? img.naturalHeight : img.videoHeight;
   if (!w || !h) throw Error('Camera did not provide a frame.');
-  const scale = Math.min(1,960/w,720/h), width = Math.max(1,Math.round(w*scale)), height = Math.max(1,Math.round(h*scale));
+  // Lock and all later observations must have identical dimensions, even across a split-mode switch.
+  const scale = Math.min(1,(stillImage?960:480)/w,720/h), width = Math.max(1,Math.round(w*scale)), height = Math.max(1,Math.round(h*scale));
   if (source.width !== width || source.height !== height) { source.width = width; source.height = height; }
   src.drawImage(img,0,0,width,height);
 }
@@ -304,7 +437,8 @@ function beginSelection() {
 async function openCamera(constraints) {
   clearTarget();
   if (!navigator.mediaDevices?.getUserMedia) throw Error('Camera access requires localhost or HTTPS. You can upload a frame instead.');
-  stream = await navigator.mediaDevices.getUserMedia({video:{width:{ideal:960},height:{ideal:540},...constraints},audio:false});
+  stream = await navigator.mediaDevices.getUserMedia({video:{width:{ideal:960},height:{ideal:540},frameRate:{ideal:60},...constraints},audio:false});
+  otherOcc=$('occ').checked; $('occ').checked=cameraOcc; // Live defaults to native video; mask opts back into server rendering.
   try { video.srcObject=stream; await video.play(); beginSelection(); } catch (e) { clearTarget(); throw e; }
 }
 $('startCam').onclick = () => action('Waiting for camera permission…', () => openCamera({facingMode:{ideal:facingMode}}));
@@ -328,45 +462,45 @@ function point(e) {
 }
 function moveBox(e) { const [x,y] = point(e); box = [Math.min(anchor[0],x),Math.min(anchor[1],y),Math.max(anchor[0],x),Math.max(anchor[1],y)]; paintSelection(); }
 const clampRange = (input,value) => Math.max(+input.min,Math.min(+input.max,value));
-function endSlide() { slide=null; view.classList.remove('dragging'); }
+function endSlide() { slide=null; screenEl.classList.remove('dragging'); }
 function moveSlide(e) {
   const u=$('offset_u_mm'), v=$('offset_v_mm'), oldU=u.value, oldV=v.value;
   u.value=clampRange(u,slide.u+(e.clientX-slide.x)*slide.mmPerPx);
   v.value=clampRange(v,slide.v+(e.clientY-slide.y)*slide.mmPerPx);
   if (u.value!==oldU || v.value!==oldV) queuePlacement();
 }
-view.onpointerdown = e => {
+screenEl.onpointerdown = e => {
   if (!e.isPrimary || e.button!==0) return;
   if (selecting && !busy) {
-    frozen=true; $('boxInfo').textContent='Minimum 32 × 32 px'; view.setPointerCapture(e.pointerId); anchor=point(e); moveBox(e); sync();
+    frozen=true; $('boxInfo').textContent='Minimum 32 × 32 px'; screenEl.setPointerCapture(e.pointerId); anchor=point(e); moveBox(e); sync();
   } else if (active && !selecting && !slide) {
-    const r=view.getBoundingClientRect();
+    const r=screenEl.getBoundingClientRect();
     slide={id:e.pointerId,x:e.clientX,y:e.clientY,u:+$('offset_u_mm').value,v:+$('offset_v_mm').value,
            mmPerPx:120/Math.max(1,Math.min(r.width,r.height))};
-    view.setPointerCapture(e.pointerId); view.classList.add('dragging');
+    screenEl.setPointerCapture(e.pointerId); screenEl.classList.add('dragging');
   }
 };
-view.onpointermove = e => {
+screenEl.onpointermove = e => {
   if (slide?.id===e.pointerId) moveSlide(e);
   else if (anchor && e.isPrimary) moveBox(e);
 };
-view.onpointerup = e => {
+screenEl.onpointerup = e => {
   if (slide?.id===e.pointerId) { moveSlide(e); endSlide(); return; }
   if (!anchor || !e.isPrimary) return; moveBox(e); anchor=null;
   if (box[2]-box[0]<32 || box[3]-box[1]<32) { box=null; notice('Select a box at least 32 × 32 pixels.',true); }
   else { $('boxInfo').textContent=`Selection: ${box[2]-box[0]} × ${box[3]-box[1]} px`; notice('Selection ready. Lock the target to track it.'); }
   paintSelection(); sync();
 };
-view.onpointercancel = view.onlostpointercapture = e => {
+screenEl.onpointercancel = screenEl.onlostpointercapture = e => {
   if (slide?.id===e.pointerId) endSlide();
   else if (anchor && e.isPrimary) { anchor=box=null; frozen=!!stillImage; sync(); }
 };
-view.addEventListener('wheel', e => {
+screenEl.addEventListener('wheel', e => {
   if (!active || selecting) return;
   e.preventDefault();
   const input=$(e.shiftKey ? 'rotation_deg' : 'scale'), old=input.value;
   if (input!==wheelInput) { wheelInput=input; wheelRemainder=0; }
-  const pixels=(e.deltaY || e.deltaX)*(e.deltaMode===1 ? 16 : e.deltaMode===2 ? view.clientHeight : 1);
+  const pixels=(e.deltaY || e.deltaX)*(e.deltaMode===1 ? 16 : e.deltaMode===2 ? screenEl.clientHeight : 1);
   const wanted=clampRange(input,+old+wheelRemainder-pixels*(e.shiftKey ? 0.1 : 0.001));
   input.value=wanted;
   wheelRemainder=wanted-(+input.value); // Retain sub-step trackpad deltas after the range input snaps.
@@ -379,11 +513,12 @@ $('quickLock').onclick = $('lock').onclick = () => action('Building instant targ
   selecting=false; view.classList.remove('selecting'); frameId=0;
   active='instant'; await display(data,epoch); playing=!!stream; notice(playing ? 'Tracking camera frames.' : 'Tracking the uploaded frame.');
 });
-$('play').onclick = () => { if (!active) { startDemo(); return; } if (playing) pause(); else { playing=true; lastDisplay=0; displayIntervals.length=0; sync(); } notice(playing ? 'Playing.' : 'Paused.'); };
+$('play').onclick = () => { if (!active) { startDemo(); return; } if (playing) pause(); else { if(stream)void video.play(); playing=true; lastDisplay=0; displayIntervals.length=0; sync(); } notice(playing ? 'Playing.' : 'Paused.'); };
+$('occ').onchange=$('split').onchange=()=>{if(active==='instant' && stream){epoch++; refreshFrame=true; sync();}};
 $('reset').onclick = () => action('Resetting tracker…',async () => {
   const resume=playing; pause(); await api('session/reset',{}); clearMeter(); frameId=0;
   if (active==='instant' && stillImage) await displayLiveFrame(epoch);
-  playing=resume; notice('Tracker reset.');
+  sample=filtered=null; if(resume && stream)await video.play(); playing=resume; refreshFrame=!!stream; notice('Tracker reset.');
 });
 const shortcutControls = {' ':'play', r:'reset', o:'occ', s:'split'};
 const nudges = {ArrowLeft:['offset_u_mm',-1], ArrowRight:['offset_u_mm',1], ArrowUp:['offset_v_mm',1], ArrowDown:['offset_v_mm',-1]};
@@ -403,11 +538,21 @@ document.addEventListener('keydown', e => {
 });
 function flags() { return {enable_occlusion:$('occ').checked,compare_split:$('split').checked,draw_hud:false}; }
 async function displayLiveFrame(token) {
+  const poseOnly=native;
   const blob = await new Promise((resolve,reject) => source.toBlob(
-    b => b ? resolve(b) : reject(Error('Could not encode camera frame')), 'image/jpeg', 0.84));
+    b => b ? resolve(b) : reject(Error('Could not encode camera frame')), 'image/jpeg', poseOnly ? 0.72 : 0.84));
   if (token !== epoch) return; // target may have changed during asynchronous encoding
-  const query = new URLSearchParams({frame_id:++frameId, fov_deg:60, ...flags()});
-  await display(await fetchJpeg('step_frame_bin?' + query, 'image/jpeg', blob), token);
+  const id=++frameId, query = new URLSearchParams({frame_id:id, fov_deg:60});
+  if(poseOnly){
+    const res=await fetch('/api/session/track_pose_bin?'+query,{method:'POST',headers:{'Content-Type':'image/jpeg'},body:blob});
+    const data=await res.json(); if(token!==epoch || !native)return;
+    if(!res.ok)throw Error(data.error || `HTTP ${res.status}`);
+    if(!sample)firstPoseRevision=data.revision;
+    sample=data; updateMeter({...data,frame_index:id}); void ensureMesh(data.revision);
+  } else {
+    for (const [k,v] of Object.entries(flags())) query.set(k,v);
+    await display(await fetchJpeg('step_frame_bin?' + query, 'image/jpeg', blob), token);
+  }
 }
 async function tick() {
   // Capture on demand, after the previous decode & paint. Never enqueue stale video frames.
@@ -417,10 +562,11 @@ async function tick() {
     if (!busy && placementDue!==null && performance.now()>=placementDue) {
       placementDue=null;
       const result=await api('session/placement',placementValues());
-      if (active && !playing && !busy && result.frame) await display(result.frame,token);
+      if (native) void ensureMesh(result.revision);
+      else if (active && !playing && !busy && result.frame) await display(result.frame,token);
     }
-    if (token===epoch && playing && !busy && !inFlight && !document.hidden) {
-      inFlight=true;
+    if (token===epoch && active && (playing || refreshFrame) && !busy && !inFlight && !document.hidden) {
+      inFlight=true; refreshFrame=false;
       if (active==='cad') await display(await fetchJpeg('step_clip_bin', 'application/json', JSON.stringify(flags())),token);
       else { capture(); await displayLiveFrame(token); }
     }
