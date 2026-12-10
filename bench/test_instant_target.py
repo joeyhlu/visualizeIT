@@ -1,0 +1,269 @@
+"""Synthetic geometry checks for one-frame onboarding and GPU-mounted models."""
+import math
+import time
+import unittest
+
+import cv2
+import numpy as np
+
+from .cad_onboarding import _TexturedRenderer
+from .gpu_model_overlay import GpuModelOverlayCompositor, SurfaceMount, make_surface_mount
+from .instant_target import InstantSurfaceTarget
+
+
+def _texture(height=220, width=260):
+    rng = np.random.default_rng(907)
+    im = rng.integers(30, 230, size=(height, width, 3), dtype=np.uint8)
+    for i in range(65):
+        x, y = int(rng.integers(10, width-10)), int(rng.integers(10, height-10))
+        color = tuple(int(v) for v in rng.integers(0, 256, size=3))
+        cv2.circle(im, (x, y), int(rng.integers(3, 10)), color, -1)
+    return im
+
+
+def _pose(yaw=0., pitch=0., tx=0., ty=0., depth=.45):
+    y, x = math.radians(yaw), math.radians(pitch)
+    ry = np.array([[math.cos(y), 0, math.sin(y)], [0, 1, 0],
+                   [-math.sin(y), 0, math.cos(y)]])
+    rx = np.array([[1, 0, 0], [0, math.cos(x), -math.sin(x)],
+                   [0, math.sin(x), math.cos(x)]])
+    out = np.eye(4)
+    out[:3, :3] = rx @ ry
+    out[:3, 3] = [tx, ty, depth]
+    return out
+
+
+def _project(pts, K, pose):
+    cam = pts @ pose[:3, :3].T + pose[:3, 3]
+    return (cam @ K[:2].T) / cam[:, 2:3]
+
+
+class TestGpuModelOverlay(unittest.TestCase):
+    def test_depth_projection_alpha_speed_close(self):
+        K = np.array([[800., 0, 640.], [0, 800., 360.], [0, 0, 1.]])
+        bg = np.full((720, 1280, 3), 54, np.uint8)
+        # A thin front-facing target box; the protruding model is on its front.
+        front = np.array([[-.10, -.10, -.02], [.10, -.10, -.02],
+                          [.10, .10, -.02], [-.10, .10, -.02]])
+        back = front + [0, 0, .04]
+        box = np.vstack([front, back])
+        box_faces = np.array([[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+                              [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5],
+                              [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]])
+        pyramid = np.array([[-.035, -.035, 0], [.035, -.035, 0],
+                            [.035, .035, 0], [-.035, .035, 0], [0, 0, .05]])
+        triangles = np.array([[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4],
+                              [0, 2, 1], [0, 3, 2]])
+        mount = SurfaceMount(np.array([0., 0., -.02]), np.array([-1., 0., 0.]),
+                             np.array([0., 1., 0.]), np.array([0., 0., -1.]))
+        pose = _pose(depth=.55)
+        with GpuModelOverlayCompositor(pyramid, triangles, mount=mount,
+                                       model_colors=np.tile([.9, .25, .15], (5, 1)),
+                                       target_verts=box, target_faces=box_faces) as renderer:
+            output, painted = renderer.composite(bg, K, pose)
+            self.assertGreater(painted, 2000)
+            projected_apex = _project(renderer.model_vertices[4:5], K, pose)[0]
+            yy, xx = np.where(np.any(output != bg, axis=2))
+            self.assertLess(float(np.min(np.linalg.norm(np.column_stack([xx, yy]) - projected_apex, axis=1))), .5)
+            visibility = np.ones(bg.shape[:2], np.float32)
+            visibility[:, :640] = 0
+            ducked, count = renderer.composite(bg, K, pose, visibility_alpha=visibility)
+            self.assertTrue(np.array_equal(ducked[:, :640], bg[:, :640]))
+            self.assertLess(count, painted)
+            half, _ = renderer.composite(bg, K, pose, alpha_mult=.5)
+            self.assertLess(float(np.abs(half.astype(float) - bg).sum()),
+                            float(np.abs(output.astype(float) - bg).sum()))
+            rotated = _pose(yaw=180, depth=.55)
+            _, hidden = renderer.composite(bg, K, rotated)
+            self.assertLess(hidden, painted * .05)
+            times = []
+            for _ in range(5):
+                t0 = time.perf_counter()
+                renderer.composite(bg, K, pose)
+                times.append((time.perf_counter() - t0) * 1000)
+            self.assertLess(float(np.median(times)), 15.0, times)
+            print(f'GPU model overlay 720p median: {np.median(times):.2f} ms; painted={painted}')
+        renderer.close()
+        with self.assertRaises(RuntimeError):
+            renderer.composite(bg, K, pose)
+
+    def test_four_mounts_depth_visibility_and_speed(self):
+        K = np.array([[800., 0, 640.], [0, 800., 360.], [0, 0, 1.]])
+        bg = np.full((720, 1280, 3), 54, np.uint8)
+        box = .07 * np.array([[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],
+                              [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]])
+        box_faces = np.array([[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+                              [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5],
+                              [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]])
+        directions = ([1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0])
+        mounts = tuple(make_surface_mount(box, box_faces, direction, lift_m=.004)
+                       for direction in directions)
+        quad = np.array([[-.018, -.023, 0], [.018, -.023, 0],
+                         [.018, .023, 0], [-.018, .023, 0]])
+        faces = np.array([[0, 1, 2], [0, 2, 3]])
+        colors = np.tile([.95, .25, .1, 1.], (4, 1))
+        pose = _pose(yaw=63, pitch=-35, depth=.65)
+        center_points = np.array([mount.origin + mount.lift_m * mount.normal for mount in mounts])
+        centers = np.rint(_project(center_points, K, pose)).astype(int)
+        patches = [(slice(y-3, y+4), slice(x-3, x+4)) for x, y in centers]
+
+        # Confirm the rear faces would paint at these locations without target depth.
+        with GpuModelOverlayCompositor(quad, faces, mount=mounts, model_colors=colors) as control:
+            no_depth, _ = control.composite(bg, K, pose)
+        for rear in (1, 3):
+            self.assertTrue(np.all(np.any(no_depth[patches[rear]] != bg[patches[rear]], axis=2)))
+
+        with GpuModelOverlayCompositor(quad, faces, mount=mounts, model_colors=colors,
+                                       target_verts=box, target_faces=box_faces) as renderer:
+            output, painted = renderer.composite(bg, K, pose)
+            for side in (0, 2):
+                self.assertTrue(np.all(np.any(output[patches[side]] != bg[patches[side]], axis=2)))
+            for rear in (1, 3):
+                np.testing.assert_array_equal(output[patches[rear]], bg[patches[rear]])
+
+            visibility = np.ones(bg.shape[:2], np.float32)
+            visibility[patches[0]] = 0
+            ducked, count = renderer.composite(bg, K, pose, visibility_alpha=visibility)
+            np.testing.assert_array_equal(ducked[patches[0]], bg[patches[0]])
+            np.testing.assert_array_equal(ducked[patches[2]], output[patches[2]])
+            self.assertEqual(painted - count, 49)
+
+            times = []
+            for _ in range(9):
+                t0 = time.perf_counter()
+                renderer.composite(bg, K, pose, visibility_alpha=visibility)
+                times.append((time.perf_counter() - t0) * 1000)
+            median = float(np.median(times))
+            print(f'GPU four-mount overlay 720p median: {median:.2f} ms; painted={painted}')
+            self.assertLess(median, 6.0, times)
+
+    def test_rejects_empty_or_invalid_mount_sequence(self):
+        quad = [[0, 0, 0], [1, 0, 0], [0, 1, 0]]
+        faces = [[0, 1, 2]]
+        with self.assertRaises(ValueError):
+            GpuModelOverlayCompositor(quad, faces, mount=[])
+        with self.assertRaises(TypeError):
+            GpuModelOverlayCompositor(quad, faces, mount=[object()])
+
+
+class TestInstantSurfaceTarget(unittest.TestCase):
+    def test_spatial_quota_preserves_tracking_under_half_face_occlusion(self):
+        K = np.array([[800., 0, 320.], [0, 800., 240.], [0, 0, 1.]])
+        x0, y0, x1, y1 = bbox = (120, 80, 520, 400)
+        height, width = y1 - y0, x1 - x0
+        half = width // 2
+        source = np.full((480, 640, 3), 34, np.uint8)
+        surface = source[y0:y1, x0:x1]
+        yy, xx = np.indices((height, half))
+        surface[:, :half] = (255 * ((xx // 14 + yy // 14) % 2))[..., None]
+        grain = cv2.GaussianBlur(_texture(height, half), (5, 5), .85)
+        surface[:, half:] = 125 + (grain.astype(float) - 125) * .32
+        rng = np.random.default_rng(907)
+        for y in range(9, height - 9, 10):
+            for x in range(half + 9, width - 9, 10):
+                dx, dy = rng.integers(-3, 4, 2)
+                r = int(rng.integers(2, 5))
+                color = int(rng.choice([74, 176]))
+                cv2.rectangle(surface, (x + dx - r, y + dy - r),
+                              (x + dx + r, y + dy + r), (color,) * 3, -1)
+
+        occluded = source.copy()
+        occluded[y0:y1, x0:x0 + half] = 0
+        with InstantSurfaceTarget.from_snapshot(source, K, bbox) as target:
+            reference = next(v for v in target.relocalizer.views if v.view_id == 'snapshot')
+            for bank, points in (('fast', target.fast.reference),
+                                 ('relocalizer', reference.points_3d),
+                                 ('flow seeds', target._prev_obj)):
+                with self.subTest(bank=bank):
+                    self.assertGreaterEqual(np.mean(points[:, 0] > 0), .25)
+                    self.assertGreaterEqual(np.mean(points[:, 0] < 0), .25)
+
+            corners = target.verts[[0, 12, 156, 168]]
+            init = _project(corners, K, target.initial_pose).astype(np.float32)
+            for fid in range(1, 9):
+                truth = _pose(yaw=1.6 * fid, pitch=-.9 * fid, tx=.0004 * fid,
+                              depth=target.initial_pose[2, 3])
+                dest = _project(corners, K, truth).astype(np.float32)
+                H = cv2.getPerspectiveTransform(init, dest)
+                frame = cv2.warpPerspective(occluded, H, (640, 480), borderValue=(34, 34, 34))
+                tracking, _ = target.update(frame, K, fid)
+                self.assertEqual(tracking.state, 'tracking', (fid, tracking.reason))
+                estimated = np.eye(4)
+                estimated[:3, :3], estimated[:3, 3] = tracking.rotation, tracking.translation
+                error = np.max(np.linalg.norm(_project(corners, K, estimated) - dest, axis=1))
+                self.assertLess(float(error), 2., fid)
+
+    def test_planar_tilt_blackout_recovery(self):
+        K = np.array([[800., 0, 320.], [0, 800., 240.], [0, 0, 1.]])
+        x0, y0, x1, y1 = 210, 135, 430, 335
+        source = np.full((480, 640, 3), 34, np.uint8)
+        source[y0:y1, x0:x1] = _texture(y1-y0, x1-x0)
+        with InstantSurfaceTarget.from_snapshot(source, K, (x0, y0, x1, y1),
+                                                 physical_width_m=.12375) as target:
+            self.assertEqual(target.verts.shape, (169, 3))
+            self.assertEqual(len(target.relocalizer.views), 15)
+            corners = target.verts[[0, 12, 156, 168]]
+            init = _project(corners, K, target.initial_pose).astype(np.float32)
+            errors, display = [], []
+            for fid in range(1, 26):
+                angle = 20 * math.sin(fid / 25 * math.pi)
+                truth = _pose(yaw=angle, pitch=.55 * angle,
+                              tx=.0009 * fid, ty=-.0003 * fid,
+                              depth=target.initial_pose[2, 3])
+                dest = _project(corners, K, truth).astype(np.float32)
+                H = cv2.getPerspectiveTransform(init, dest)
+                frame = cv2.warpPerspective(source, H, (640, 480), borderValue=(34, 34, 34))
+                if 10 <= fid <= 15:
+                    frame[:] = 0
+                tracking, overlay = target.update(frame, K, fid)
+                display.append(overlay.display_state)
+                if fid < 10 or fid >= 17:
+                    self.assertEqual(tracking.state, 'tracking', (fid, tracking.reason))
+                    estimated = np.eye(4)
+                    estimated[:3, :3], estimated[:3, 3] = tracking.rotation, tracking.translation
+                    err = float(np.mean(np.linalg.norm(_project(corners, K, estimated) - dest, axis=1)))
+                    errors.append(err)
+            self.assertLess(max(errors), 3.0, errors)
+            self.assertIn('COASTING', display[9:15])
+            self.assertEqual(display[-1], 'TRACKING')
+            print(f'planar accuracy max={max(errors):.2f}px, after blackout={max(errors[9:]):.2f}px')
+        with self.assertRaises(RuntimeError):
+            target.update(source, K, 26)
+
+    def test_cylinder_tilt_and_model(self):
+        K = np.array([[680., 0, 320.], [0, 680., 240.], [0, 0, 1.]])
+        x0, y0, x1, y1 = 205, 130, 435, 350
+        texture = _texture(y1-y0, x1-x0)
+        source = np.full((480, 640, 3), 32, np.uint8)
+        source[y0:y1, x0:x1] = texture
+        with InstantSurfaceTarget.from_snapshot(source, K, (x0, y0, x1, y1),
+                                                 physical_width_m=.13, shape='cylinder') as target:
+            self.assertGreater(float(np.ptp(target.verts[:, 2])), .02)
+            from .instant_target import _TexturedRenderer
+            model = np.array([[-.015, -.015, 0], [.015, -.015, 0],
+                              [0, .015, 0], [0, 0, .03]])
+            triangles = np.array([[0, 1, 3], [1, 2, 3], [2, 0, 3]])
+            errors = []
+            with _TexturedRenderer(target.verts, target.uvs, target.faces, target.texture_rgb) as simulator, \
+                    GpuModelOverlayCompositor(model, triangles, mount=target.default_mount,
+                                              target_verts=target.verts, target_faces=target.faces) as compositor:
+                for fid, angle in enumerate(np.linspace(-25, 25, 13), 1):
+                    truth = _pose(yaw=angle, depth=target.initial_pose[2, 3])
+                    raw = simulator._render(K, truth[:3, :3], truth[:3, 3], (640, 480), (640, 480))
+                    frame = np.full((480, 640, 3), 32, np.uint8)
+                    frame[raw[..., 3] > 0] = raw[..., :3][raw[..., 3] > 0]
+                    tracking, overlay = target.update(frame, K, fid)
+                    self.assertEqual(tracking.state, 'tracking', (fid, tracking.reason))
+                    estimated = np.eye(4)
+                    estimated[:3, :3], estimated[:3, 3] = tracking.rotation, tracking.translation
+                    err = float(np.linalg.norm(_project(target.verts[84:85], K, estimated) -
+                                               _project(target.verts[84:85], K, truth)))
+                    errors.append(err)
+                    _, painted = compositor.composite(frame, K, estimated)
+                    self.assertGreater(painted, 0)
+            self.assertLess(max(errors), 4.0, errors)
+            print(f'cylinder accuracy max={max(errors):.2f}px')
+
+
+if __name__ == '__main__':
+    unittest.main()
