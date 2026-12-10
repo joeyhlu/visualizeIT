@@ -1,0 +1,339 @@
+"""Depth-tested, surface-mounted 3D model compositing in native CV pixels."""
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from itertools import product
+import math
+
+import cv2
+import numpy as np
+
+from .gpu_overlay import GpuDecalCompositor, make_cad_decal
+
+
+@dataclass(frozen=True)
+class SurfaceMount:
+    origin: np.ndarray
+    tangent: np.ndarray
+    bitangent: np.ndarray
+    normal: np.ndarray
+    scale: float = 1.0
+    rotation_deg: float = 0.0
+    lift_m: float = 0.0005
+
+
+def make_surface_mount(verts, faces, direction_obj, *, scale=1.0,
+                       rotation_deg=0.0, lift_m=0.0005) -> SurfaceMount:
+    """Find the outward, upright, centered CAD face without camera/GT data."""
+    frame = make_cad_decal(verts, faces, direction_obj, np.zeros((1, 1, 3), np.uint8))
+    return SurfaceMount(frame.origin, frame.tangent, frame.bitangent, frame.normal,
+                        float(scale), float(rotation_deg), float(lift_m))
+
+
+_VERTEX = """
+#version 330
+in vec3 in_pos;
+in vec3 in_normal;
+in vec2 in_uv;
+in vec4 in_color;
+uniform mat4 mvp;
+uniform mat4 pose;
+out vec3 v_normal;
+out vec3 v_view;
+out vec2 v_uv;
+out vec4 v_color;
+void main() {
+    vec4 camera = pose * vec4(in_pos, 1.0);
+    gl_Position = mvp * vec4(in_pos, 1.0);
+    v_normal = mat3(pose) * in_normal;
+    v_view = -camera.xyz;
+    v_uv = in_uv;
+    v_color = in_color;
+}
+"""
+
+_FRAGMENT = """
+#version 330
+uniform sampler2D tex;
+uniform bool textured;
+in vec3 v_normal;
+in vec3 v_view;
+in vec2 v_uv;
+in vec4 v_color;
+out vec4 f_col;
+void main() {
+    vec4 albedo = v_color;
+    if (textured)
+        albedo *= texture(tex, vec2(v_uv.x, 1.0 - v_uv.y));
+    if (albedo.a < 0.005)
+        discard;
+    vec3 n = normalize(v_normal);
+    vec3 view_dir = normalize(v_view);
+    vec3 light_dir = normalize(vec3(-0.4, -0.55, -0.73));
+    float diffuse = max(dot(n, light_dir), 0.0);
+    float hemi = 0.30 + 0.20 * (0.5 + 0.5 * dot(n, vec3(0, -1, 0)));
+    float specular = pow(max(dot(n, normalize(light_dir + view_dir)), 0.0), 30.0) * 0.16;
+    float rim = pow(1.0 - abs(dot(n, view_dir)), 3.0) * 0.10;
+    f_col = vec4(clamp(albedo.rgb * (hemi + 0.58 * diffuse) + specular + rim, 0.0, 1.0), albedo.a);
+}
+"""
+
+_DEPTH_VERTEX = """
+#version 330
+in vec3 in_pos;
+uniform mat4 mvp;
+void main() { gl_Position = mvp * vec4(in_pos, 1.0); }
+"""
+
+_DEPTH_FRAGMENT = """
+#version 330
+out vec4 f_col;
+void main() { f_col = vec4(0.0); }
+"""
+
+
+def _mesh(verts, faces):
+    vertices = np.asarray(verts, dtype=np.float64)
+    triangles = np.asarray(faces, dtype=np.int32)
+    if (vertices.ndim != 2 or vertices.shape[1] != 3 or not len(vertices) or
+            triangles.ndim != 2 or triangles.shape[1] != 3 or not len(triangles) or
+            not np.isfinite(vertices).all() or np.any(triangles < 0) or
+            np.any(triangles >= len(vertices))):
+        raise ValueError('verts/faces must be a non-empty, finite indexed triangle mesh')
+    return vertices, triangles
+
+
+def _mount_transform(mount: SurfaceMount):
+    axes = [np.asarray(getattr(mount, key), np.float64).reshape(3)
+            for key in ('tangent', 'bitangent', 'normal')]
+    origin = np.asarray(mount.origin, np.float64).reshape(3)
+    if (not all(np.isfinite(a).all() for a in axes + [origin]) or
+            any(abs(np.linalg.norm(a) - 1) > 1e-3 for a in axes) or
+            not np.allclose(np.array(axes) @ np.array(axes).T, np.eye(3), atol=1e-3) or
+            not np.isfinite([mount.scale, mount.rotation_deg, mount.lift_m]).all() or mount.scale <= 0):
+        raise ValueError('mount must contain an orthonormal frame and finite positive scale')
+    angle = math.radians(mount.rotation_deg)
+    spin = np.array([[math.cos(angle), -math.sin(angle), 0],
+                     [math.sin(angle), math.cos(angle), 0], [0, 0, 1]])
+    return np.column_stack(axes) @ spin, origin, mount.lift_m * axes[2]
+
+
+class GpuModelOverlayCompositor:
+    """Draw all surface-mounted copies together after one optional target-depth pass."""
+
+    def __init__(self, model_verts, model_faces, *, model_normals=None, model_uvs=None,
+                 model_colors=None, model_texture_rgba=None, mount: SurfaceMount | Sequence[SurfaceMount],
+                 target_verts=None, target_faces=None):
+        import moderngl
+
+        self._ctx = None
+        self._fbo = None
+        self._resources = []
+        if isinstance(mount, SurfaceMount):
+            mounts = (mount,)
+        elif isinstance(mount, Sequence):
+            mounts = tuple(mount)
+        else:
+            raise TypeError('mount must be a SurfaceMount or a sequence of SurfaceMounts')
+        if not mounts:
+            raise ValueError('mount sequence must not be empty')
+        if not all(isinstance(item, SurfaceMount) for item in mounts):
+            raise TypeError('mount sequence must contain only SurfaceMounts')
+
+        verts, faces = _mesh(model_verts, model_faces)
+        normals = None
+        if model_normals is not None:
+            normals = np.asarray(model_normals, dtype=np.float64)
+            if normals.shape == verts.shape:
+                normals = normals[faces.ravel()]
+            elif normals.shape == (len(faces), 3):
+                normals = np.repeat(normals, 3, axis=0)
+            else:
+                raise ValueError('model_normals must have shape (V,3) or (F,3)')
+        if model_uvs is None:
+            uv = np.zeros((len(verts), 2), dtype=np.float32)
+        else:
+            uv = np.asarray(model_uvs, dtype=np.float32)
+            if uv.shape != (len(verts), 2) or not np.isfinite(uv).all():
+                raise ValueError('model_uvs must have shape (V,2)')
+        if model_colors is None:
+            colors = np.ones((len(verts), 4), dtype=np.float32)
+        else:
+            colors = np.asarray(model_colors)
+            if colors.shape not in ((len(verts), 3), (len(verts), 4)):
+                raise ValueError('model_colors must have shape (V,3) or (V,4)')
+            colors = colors.astype(np.float32) / (255.0 if colors.dtype == np.uint8 else 1.0)
+            if colors.shape[1] == 3:
+                colors = np.column_stack([colors, np.ones(len(verts), dtype=np.float32)])
+            if not np.isfinite(colors).all():
+                raise ValueError('model_colors must be finite')
+        self._target = None
+        if (target_verts is None) != (target_faces is None):
+            raise ValueError('target_verts and target_faces must be supplied together')
+        if target_verts is not None:
+            self._target = _mesh(target_verts, target_faces)
+        tex = None
+        if model_texture_rgba is not None:
+            tex = np.asarray(model_texture_rgba)
+            if (tex.dtype != np.uint8 or tex.ndim != 3 or tex.shape[2] not in (3, 4) or
+                    min(tex.shape[:2]) < 1 or model_uvs is None):
+                raise ValueError('texture must be HxWx3/4 uint8 with model_uvs')
+
+        # Project the union of per-mount bounds, not a single loose box around
+        # the whole target. Keep exact vertex projection for small/single meshes.
+        local_bounds = None
+        if len(mounts) > 1 and len(verts) > 8:
+            local_bounds = np.array(list(product(*zip(verts.min(axis=0), verts.max(axis=0)))))
+        mounted_verts, mounted_normals, mounted_bounds = [], [], []
+        for item in mounts:
+            transform, origin, lift = _mount_transform(item)
+            mounted_verts.append(verts @ transform.T * item.scale + origin + lift)
+            if local_bounds is not None:
+                mounted_bounds.append(local_bounds @ transform.T * item.scale + origin + lift)
+            if normals is not None:
+                rotated = normals @ transform.T
+                rotated /= np.maximum(np.linalg.norm(rotated, axis=1, keepdims=True), 1e-12)
+                mounted_normals.append(rotated)
+
+        self.model_vertices = verts_all = np.concatenate(mounted_verts)
+        self._bounds_vertices = np.concatenate(mounted_bounds) if mounted_bounds else verts_all
+        faces_all = np.concatenate([faces + idx * len(verts) for idx in range(len(mounts))])
+        uvs_all = np.tile(uv, (len(mounts), 1))
+        colors_all = np.tile(colors, (len(mounts), 1))
+        if normals is None:
+            triangles = verts_all[faces_all]
+            fn = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+            fn /= np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-12)
+            normals_all = np.repeat(fn, 3, axis=0)
+        else:
+            normals_all = np.concatenate(mounted_normals)
+        indices = faces_all.ravel()
+        data = np.column_stack((verts_all[indices], normals_all,
+                                uvs_all[indices], colors_all[indices])).astype(np.float32)
+        try:
+            self._ctx = moderngl.create_standalone_context()
+            with self._ctx:
+                self._ctx.enable(moderngl.DEPTH_TEST)
+                self._ctx.depth_func = '<='
+                self._program = self._ctx.program(vertex_shader=_VERTEX, fragment_shader=_FRAGMENT)
+                self._depth_program = self._ctx.program(vertex_shader=_DEPTH_VERTEX, fragment_shader=_DEPTH_FRAGMENT)
+                self._vbo = self._ctx.buffer(np.ascontiguousarray(data).tobytes())
+                self._vao = self._ctx.vertex_array(self._program,
+                    [(self._vbo, '3f 3f 2f 4f', 'in_pos', 'in_normal', 'in_uv', 'in_color')])
+                self._resources.extend([self._vao, self._vbo, self._program, self._depth_program])
+                if self._target is not None:
+                    target_v, target_f = self._target
+                    self._target_vbo = self._ctx.buffer(np.ascontiguousarray(
+                        target_v[target_f.ravel()], dtype=np.float32).tobytes())
+                    self._target_vao = self._ctx.vertex_array(self._depth_program,
+                        [(self._target_vbo, '3f', 'in_pos')])
+                    self._resources.extend([self._target_vao, self._target_vbo])
+                if tex is not None:
+                    self._texture = self._ctx.texture((tex.shape[1], tex.shape[0]), tex.shape[2],
+                                                       np.ascontiguousarray(tex).tobytes())
+                    self._texture.filter = (moderngl.LINEAR, moderngl.LINEAR)
+                    self._resources.append(self._texture)
+                else:
+                    self._texture = None
+                self._program['textured'].value = tex is not None
+                self._program['tex'].value = 0
+        except Exception:
+            self.close()
+            raise
+
+    def _ensure_fbo(self, size):
+        if self._fbo is None or self._fbo.size != size:
+            if self._fbo is not None:
+                self._release_fbo()
+            self._fbo = self._ctx.simple_framebuffer(size, components=4)
+
+    def _release_fbo(self):
+        if self._fbo is not None:
+            attachments = (*self._fbo.color_attachments, self._fbo.depth_attachment)
+            self._fbo.release()
+            for attachment in attachments:
+                attachment.release()
+            self._fbo = None
+
+    def composite(self, rgb, K, pose, *, alpha_mult=1.0, visibility_alpha=None):
+        if self._ctx is None:
+            raise RuntimeError('GPU model compositor is closed')
+        rgb = np.asarray(rgb)
+        K = np.asarray(K, dtype=np.float64)
+        pose = np.asarray(pose, dtype=np.float64)
+        if (rgb.ndim != 3 or rgb.shape[2] != 3 or rgb.dtype != np.uint8 or
+                K.shape != (3, 3) or pose.shape != (4, 4) or
+                not np.isfinite(K).all() or not np.isfinite(pose).all()):
+            raise ValueError('expected uint8 RGB, finite 3x3 K and finite 4x4 pose')
+        if not math.isfinite(alpha_mult) or not 0 <= alpha_mult <= 1:
+            raise ValueError('alpha_mult must be finite and in [0,1]')
+        if alpha_mult == 0:
+            return rgb.copy(), 0
+        h, w = rgb.shape[:2]
+        camera = self._bounds_vertices @ pose[:3, :3].T + pose[:3, 3]
+        if self._bounds_vertices is not self.model_vertices and not np.all(camera[:, 2] > 0.02):
+            # A bound crossing the near plane cannot be projected as a whole.
+            camera = self.model_vertices @ pose[:3, :3].T + pose[:3, 3]
+        visible = camera[:, 2] > 0.02
+        if not visible.any():
+            return rgb.copy(), 0
+        c = camera[visible]
+        px = (c @ K[:2].T) / c[:, 2:3]
+        x0, y0 = np.floor(px.min(axis=0)).astype(int) - 2
+        x1, y1 = np.ceil(px.max(axis=0)).astype(int) + 3
+        x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
+        if x1 <= x0 or y1 <= y0:
+            return rgb.copy(), 0
+        mvp = GpuDecalCompositor._projection(K, w, h) @ pose.astype(np.float32)
+        with self._ctx:
+            self._ensure_fbo((w, h))
+            self._fbo.use()
+            self._ctx.enable(self._ctx.DEPTH_TEST)
+            self._fbo.depth_mask = True
+            self._fbo.color_mask = (True, True, True, True)
+            self._fbo.clear(0, 0, 0, 0, 1)
+            if self._target is not None:
+                self._depth_program['mvp'].write(mvp.T.astype(np.float32).tobytes())
+                self._fbo.color_mask = (False, False, False, False)
+                self._target_vao.render()
+                self._fbo.color_mask = (True, True, True, True)
+            self._program['mvp'].write(mvp.T.astype(np.float32).tobytes())
+            self._program['pose'].write(pose.T.astype(np.float32).tobytes())
+            if self._texture is not None:
+                self._texture.use(0)
+            self._vao.render()
+            raw = self._fbo.read(viewport=(x0, h-y1, x1-x0, y1-y0), components=4)
+        rgba = np.frombuffer(raw, np.uint8).reshape(y1-y0, x1-x0, 4)[::-1]
+        alpha = rgba[..., 3].astype(np.float32) * (alpha_mult / 255.0)
+        if visibility_alpha is not None:
+            mask = np.asarray(visibility_alpha, dtype=np.float32)
+            if mask.ndim != 2 or min(mask.shape) == 0 or not np.isfinite(mask).all():
+                raise ValueError('visibility_alpha must be a finite non-empty 2D array')
+            if mask.shape != (h, w):
+                mask = cv2.resize(mask, (w, h), interpolation=cv2.INTER_NEAREST)
+            alpha *= np.clip(mask[y0:y1, x0:x1], 0, 1)
+        count = int(np.count_nonzero(alpha > 1 / 255.0))
+        out = rgb.copy()
+        if count:
+            base = out[y0:y1, x0:x1]
+            result = base.astype(np.float32) * (1 - alpha[..., None]) + rgba[..., :3] * alpha[..., None]
+            base[:] = np.rint(np.clip(result, 0, 255)).astype(np.uint8)
+        return out, count
+
+    def close(self):
+        if self._ctx is not None:
+            with self._ctx:
+                self._release_fbo()
+                for resource in self._resources:
+                    resource.release()
+            self._ctx.release()
+            self._ctx = None
+
+    def __enter__(self):
+        if self._ctx is None:
+            raise RuntimeError('GPU model compositor is closed')
+        return self
+
+    def __exit__(self, *_):
+        self.close()
