@@ -631,6 +631,344 @@ def render_marker(vertices, faces, face_support, marker: Mapping[str, Any], artw
 
 
 # --------------------------------------------------------------------------
+# exact calibrated cylinder surface chart
+#
+# A calibrated cylinder (axis, radius) has an exact isometric surface chart
+# (u, v) = (R * theta, z): unrolling the shell preserves arc length and height,
+# so artwork keeps its physical spacing at every azimuth. A tangent plane,
+# whose chart coordinate is R * sin(theta), compresses spacing by cos(theta).
+# That is a 2x error at 60 degrees. This chart replaces it for cylinders.
+
+CYLINDER_CHART_KIND = "cylinder_isometric_v1"
+_MAX_SHELL_AXIAL_NORMAL = 0.5  # |face normal . axis| above this is an end cap, not shell
+
+
+def _vec3(value, name: str) -> np.ndarray:
+    try:
+        a = np.array(value, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise GeometryError(f"{name} must be a numeric 3-vector") from exc
+    if a.shape != (3,) or not np.isfinite(a).all():
+        raise GeometryError(f"{name} must be a finite 3-vector")
+    return a
+
+
+def _positive_finite(value, name: str) -> float:
+    try:
+        x = float(value)
+    except (TypeError, ValueError) as exc:
+        raise GeometryError(f"{name} must be a positive finite number") from exc
+    if not math.isfinite(x) or x <= 0.0:
+        raise GeometryError(f"{name} must be a positive finite number")
+    return x
+
+
+def _frozen_array(a: np.ndarray) -> np.ndarray:
+    a = np.array(a, dtype=np.float64, copy=True)
+    a.setflags(write=False)
+    return a
+
+
+@dataclass(frozen=True, eq=False)
+class CylinderSpec:
+    """Calibrated cylinder: axis line, radius and the allowed radial deviation."""
+    axis_origin: np.ndarray
+    axis_dir: np.ndarray
+    radius: float
+    radial_tolerance: float = 0.003
+
+    def __post_init__(self):
+        origin = _vec3(self.axis_origin, "axis_origin")
+        axis = _vec3(self.axis_dir, "axis_dir")
+        norm = float(np.linalg.norm(axis))
+        if abs(norm - 1.0) > 1e-6:
+            raise GeometryError("axis_dir must be a unit vector (|norm - 1| <= 1e-6)")
+        object.__setattr__(self, "axis_origin", _frozen_array(origin))
+        object.__setattr__(self, "axis_dir", _frozen_array(axis / norm))
+        object.__setattr__(self, "radius", _positive_finite(self.radius, "radius"))
+        object.__setattr__(self, "radial_tolerance",
+                           _positive_finite(self.radial_tolerance, "radial_tolerance"))
+
+
+@dataclass(frozen=True, eq=False)
+class CylinderMarker:
+    """Artwork footprint on a cylinder shell: ``size_u`` of arc length by ``size_v`` of height."""
+    cylinder: CylinderSpec
+    anchor_z: float
+    e_cos: np.ndarray
+    e_sin: np.ndarray
+    size_u: float
+    size_v: float
+    artwork_sha256: str
+    max_arc_rad: float = math.pi - 1e-3
+
+    def __post_init__(self):
+        if not isinstance(self.cylinder, CylinderSpec):
+            raise GeometryError("cylinder must be a CylinderSpec")
+        if isinstance(self.anchor_z, (bool, np.bool_)) or not isinstance(self.anchor_z, (int, float, np.integer, np.floating)):
+            raise GeometryError("anchor_z must be finite")
+        anchor_z = float(self.anchor_z)
+        if not math.isfinite(anchor_z):
+            raise GeometryError("anchor_z must be finite")
+        e_cos = _vec3(self.e_cos, "e_cos")
+        e_sin = _vec3(self.e_sin, "e_sin")
+        axis = self.cylinder.axis_dir
+        if abs(np.linalg.norm(e_cos) - 1.0) > 1e-6 or abs(np.linalg.norm(e_sin) - 1.0) > 1e-6:
+            raise GeometryError("e_cos and e_sin must be unit vectors")
+        if abs(float(e_cos @ axis)) > 1e-6:
+            raise GeometryError("e_cos must be orthogonal to the cylinder axis")
+        if not np.allclose(e_sin, np.cross(axis, e_cos), atol=1e-6):
+            raise GeometryError("e_sin must equal cross(axis_dir, e_cos)")
+        size_u = _positive_finite(self.size_u, "size_u")
+        size_v = _positive_finite(self.size_v, "size_v")
+        if isinstance(self.max_arc_rad, (bool, np.bool_)) or not isinstance(self.max_arc_rad, (int, float, np.integer, np.floating)):
+            raise GeometryError("max_arc_rad must lie in (0, pi)")
+        max_arc = float(self.max_arc_rad)
+        if not (math.isfinite(max_arc) and 0.0 < max_arc < math.pi):
+            raise GeometryError("max_arc_rad must lie in (0, pi)")
+        radius = self.cylinder.radius
+        if size_u > 2.0 * math.pi * radius * (1.0 - 1e-4):
+            raise GeometryError("size_u would wrap the artwork around the cylinder onto itself")
+        if size_u > 2.0 * radius * max_arc:
+            raise GeometryError("size_u exceeds the allowed arc 2 * radius * max_arc_rad")
+        if not isinstance(self.artwork_sha256, str) or not self.artwork_sha256:
+            raise GeometryError("artwork_sha256 must be a non-empty string")
+        object.__setattr__(self, "anchor_z", anchor_z)
+        object.__setattr__(self, "e_cos", _frozen_array(e_cos))
+        object.__setattr__(self, "e_sin", _frozen_array(e_sin))
+        object.__setattr__(self, "size_u", size_u)
+        object.__setattr__(self, "size_v", size_v)
+        object.__setattr__(self, "max_arc_rad", max_arc)
+
+
+def make_cylinder_marker(cylinder: CylinderSpec, anchor_point: np.ndarray, size_u: float, size_v: float,
+                         artwork_sha256: str, *, max_arc_rad: float = math.pi - 1e-3) -> CylinderMarker:
+    """Anchor a marker at a point on the cylinder shell (theta = 0 there)."""
+    if not isinstance(cylinder, CylinderSpec):
+        raise GeometryError("cylinder must be a CylinderSpec")
+    p = _vec3(anchor_point, "anchor_point")
+    rel = p - cylinder.axis_origin
+    anchor_z = float(rel @ cylinder.axis_dir)
+    r_vec = rel - anchor_z * cylinder.axis_dir
+    r_actual = float(np.linalg.norm(r_vec))
+    if r_actual <= 1e-12:
+        raise GeometryError("anchor point lies on the cylinder axis")
+    if abs(r_actual - cylinder.radius) > cylinder.radial_tolerance:
+        raise GeometryError("anchor point is not on the cylindrical shell (end cap or off-surface)")
+    e_cos = r_vec / r_actual
+    e_sin = np.cross(cylinder.axis_dir, e_cos)
+    return CylinderMarker(cylinder, anchor_z, e_cos, e_sin, size_u, size_v, artwork_sha256,
+                          max_arc_rad=max_arc_rad)
+
+
+def _chart(points: np.ndarray, marker: CylinderMarker) -> dict:
+    p = np.asarray(points, dtype=np.float64)
+    if p.ndim != 2 or p.shape[1] != 3:
+        raise GeometryError("points must be Nx3")
+    cyl = marker.cylinder
+    with np.errstate(invalid="ignore"):
+        rel = p - cyl.axis_origin
+        z_cyl = rel @ cyl.axis_dir
+        r_vec = rel - z_cyl[:, None] * cyl.axis_dir
+        r_actual = np.linalg.norm(r_vec, axis=1)
+        radial_err = np.abs(r_actual - cyl.radius)
+        dtheta = np.arctan2(r_vec @ marker.e_sin, r_vec @ marker.e_cos)
+        u = cyl.radius * dtheta
+        v = z_cyl - marker.anchor_z
+        finite = np.isfinite(p).all(axis=1)
+        on_shell = finite & (r_actual > 1e-12) & (radial_err <= cyl.radial_tolerance)
+        footprint = (finite & (np.abs(dtheta) <= marker.max_arc_rad)
+                     & (np.abs(u) <= marker.size_u / 2) & (np.abs(v) <= marker.size_v / 2))
+    return {"u": u, "v": v, "dtheta": dtheta, "radial_err": radial_err, "r_actual": r_actual,
+            "r_vec": r_vec, "on_shell": on_shell, "footprint": footprint,
+            "valid": on_shell & footprint}
+
+
+def cylinder_chart_coords(points: np.ndarray, marker: CylinderMarker
+                          ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Exact chart ``(u, v) = (R * dtheta, z - anchor_z)`` of object-space points.
+
+    Returns ``(u, v, radial_err, valid)``; ``valid`` requires the point to lie on the
+    shell (within the radial tolerance), within ``max_arc_rad`` of the anchor azimuth
+    and inside the marker footprint.
+    """
+    ch = _chart(points, marker)
+    return ch["u"], ch["v"], ch["radial_err"], ch["valid"]
+
+
+def _check_mesh_arrays(vertices, faces) -> tuple[np.ndarray, np.ndarray]:
+    v = np.asarray(vertices, dtype=np.float64)
+    f = np.asarray(faces)
+    if v.ndim != 2 or v.shape[1] != 3 or v.shape[0] < 3 or not np.isfinite(v).all():
+        raise GeometryError("vertices must be finite Nx3")
+    if f.ndim != 2 or f.shape[1] != 3 or f.shape[0] < 1 or not np.issubdtype(f.dtype, np.integer):
+        raise GeometryError("faces must be integer Mx3")
+    f = f.astype(np.int64)
+    if f.min() < 0 or f.max() >= v.shape[0]:
+        raise GeometryError("face index out of range")
+    return v, f
+
+
+def _face_chart_metrics(v: np.ndarray, f: np.ndarray, marker: CylinderMarker) -> dict:
+    """Per-triangle shell/seam/footprint flags and chart Jacobian (3x2) singular values."""
+    cyl = marker.cylinder
+    ch = _chart(v, marker)
+    X = v[f]
+    e1, e2 = X[:, 1] - X[:, 0], X[:, 2] - X[:, 0]
+    n = np.cross(e1, e2)
+    nlen = np.linalg.norm(n, axis=1)
+    axial = np.abs(n @ cyl.axis_dir) / np.maximum(nlen, 1e-300)
+    shell = ch["on_shell"][f].all(axis=1) & (nlen > 0) & (axial <= _MAX_SHELL_AXIAL_NORMAL)
+    th = ch["dtheta"][f]
+    seam = (th.max(axis=1) - th.min(axis=1)) > math.pi
+    inside = ch["footprint"][f].all(axis=1)
+    cu, cv = ch["u"][f], ch["v"][f]
+    a, b = cu[:, 1] - cu[:, 0], cu[:, 2] - cu[:, 0]
+    c, d = cv[:, 1] - cv[:, 0], cv[:, 2] - cv[:, 0]
+    det = a * d - b * c
+    scale = np.maximum(np.abs(a * d) + np.abs(b * c), 1e-300)
+    degenerate = ~(np.abs(det) > 1e-9 * scale)
+    safe = np.where(degenerate, 1.0, det)[:, None]
+    Ju = (e1 * d[:, None] - e2 * c[:, None]) / safe
+    Jv = (e2 * a[:, None] - e1 * b[:, None]) / safe
+    Ju[degenerate] = 0.0
+    Jv[degenerate] = 0.0
+    centroid = X.mean(axis=1) - cyl.axis_origin
+    radial = centroid - (centroid @ cyl.axis_dir)[:, None] * cyl.axis_dir
+    radial /= np.maximum(np.linalg.norm(radial, axis=1, keepdims=True), 1e-300)
+    orientation = np.einsum("ij,ij->i", np.cross(Ju, Jv), radial)
+    folded = degenerate | ~(orientation > 0)
+    ga, gb, gc = np.einsum("ij,ij->i", Ju, Ju), np.einsum("ij,ij->i", Ju, Jv), np.einsum("ij,ij->i", Jv, Jv)
+    mid = (ga + gc) / 2
+    rad = np.sqrt(np.maximum(((ga - gc) / 2) ** 2 + gb ** 2, 0.0))
+    sigma_max = np.sqrt(np.maximum(mid + rad, 0.0))
+    sigma_min = np.sqrt(np.maximum(mid - rad, 0.0))
+    return {"shell": shell, "seam": seam, "inside": inside, "folded": folded,
+            "sigma_min": sigma_min, "sigma_max": sigma_max}
+
+
+def measure_cylinder_spacing_error(vertices: np.ndarray, faces: np.ndarray, marker: CylinderMarker) -> dict:
+    """Spacing distortion of the chart over the shell triangles inside the marker footprint.
+
+    End caps and seam-crossing triangles are excluded. Per triangle the chart-to-surface
+    Jacobian has singular values ``(sigma_min, sigma_max)``; an isometric chart has both
+    equal to 1. ``spacing_error = max(|sigma_max - 1|, |sigma_min - 1|)``. A triangle whose
+    chart orientation is inverted (or degenerate) relative to the outward surface is a fold.
+    """
+    v, f = _check_mesh_arrays(vertices, faces)
+    m = _face_chart_metrics(v, f, marker)
+    sel = m["shell"] & ~m["seam"] & m["inside"]
+    count = int(sel.sum())
+    if count == 0:
+        nan = float("nan")
+        return {"triangle_count": 0, "folded_triangles": 0, "median_spacing_error": nan,
+                "p95_spacing_error": nan, "max_spacing_error": nan, "max_anisotropy": nan}
+    smin, smax = m["sigma_min"][sel], m["sigma_max"][sel]
+    err = np.maximum(np.abs(smax - 1.0), np.abs(smin - 1.0))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        aniso = np.where(smin > 0, smax / np.where(smin > 0, smin, 1.0), np.inf)
+    return {"triangle_count": count, "folded_triangles": int(m["folded"][sel].sum()),
+            "median_spacing_error": float(np.median(err)),
+            "p95_spacing_error": float(np.percentile(err, 95)),
+            "max_spacing_error": float(err.max()), "max_anisotropy": float(aniso.max())}
+
+
+def _check_artwork_rgb(image) -> np.ndarray:
+    a = np.asarray(image)
+    if a.dtype != np.uint8 or a.ndim != 3 or a.shape[2] not in (3, 4):
+        raise GeometryError("artwork must be uint8 HxWx3 or HxWx4")
+    if a.shape[0] < 2 or a.shape[1] < 2 or max(a.shape[:2]) > 4096:
+        raise GeometryError("artwork edge must be within 2..4096 pixels")
+    return a
+
+
+def _bilinear(art: np.ndarray, col: np.ndarray, row: np.ndarray) -> np.ndarray:
+    h, w = art.shape[:2]
+    col = np.clip(col, 0.0, w - 1.0)
+    row = np.clip(row, 0.0, h - 1.0)
+    c0, r0 = np.floor(col).astype(np.int64), np.floor(row).astype(np.int64)
+    c1, r1 = np.minimum(c0 + 1, w - 1), np.minimum(r0 + 1, h - 1)
+    fc, fr = (col - c0)[:, None], (row - r0)[:, None]
+    a = art.astype(np.float64)
+    top = a[r0, c0] * (1 - fc) + a[r0, c1] * fc
+    bot = a[r1, c0] * (1 - fc) + a[r1, c1] * fc
+    return top * (1 - fr) + bot * fr
+
+
+def render_cylinder_marker(vertices, faces, pose, K, width: int, height: int, observed_mask: np.ndarray,
+                           marker: CylinderMarker, artwork_rgb: np.ndarray, *,
+                           max_view_angle_deg: float = 85.0) -> dict:
+    """Render artwork on the cylinder shell using the exact isometric chart.
+
+    A pixel is drawn only if its depth-tested visible surface point lies on the shell of
+    a non-seam, non-folded triangle, inside the marker footprint, faces the camera within
+    ``max_view_angle_deg`` of the shell normal, and the *observed* mask covers it.
+    ``suppressed_radial_pixels`` counts every covered pixel on non-shell geometry (end caps,
+    off-surface triangles) anywhere in the frame.
+    """
+    if observed_mask is None:
+        raise GeometryError("an observed mask is required; projected silhouettes are not masks")
+    if not isinstance(marker, CylinderMarker):
+        raise GeometryError("marker must be a CylinderMarker")
+    if not (isinstance(width, (int, np.integer)) and isinstance(height, (int, np.integer))
+            and width > 0 and height > 0):
+        raise GeometryError("width and height must be positive integers")
+    mask = np.asarray(observed_mask) > 0
+    if mask.shape != (height, width):
+        raise GeometryError("observed mask dimensions differ from the frame")
+    art = _check_artwork_rgb(artwork_rgb)
+    if (isinstance(max_view_angle_deg, (bool, np.bool_))
+            or not isinstance(max_view_angle_deg, (int, float, np.integer, np.floating))
+            or not (math.isfinite(float(max_view_angle_deg)) and 0.0 < float(max_view_angle_deg) < 90.0)):
+        raise GeometryError("max_view_angle_deg must lie in (0, 90)")
+    max_view_angle_deg = float(max_view_angle_deg)
+    K = check_K(K)
+    p = check_pose(pose)
+    v, f = _check_mesh_arrays(vertices, faces)
+    metrics = _face_chart_metrics(v, f, marker)
+    raster = rasterize(v, f, K, p, width, height)
+    rgba = np.zeros((height, width, 4), dtype=np.uint8)
+    stats = {"rendered_pixels": 0, "suppressed_radial_pixels": 0, "suppressed_seam_pixels": 0,
+             "suppressed_fold_pixels": 0, "suppressed_view_pixels": 0, "suppressed_mask_pixels": 0,
+             "accepted_folds": 0, "chart_kind": CYLINDER_CHART_KIND}
+    ys, xs = np.nonzero(raster.face_id >= 0)
+    if not len(ys):
+        return {"rgba": rgba, "stats": stats}
+    fids = raster.face_id[ys, xs].astype(np.int64)
+    pts = surface_points(v, f, fids, raster.barycentric[ys, xs])
+    ch = _chart(pts, marker)
+    radial_bad = ~(ch["on_shell"] & metrics["shell"][fids])
+    seam_bad = ~radial_bad & metrics["seam"][fids]
+    fold_bad = ~radial_bad & ~seam_bad & metrics["folded"][fids]
+    eligible = ~radial_bad & ~seam_bad & ~fold_bad
+    cam_center = -p[:3, :3].T @ p[:3, 3]
+    to_cam = cam_center - pts
+    with np.errstate(invalid="ignore", divide="ignore"):
+        normal = ch["r_vec"] / ch["r_actual"][:, None]
+        cos_view = np.einsum("ij,ij->i", normal, to_cam) / np.linalg.norm(to_cam, axis=1)
+    view_ok = cos_view > math.cos(math.radians(max_view_angle_deg))
+    chart_ok = eligible & ch["footprint"] & view_ok
+    view_bad = eligible & ch["footprint"] & ~view_ok
+    in_mask = mask[ys, xs]
+    ok = chart_ok & in_mask
+    stats["suppressed_radial_pixels"] = int(radial_bad.sum())
+    stats["suppressed_seam_pixels"] = int(seam_bad.sum())
+    stats["suppressed_fold_pixels"] = int(fold_bad.sum())
+    stats["suppressed_view_pixels"] = int(view_bad.sum())
+    stats["suppressed_mask_pixels"] = int((chart_ok & ~in_mask).sum())
+    stats["accepted_folds"] = int(np.unique(fids[ok & metrics["folded"][fids]]).size)
+    if ok.any():
+        h_art, w_art = art.shape[:2]
+        col = (ch["u"][ok] / marker.size_u + 0.5) * (w_art - 1)
+        row = (0.5 - ch["v"][ok] / marker.size_v) * (h_art - 1)
+        sampled = np.rint(_bilinear(art, col, row)).astype(np.uint8)
+        rgba[ys[ok], xs[ok], :3] = sampled[:, :3]
+        rgba[ys[ok], xs[ok], 3] = sampled[:, 3] if art.shape[2] == 4 else 255
+    stats["rendered_pixels"] = int(ok.sum())
+    return {"rgba": rgba, "stats": stats}
+
+
+# --------------------------------------------------------------------------
 # descriptor bank from registered prefix views
 
 def build_descriptor_bank(views: list[dict], vertices, faces, *, max_per_view: int = 600,

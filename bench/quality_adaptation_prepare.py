@@ -62,18 +62,153 @@ def crops_from_retained_capture(arrays: dict, *, preserve_float_rgb=False) -> di
     return result
 
 
+VISIBILITY_SAMPLING_MODES = ("nearest", "inverse_depth_v2")
+VISIBILITY_POLICY_V2 = "inverse_depth_v2"
+
+
+def _neighbour_inverse_depth(depth: np.ndarray, mask: np.ndarray, ix: np.ndarray, iy: np.ndarray):
+    """Inverse depth at integer pixels plus validity (in bounds, positive depth, inside object mask)."""
+    inb = (ix >= 0) & (ix < SIZE) & (iy >= 0) & (iy < SIZE)
+    cx = np.clip(ix, 0, SIZE - 1)
+    cy = np.clip(iy, 0, SIZE - 1)
+    d = depth[cy, cx]
+    valid = inb & (d > 0) & mask[cy, cx]
+    return np.where(valid, 1.0 / np.where(d > 0, d, 1.0), 0.0), valid
+
+
+def _visibility_inverse_depth_v2(uv: np.ndarray, z_proj: np.ndarray, depth: np.ndarray, mask: np.ndarray,
+                                 depth_tolerance_m: float, discontinuity_tolerance_m: float):
+    """Vectorised geometry-aware visibility for in-bounds projected points.
+
+    Returns ``(known, visible)`` boolean vectors aligned with ``uv`` rows.
+    Depth is interpolated in inverse depth, which is exactly affine in pixel
+    coordinates on any planar surface regardless of tilt. Step edges inside the
+    object mask are detected by the bilinear inverse-depth twist and by clamped
+    (bounds-checked) second finite differences of inverse depth, both scaled by
+    z^2 to metres; tilted continuous planes give zero for all of them.
+    """
+    u, v = uv[:, 0], uv[:, 1]
+    x0 = np.floor(u).astype(np.int64)
+    y0 = np.floor(v).astype(np.int64)
+    x1 = np.minimum(x0 + 1, SIZE - 1)
+    y1 = np.minimum(y0 + 1, SIZE - 1)
+    wx, wy = u - x0, v - y0
+    nx = np.minimum(np.floor(u + .5).astype(np.int64), SIZE - 1)
+    ny = np.minimum(np.floor(v + .5).astype(np.int64), SIZE - 1)
+    d00, d10 = depth[y0, x0].astype(np.float64), depth[y0, x1].astype(np.float64)
+    d01, d11 = depth[y1, x0].astype(np.float64), depth[y1, x1].astype(np.float64)
+    m00, m10, m01, m11 = mask[y0, x0], mask[y0, x1], mask[y1, x0], mask[y1, x1]
+    d_near, m_near = depth[ny, nx].astype(np.float64), mask[ny, nx]
+    below = z_proj - depth_tolerance_m
+    near_occluder = (d_near > 0) & ~m_near & (d_near < below)
+    known = np.zeros(len(u), dtype=bool)
+    visible = np.zeros(len(u), dtype=bool)
+
+    # Any depth hole in the 2x2 cell is conservatively unknown (known=False, visible=False).
+    hole = (d00 <= 0) | (d10 <= 0) | (d01 <= 0) | (d11 <= 0)
+    pos = ~hole
+    d_max = np.maximum(np.maximum(d00, d10), np.maximum(d01, d11))
+    any_m = m00 | m10 | m01 | m11
+    all_m = m00 & m10 & m01 & m11
+    solid_fg = pos & (d_max < below)
+    known |= solid_fg
+    rest = pos & ~solid_fg
+    known |= rest & ~any_m
+    known |= rest & any_m & ~all_m & near_occluder
+
+    inner = np.flatnonzero(rest & all_m)
+    if inner.size:
+        x0i, y0i, x1i, y1i, wxi, wyi = x0[inner], y0[inner], x1[inner], y1[inner], wx[inner], wy[inner]
+        i00, i10, i01, i11 = (1.0 / d00[inner], 1.0 / d10[inner], 1.0 / d01[inner], 1.0 / d11[inner])
+        inv_z = ((1 - wxi) * (1 - wyi) * i00 + wxi * (1 - wyi) * i10
+                 + (1 - wxi) * wyi * i01 + wxi * wyi * i11)
+        z_interp = 1.0 / inv_z
+        z2 = z_interp ** 2
+        jump = np.abs(i00 - i10 - i01 + i11) * z2 > discontinuity_tolerance_m
+        # Second differences of 1/z along x (rows y0,y1) and y (columns x0,x1).
+        for fixed in (y0i, y1i):
+            a, av = _neighbour_inverse_depth(depth, mask, x0i - 1, fixed)
+            b, bv = _neighbour_inverse_depth(depth, mask, x0i, fixed)
+            c, cv = _neighbour_inverse_depth(depth, mask, x1i, fixed)
+            e, ev = _neighbour_inverse_depth(depth, mask, x1i + 1, fixed)
+            step = x1i > x0i
+            jump |= step & av & bv & cv & (np.abs(c - 2 * b + a) * z2 > discontinuity_tolerance_m)
+            jump |= step & bv & cv & ev & (np.abs(e - 2 * c + b) * z2 > discontinuity_tolerance_m)
+        for fixed in (x0i, x1i):
+            a, av = _neighbour_inverse_depth(depth, mask, fixed, y0i - 1)
+            b, bv = _neighbour_inverse_depth(depth, mask, fixed, y0i)
+            c, cv = _neighbour_inverse_depth(depth, mask, fixed, y1i)
+            e, ev = _neighbour_inverse_depth(depth, mask, fixed, y1i + 1)
+            step = y1i > y0i
+            jump |= step & av & bv & cv & (np.abs(c - 2 * b + a) * z2 > discontinuity_tolerance_m)
+            jump |= step & bv & cv & ev & (np.abs(e - 2 * c + b) * z2 > discontinuity_tolerance_m)
+        smooth = ~jump
+        known[inner[smooth]] = True
+        visible[inner[smooth]] = np.abs(z_interp[smooth] - z_proj[inner[smooth]]) <= depth_tolerance_m
+    return known, visible
+
+
 def project_supervision(*, template_xyz_m: np.ndarray, template_mask: np.ndarray,
                         query_K: np.ndarray, query_T_cam_from_object: np.ndarray,
                         observed_depth_m: np.ndarray, observed_object_mask: np.ndarray,
-                        depth_tolerance_m: float) -> dict:
+                        depth_tolerance_m: float, sampling_mode: str = "nearest",
+                        discontinuity_tolerance_m: float | None = None) -> dict:
     """Project independently annotated/synthetic object geometry into query pixels.
 
     Visibility requires an independently supplied observed object mask AND
     agreement with observed/rendered metric depth. A projected silhouette alone
     cannot establish observed foreground. Nearest depth sampling uses floor(x+.5)
     at integer pixel centers; unknown depth is excluded from all losses.
+
+    ``sampling_mode="nearest"`` (default) is the frozen legacy behaviour.
+    ``sampling_mode="inverse_depth_v2"`` samples the 2x2 neighbourhood with
+    inverse-depth interpolation so subpixel projections onto tilted planes are
+    not mislabelled invisible; depth holes, silhouette boundaries and in-mask
+    depth discontinuities are returned as unknown, genuine occluders as
+    known-invisible.
     """
+    return _project_supervision(template_xyz_m=template_xyz_m, template_mask=template_mask,
+                                query_K=query_K, query_T_cam_from_object=query_T_cam_from_object,
+                                observed_depth_m=observed_depth_m, observed_object_mask=observed_object_mask,
+                                depth_tolerance_m=depth_tolerance_m, sampling_mode=sampling_mode,
+                                discontinuity_tolerance_m=discontinuity_tolerance_m, validate=True)
+
+
+def audit_visibility_disagreement(*, template_xyz_m: np.ndarray, template_mask: np.ndarray,
+                                  query_K: np.ndarray, query_T_cam_from_object: np.ndarray,
+                                  observed_depth_m: np.ndarray, observed_object_mask: np.ndarray,
+                                  depth_tolerance_m: float = 0.002,
+                                  discontinuity_tolerance_m: float | None = None) -> dict:
+    """Exact counts of how ``nearest`` and ``inverse_depth_v2`` visibility labels disagree."""
+    common = dict(template_xyz_m=template_xyz_m, template_mask=template_mask, query_K=query_K,
+                  query_T_cam_from_object=query_T_cam_from_object, observed_depth_m=observed_depth_m,
+                  observed_object_mask=observed_object_mask, depth_tolerance_m=depth_tolerance_m,
+                  discontinuity_tolerance_m=discontinuity_tolerance_m, validate=False)
+    near = _project_supervision(sampling_mode="nearest", **common)
+    v2 = _project_supervision(sampling_mode="inverse_depth_v2", **common)
+    return {"template_pixels": int(template_mask.sum()),
+            "nearest_known": int(near["known"].sum()), "nearest_visible": int(near["visible"].sum()),
+            "v2_known": int(v2["known"].sum()), "v2_visible": int(v2["visible"].sum()),
+            "v2_unknown": int((template_mask & ~v2["known"]).sum()),
+            "recovered_visible_count": int((v2["visible"] & ~near["visible"]).sum()),
+            "newly_unknown_count": int((near["known"] & ~v2["known"]).sum()),
+            "both_occluded_count": int((near["known"] & ~near["visible"] & v2["known"] & ~v2["visible"]).sum())}
+
+
+def _project_supervision(*, template_xyz_m, template_mask, query_K, query_T_cam_from_object,
+                         observed_depth_m, observed_object_mask, depth_tolerance_m, sampling_mode,
+                         discontinuity_tolerance_m, validate: bool) -> dict:
     from .quality_adaptation_data import validate_geometry, _array
+    if sampling_mode not in VISIBILITY_SAMPLING_MODES:
+        raise ValueError(f"sampling_mode must be one of {VISIBILITY_SAMPLING_MODES}")
+    def real_number(x):
+        return isinstance(x, (int, float, np.integer, np.floating)) and not isinstance(x, (bool, np.bool_))
+    if discontinuity_tolerance_m is not None and (
+            not real_number(discontinuity_tolerance_m) or not np.isfinite(discontinuity_tolerance_m)
+            or discontinuity_tolerance_m <= 0):
+        raise ValueError("discontinuity_tolerance_m must be finite and positive")
+    if not real_number(depth_tolerance_m):
+        raise ValueError("depth_tolerance_m must be finite and positive")
     validate_geometry({"template_xyz_m": template_xyz_m, "template_mask": template_mask, "query_K": query_K})
     _array(query_T_cam_from_object, (4, 4), "float64", "query_T_cam_from_object")
     t = query_T_cam_from_object
@@ -96,18 +231,28 @@ def project_supervision(*, template_xyz_m: np.ndarray, template_mask: np.ndarray
     known = template_mask & ~inside
     visible = np.zeros_like(template_mask)
     ids = np.where(inside)
-    pix = np.floor(uv[inside] + .5).astype(np.int64)
-    depth = observed_depth_m[pix[:, 1], pix[:, 0]]
-    observed = depth > 0
-    known[ids] = observed
-    visible[ids] = (observed & observed_object_mask[pix[:, 1], pix[:, 0]] &
-                    (np.abs(depth - xyz[inside, 2]) <= depth_tolerance_m))
+    if sampling_mode == "nearest":
+        pix = np.floor(uv[inside] + .5).astype(np.int64)
+        depth = observed_depth_m[pix[:, 1], pix[:, 0]]
+        observed = depth > 0
+        known[ids] = observed
+        visible[ids] = (observed & observed_object_mask[pix[:, 1], pix[:, 0]] &
+                        (np.abs(depth - xyz[inside, 2]) <= depth_tolerance_m))
+    else:
+        if discontinuity_tolerance_m is None:
+            discontinuity_tolerance_m = max(4.0 * depth_tolerance_m, 0.01)
+        k_v, v_v = _visibility_inverse_depth_v2(uv[inside], xyz[inside, 2], observed_depth_m,
+                                                observed_object_mask, float(depth_tolerance_m),
+                                                float(discontinuity_tolerance_m))
+        known[ids] = k_v
+        visible[ids] = v_v
     yy, xx = np.mgrid[:SIZE, :SIZE]
     flow = np.zeros((2, SIZE, SIZE), dtype=np.float32)
     delta = uv - np.stack([xx, yy], axis=-1)
     flow[:, front] = delta[front].T.astype(np.float32)
     result = {"flow": flow, "visible": visible, "known": known}
-    validate_labels(result, template_mask)
+    if validate:
+        validate_labels(result, template_mask)
     return result
 
 

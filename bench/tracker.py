@@ -89,14 +89,18 @@ def _native_pixels(pixels, pixel_to_native):
 
 
 def reconcile_flow_fresh(flow_pixels, flow_points, fresh_pixels, fresh_points,
-                         k_native, frame_id, solver, pixel_to_native=None):
+                         k_native, frame_id, solver, pixel_to_native=None, *,
+                         sources_out=None, prefer_consistent_fresh=False):
     """Fuse flow and descriptor observations using an independent pose witness.
 
     Inputs are kept separate until exact source-anchor ambiguity and native-pixel
     conflict checks are complete. ``solver`` is a side-effect-free pose solver
     such as ``RigidTracker.solve``; its result is used only as private witness
     evidence. The returned proposal count preserves the pre-exclusion denominator.
+    If supplied, ``sources_out`` maps each retained 3D anchor to its selected source.
     """
+    if sources_out is not None:
+        sources_out.clear()
     empty_pixels = np.empty((0, 2), dtype=np.float64)
     empty_points = np.empty((0, 3), dtype=np.float64)
     diagnostics = dict(
@@ -198,9 +202,10 @@ def reconcile_flow_fresh(flow_pixels, flow_points, fresh_pixels, fresh_points,
             if disagreement > 3.:
                 conflicts.append((key, flow, fresh))
                 continue
-            # Existing flow-first behavior is retained for nonconflicting anchors.
+            # Keep flow for the independent witness. Predictive refresh may
+            # re-anchor to the fresh observation when the two agree closely.
             witness_rows.append(flow)
-            selected_rows.append(('flow', flow))
+            selected_rows.append(('fresh', fresh) if prefer_consistent_fresh else ('flow', flow))
         elif flow is not None:
             witness_rows.append(flow)
             selected_rows.append(('flow', flow))
@@ -273,6 +278,8 @@ def reconcile_flow_fresh(flow_pixels, flow_points, fresh_pixels, fresh_points,
     final_keys = {tuple(float(value) for value in point) for point in final_points}
     selected_source = {tuple(float(value) for value in row[1]): source
                        for source, row in selected_rows}
+    if sources_out is not None:
+        sources_out.update((key, selected_source[key]) for key in final_keys)
     diagnostics['selectedFlow'] = sum(selected_source.get(key) == 'flow' for key in final_keys)
     diagnostics['selectedFresh'] = sum(selected_source.get(key) == 'fresh' for key in final_keys)
     diagnostics['reconciledAnchors'] = len(final_points)
@@ -300,13 +307,18 @@ class TrackingResult:
 
 class RigidTracker:
     def __init__(self, reference_points, descriptors, model_positions, previous_gray=None,
-                 previous_pixels=None, previous_points=None):
+                 previous_pixels=None, previous_points=None, *, _allow_empty_reference=False):
         self.reference = np.asarray(reference_points, dtype=np.float64).copy()
         self.descriptors = np.asarray(descriptors, dtype=np.uint8).copy()
         self.model = np.asarray(model_positions, dtype=np.float64).copy()
+        empty_bank = (_allow_empty_reference and self.reference.shape in ((0,), (0, 3))
+                      and self.descriptors.shape in ((0,), (0, 32)))
+        if empty_bank:
+            self.reference = self.reference.reshape(0, 3)
+            self.descriptors = self.descriptors.reshape(0, 32)
         if (self.reference.ndim != 2 or self.reference.shape[1:] != (3,) or
                 self.descriptors.ndim != 2 or self.descriptors.shape[1:] != (32,) or
-                len(self.reference) != len(self.descriptors) or len(self.reference) < 2):
+                len(self.reference) != len(self.descriptors) or (len(self.reference) < 2 and not empty_bank)):
             raise ValueError('ORB reference descriptors and 3D points must agree.')
         if (self.model.ndim != 2 or self.model.shape[1:] != (3,) or len(self.model) < 4 or
                 not np.isfinite(self.reference).all() or not np.isfinite(self.model).all()):
@@ -318,7 +330,7 @@ class RigidTracker:
         self.model.setflags(write=False)
         self.orb = cv2.ORB_create(nfeatures=2000)
         self.matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
-        self.previous_gray = previous_gray
+        self.previous_gray = None if previous_gray is None else previous_gray.copy()
         self.previous_pixels = previous_pixels
         self.previous_points = previous_points
         self.lost = previous_pixels is None
@@ -341,15 +353,29 @@ class RigidTracker:
                  if a.distance < .75*b.distance and mutual.get(a.trainIdx) == a.queryIdx]
         return np.array([features[p.trainIdx].pt for p in pairs]).reshape(-1, 2), self.reference[[p.queryIdx for p in pairs]]
 
-    def flow(self, gray, pixel_to_native=None):
+    def flow(self, gray, pixel_to_native=None, *, initial_pixels=None, fb_threshold=1., max_level=3):
         if self.previous_gray is None or self.previous_pixels is None or not len(self.previous_pixels):
             return np.empty((0, 2)), np.empty((0, 3))
         if self.previous_points is None or len(self.previous_points) != len(self.previous_pixels):
             return np.empty((0, 2)), np.empty((0, 3))
         original = np.asarray(self.previous_pixels, dtype=np.float32).reshape(-1, 1, 2)
         expected = len(original)
+        fwd_init = None
+        lk_flags = 0
+        if initial_pixels is not None:
+            init_arr = np.asarray(initial_pixels, dtype=np.float32)
+            if init_arr.shape == (expected, 2) and np.isfinite(init_arr).all():
+                fwd_init = init_arr.reshape(-1, 1, 2).copy()
+                lk_flags = cv2.OPTFLOW_USE_INITIAL_FLOW
         try:
-            current, status, _ = cv2.calcOpticalFlowPyrLK(self.previous_gray, gray, original, None, winSize=(21, 21), maxLevel=3)
+            if fwd_init is not None:
+                current, status, _ = cv2.calcOpticalFlowPyrLK(
+                    self.previous_gray, gray, original, fwd_init,
+                    winSize=(21, 21), maxLevel=int(max_level), flags=lk_flags)
+            else:
+                current, status, _ = cv2.calcOpticalFlowPyrLK(
+                    self.previous_gray, gray, original, None,
+                    winSize=(21, 21), maxLevel=int(max_level))
             if current is None or status is None: return np.empty((0, 2)), np.empty((0, 3))
             # Do not pass malformed forward output into the reverse LK call. Apart
             # from being unsafe for OpenCV, this makes the failure path deterministic
@@ -359,7 +385,10 @@ class RigidTracker:
             if current.size != 2*expected or status.size != expected:
                 return np.empty((0, 2)), np.empty((0, 3))
             current = current.reshape(-1, 1, 2)
-            backward, reverse_status, _ = cv2.calcOpticalFlowPyrLK(gray, self.previous_gray, current, None, winSize=(21, 21), maxLevel=3)
+            # Do not bias the round-trip check toward the original locations.
+            backward, reverse_status, _ = cv2.calcOpticalFlowPyrLK(
+                gray, self.previous_gray, current, None,
+                winSize=(21, 21), maxLevel=int(max_level), flags=0)
             if backward is None or reverse_status is None:
                 return np.empty((0, 2)), np.empty((0, 3))
             backward = np.asarray(backward)
@@ -376,12 +405,16 @@ class RigidTracker:
             if transform.shape != (3, 3) or not np.isfinite(transform).all():
                 return np.empty((0, 2)), np.empty((0, 3))
             round_trip = round_trip@transform[:2, :2].T
-        good = (status == 1)&(reverse_status == 1)&(np.linalg.norm(round_trip, axis=1) <= 1)
+        good = (status == 1)&(reverse_status == 1)&(np.linalg.norm(round_trip, axis=1) <= float(fb_threshold))
         points = current.reshape(-1, 2)
         good &= (points[:, 0] >= 0)&(points[:, 1] >= 0)&(points[:, 0] < gray.shape[1])&(points[:, 1] < gray.shape[0])
         return points[good], np.asarray(self.previous_points)[good]
 
-    def solve(self, pixels, points, k, frame_id, *, proposal_count=None):
+    def solve(self, pixels, points, k, frame_id, *, proposal_count=None,
+              prior_pose=None, max_jump_rad=None, max_jump_m=None,
+              reproj_threshold=3., min_feature_coverage=.2,
+              relax_coverage_min_inliers=None, allow_subset_convergence=False):
+        reproj_thr = float(reproj_threshold)
         stats = dict(correspondences=0, proposedAnchors=0, inliers=0, inlierRatio=0.,
                      medianReprojectionErrorPixels=None, maximumReprojectionErrorPixels=None,
                      p95ReprojectionErrorPixels=None, acceptedNonplanarityRatio=None,
@@ -439,14 +472,84 @@ class RigidTracker:
         if not proposal_nonplanar:
             return failure('planar_or_underconstrained_correspondences', 'limited')
 
+        final_subset_refit = False
         cv2.setRNGSeed(17)
         try:
+            def valid_vectors(candidate_rvec, candidate_translation):
+                candidate_rvec = np.asarray(candidate_rvec, dtype=np.float64)
+                candidate_translation = np.asarray(candidate_translation, dtype=np.float64)
+                return (candidate_rvec.size == 3 and candidate_translation.size == 3 and
+                        np.isfinite(candidate_rvec).all() and
+                        np.isfinite(candidate_translation).all())
+
+            def jump_ok(cand_rot, cand_trans):
+                if prior_pose is None or (max_jump_rad is None and max_jump_m is None):
+                    return True
+                pr, pt = prior_pose
+                cos_t = float(np.clip((np.trace(cand_rot@pr.T)-1.)*.5, -1., 1.))
+                angle = float(np.arccos(cos_t))
+                dist = float(np.linalg.norm(cand_trans-pt))
+                if max_jump_rad is not None and angle > float(max_jump_rad):
+                    return False
+                if max_jump_m is not None and dist > float(max_jump_m):
+                    return False
+                return True
+
             ransac = cv2.solvePnPRansac(
-                points, pixels, k, None, iterationsCount=150, reprojectionError=3,
+                points, pixels, k, None, iterationsCount=150, reprojectionError=reproj_thr,
                 confidence=.99, flags=cv2.SOLVEPNP_EPNP)
             if not isinstance(ransac, tuple) or len(ransac) != 4:
                 return failure('invalid_pnp_result')
             success, rvec, translation, raw_inliers = ransac
+
+            # Optional prior-seeded trimmed iterative proposal competes alongside RANSAC
+            # when prior_pose is explicitly supplied (legacy default prior_pose=None skips this).
+            prior_candidate = None
+            if prior_pose is not None:
+                try:
+                    pr_rvec = cv2.Rodrigues(np.asarray(prior_pose[0], dtype=np.float64))[0].reshape(3, 1)
+                    pr_tvec = np.asarray(prior_pose[1], dtype=np.float64).reshape(3, 1).copy()
+                    sel = np.arange(len(points))
+                    ok_it = False
+                    for _ in range(4):
+                        if len(sel) < 12:
+                            ok_it = False
+                            break
+                        ok_it, pr_rvec, pr_tvec = cv2.solvePnP(
+                            points[sel], pixels[sel], k, None, pr_rvec, pr_tvec, True,
+                            flags=cv2.SOLVEPNP_ITERATIVE)
+                        if not ok_it or not valid_vectors(pr_rvec, pr_tvec):
+                            ok_it = False
+                            break
+                        proj_p = cv2.projectPoints(points, pr_rvec, pr_tvec, k, None)[0].reshape(-1, 2)
+                        errs_p = np.linalg.norm(proj_p-pixels, axis=1)
+                        sel = np.flatnonzero(np.isfinite(errs_p) & (errs_p <= max(reproj_thr, float(np.percentile(errs_p, 65)))))
+                    if ok_it and valid_vectors(pr_rvec, pr_tvec):
+                        proj_p = cv2.projectPoints(points, pr_rvec, pr_tvec, k, None)[0].reshape(-1, 2)
+                        errs_p = np.linalg.norm(proj_p-pixels, axis=1)
+                        in_p = np.flatnonzero(np.isfinite(errs_p) & (errs_p <= reproj_thr))
+                        if len(in_p) >= 12:
+                            rot_p = cv2.Rodrigues(pr_rvec)[0]
+                            tr_p = pr_tvec.reshape(3)
+                            if jump_ok(rot_p, tr_p):
+                                prior_candidate = (pr_rvec, pr_tvec, in_p, float(np.median(errs_p[in_p])))
+                except (cv2.error, TypeError, ValueError):
+                    prior_candidate = None
+
+            use_prior_cand = False
+            if prior_candidate is not None:
+                if not success or raw_inliers is None:
+                    use_prior_cand = True
+                else:
+                    r_in = np.asarray(raw_inliers).reshape(-1)
+                    r_ok = valid_vectors(rvec, translation) and jump_ok(cv2.Rodrigues(rvec)[0], np.asarray(translation).reshape(3))
+                    if not r_ok or len(prior_candidate[2]) > len(r_in):
+                        use_prior_cand = True
+
+            if use_prior_cand:
+                rvec, translation, raw_inliers = prior_candidate[0], prior_candidate[1], prior_candidate[2]
+                success = True
+
             if not success or raw_inliers is None:
                 return failure('pnp_failed')
             raw_inliers = np.asarray(raw_inliers)
@@ -467,27 +570,22 @@ class RigidTracker:
             if not support_nonplanar:
                 return failure('planar_or_underconstrained_inliers', 'limited')
 
-            def valid_vectors(candidate_rvec, candidate_translation):
-                candidate_rvec = np.asarray(candidate_rvec, dtype=np.float64)
-                candidate_translation = np.asarray(candidate_translation, dtype=np.float64)
-                return (candidate_rvec.size == 3 and candidate_translation.size == 3 and
-                        np.isfinite(candidate_rvec).all() and
-                        np.isfinite(candidate_translation).all())
-
             if not valid_vectors(rvec, translation):
                 return failure('invalid_refinement_pose')
             rvec = np.asarray(rvec, dtype=np.float64).reshape(3, 1)
             translation = np.asarray(translation, dtype=np.float64).reshape(3, 1)
             stable = False
             final_error = None
-            for refinement_call in range(3):
+            max_refine = 5 if allow_subset_convergence else 3
+            for refinement_call in range(max_refine + int(allow_subset_convergence)):
+                final_subset_refit = refinement_call == max_refine
                 refined = cv2.solvePnPRefineLM(
                     points[support], pixels[support], k, None, rvec, translation)
                 if not isinstance(refined, tuple) or len(refined) != 2:
-                    return failure('invalid_refinement_pose')
+                    return failure('refinement_support_unstable' if final_subset_refit else 'invalid_refinement_pose')
                 rvec, translation = refined
                 if not valid_vectors(rvec, translation):
-                    return failure('invalid_refinement_pose')
+                    return failure('refinement_support_unstable' if final_subset_refit else 'invalid_refinement_pose')
                 rvec = np.asarray(rvec, dtype=np.float64).reshape(3, 1)
                 translation = np.asarray(translation, dtype=np.float64).reshape(3, 1)
                 rotation = cv2.Rodrigues(rvec)[0]
@@ -495,22 +593,28 @@ class RigidTracker:
                 if (not np.isfinite(rotation).all() or
                         not np.allclose(rotation@rotation.T, np.eye(3), atol=1e-5, rtol=0) or
                         abs(float(np.linalg.det(rotation))-1.) > 1e-5):
-                    return failure('invalid_or_improper_rotation')
+                    return failure('refinement_support_unstable' if final_subset_refit else 'invalid_or_improper_rotation')
                 projected = cv2.projectPoints(points[support], rvec, translation, k, None)[0].reshape(-1, 2)
                 errors = np.linalg.norm(projected-pixels[support], axis=1)
-                keep = np.isfinite(errors) & (errors <= 3.)
+                keep = np.isfinite(errors) & (errors <= reproj_thr)
                 if bool(keep.all()):
                     stable = True
                     final_error = errors
                     break
 
+                if final_subset_refit:
+                    return failure('refinement_support_unstable')
                 support = support[keep]
                 support_points = points[support]
                 update_support(support, support_points)
                 support_nonplanar, support_rank_ratio = _support_nonplanarity(support_points)
                 stats['acceptedNonplanarityRatio'] = support_rank_ratio
-                if refinement_call == 2:
-                    return failure('refinement_support_unstable')
+                if refinement_call == max_refine - 1:
+                    if not (allow_subset_convergence and len(support) >= 12
+                            and stats['inlierRatio'] >= .5 and support_nonplanar):
+                        return failure('refinement_support_unstable')
+                    # Fit the new subset once more; it must retain every point.
+                    continue
                 if len(support) < 12 or stats['inlierRatio'] < .5:
                     return failure('insufficient_inliers')
                 if not support_nonplanar:
@@ -518,12 +622,15 @@ class RigidTracker:
 
             if not stable or final_error is None:
                 return failure('refinement_support_unstable')
+            final_subset_refit = False
+            if not jump_ok(rotation, translation_vector):
+                return failure('kinematic_jump_rejected')
             update_support(support, points[support])
             support_nonplanar, support_rank_ratio = _support_nonplanarity(points[support])
             stats['acceptedNonplanarityRatio'] = support_rank_ratio
             if (len(support) < 12 or stats['inlierRatio'] < .5 or not support_nonplanar):
                 return failure('insufficient_final_support', 'limited')
-            if not np.isfinite(final_error).all() or (final_error > 3.).any():
+            if not np.isfinite(final_error).all() or (final_error > reproj_thr).any():
                 return failure('refinement_support_unstable')
             stats['medianReprojectionErrorPixels'] = float(np.median(final_error))
             stats['maximumReprojectionErrorPixels'] = float(np.max(final_error))
@@ -536,15 +643,20 @@ class RigidTracker:
                 return failure('invalid_or_behind_camera_pose')
             area = np.prod(np.maximum(np.ptp(model_projected, axis=0), 1))
             stats['featureCoverage'] = float(np.prod(np.ptp(pixels[support], axis=0))/area)
-            if not np.isfinite(stats['featureCoverage']) or stats['featureCoverage'] < .2:
+            coverage_ok = np.isfinite(stats['featureCoverage']) and stats['featureCoverage'] >= float(min_feature_coverage)
+            if not coverage_ok and relax_coverage_min_inliers is not None:
+                coverage_ok = (len(support) >= int(relax_coverage_min_inliers)
+                               and support_rank_ratio >= .04
+                               and stats['featureCoverage'] >= .10)
+            if not coverage_ok:
                 return failure('insufficient_feature_coverage', 'limited')
             stats['trackingConfidence'] = 'thresholds_met_not_a_probability'
             return (TrackingResult(frame_id, 'tracking', None, rotation, translation_vector, dict(stats)),
                     pixels[support].copy(), points[support].copy())
         except cv2.error:
-            return failure('opencv_pose_error')
+            return failure('refinement_support_unstable' if final_subset_refit else 'opencv_pose_error')
         except (TypeError, ValueError, IndexError, np.linalg.LinAlgError, OverflowError):
-            return failure('invalid_pose_solver_output')
+            return failure('refinement_support_unstable' if final_subset_refit else 'invalid_pose_solver_output')
 
     def reset_temporal(self):
         """Clear all frame-local tracking state while retaining frozen onboarding data."""
@@ -571,7 +683,7 @@ class RigidTracker:
         if isinstance(result, tuple):
             result, self.previous_pixels, self.previous_points = result
             self.lost = False
-            self.previous_gray = gray
+            self.previous_gray = gray.copy()
         else:
             # A failed/limited solve invalidates temporal correspondences. The next
             # update must search the immutable onboarding references again.

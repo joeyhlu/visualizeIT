@@ -35,6 +35,7 @@ import importlib.metadata
 import io
 import json
 import math
+import numbers
 import os
 from pathlib import Path
 import platform
@@ -1572,6 +1573,14 @@ class NeuralBackend:
         pass
 
 
+_NON_STATE_REJECTIONS = ("frame_identity_mismatch", "image_identity_mismatch")
+
+
+def _fresh_recovery_telemetry() -> dict:
+    return {"loss_events": 0, "recovery_count": 0, "mask_drop_frames": 0, "lost_since_index": None,
+            "last_loss_reason": None, "last_recovery_index": None, "last_state": None, "tracking": False}
+
+
 class NeuralSession:
     """Validated lifecycle around a real admitted backend.
 
@@ -1602,6 +1611,7 @@ class NeuralSession:
         # geometry-bound artwork shared by both neural roles (NeuralArtwork.render).
         self.renderer = renderer
         self.last_overlay: np.ndarray | None = None
+        self.recovery_telemetry: dict = _fresh_recovery_telemetry()
 
     def identity(self) -> dict:
         """Identity from the validated installed provenance, not requested constants."""
@@ -1619,6 +1629,7 @@ class NeuralSession:
         self.backend.reset()
         self._state = {}
         self._last_index = None
+        self.recovery_telemetry = _fresh_recovery_telemetry()
 
     def close(self) -> None:
         if not self._closed:
@@ -1631,6 +1642,43 @@ class NeuralSession:
 
     def process(self, frame: wc.FrameSpec, rgb: np.ndarray, observed_mask: np.ndarray | None,
                 identity: Mapping[str, Any], K: np.ndarray) -> wc.FrameResult:
+        result = self._process_frame(frame, rgb, observed_mask, identity, K)
+        self._note_recovery(result)
+        return result
+
+    def recovery_summary(self) -> dict:
+        """Loss/recovery telemetry (diagnostics only; never a pose source)."""
+        return dict(getattr(self, "recovery_telemetry", None) or _fresh_recovery_telemetry())
+
+    def _note_recovery(self, result: wc.FrameResult) -> None:
+        # Identity/ordering rejections leave the tracking state untouched, so they
+        # are neither losses nor recoveries.
+        if result.failure_reason in _NON_STATE_REJECTIONS or str(result.failure_reason or "").startswith("stale_image"):
+            return
+        tel = getattr(self, "recovery_telemetry", None)
+        if tel is None:
+            tel = self.recovery_telemetry = _fresh_recovery_telemetry()
+        if result.mask_state != "observed" or result.failure_reason == "observed_mask_empty":
+            tel["mask_drop_frames"] += 1
+        tel["last_state"] = result.pose_state
+        if result.pose_state == "tracking" and result.pose is not None:
+            if tel["lost_since_index"] is not None:
+                tel["recovery_count"] += 1
+                tel["last_recovery_index"] = result.source_frame_index
+            tel["lost_since_index"] = None
+            tel["tracking"] = True
+            return
+        # A loss starts on the first lost/unavailable frame, whether or not the
+        # session ever reached tracking, so the reacquisition window is always
+        # bounded. "recovering" (an initial or temporal check pending) is not a loss.
+        if result.pose_state in ("lost", "unavailable") and tel["lost_since_index"] is None:
+            tel["loss_events"] += 1
+            tel["lost_since_index"] = result.source_frame_index
+        tel["tracking"] = False
+        tel["last_loss_reason"] = result.failure_reason
+
+    def _process_frame(self, frame: wc.FrameSpec, rgb: np.ndarray, observed_mask: np.ndarray | None,
+                       identity: Mapping[str, Any], K: np.ndarray) -> wc.FrameResult:
         from . import workbench_geometry as wg
         self._require_open()
         self.last_overlay = None
@@ -1670,6 +1718,15 @@ class NeuralSession:
             self._state = {}
             return row("observed", "lost", "observed_mask_empty", image_sha=image_sha, mask_sha=msha)
         self._state["_frame_id"] = frame.frame_id
+        if getattr(self.backend, "allow_reacquisition", False) is True:
+            # Opt-in only: lets the backend bound its reacquisition window. These
+            # are frame indices, never poses; prior_pose stays cleared after loss.
+            # The backend fails closed without both indices, so they are always
+            # supplied explicitly. With no loss recorded yet (start of a session
+            # whose bundle has no seed), the window starts at this frame.
+            self._state["_source_frame_index"] = frame.source_frame_index
+            lost_since = self.recovery_summary().get("lost_since_index")
+            self._state["_lost_since_index"] = frame.source_frame_index if lost_since is None else lost_since
         out = self.backend.estimate(np.asarray(rgb), np.asarray(observed_mask) > 0, np.asarray(K, float), self._state)
         status, pose = out.get("status"), out.get("pose_m")
         metrics = {k: (None if v is None else float(v)) for k, v in dict(out.get("metrics", {})).items()}
@@ -1979,6 +2036,26 @@ def measure_production_crop(scratch_dir: Path, evidence_dir: Path | None = None)
 SEED_PREFIXES = ("controlled_init:", "onboarding:")
 
 
+def _rigid_pose_problem(pose: Any) -> str | None:
+    """None when ``pose`` is a finite proper 4x4 rigid transform, else the reason."""
+    if pose is None:
+        return "no candidate pose"
+    try:
+        p = np.asarray(pose, dtype=np.float64)
+    except (TypeError, ValueError):
+        return "candidate is not numeric"
+    if p.shape != (4, 4):
+        return f"candidate shape {p.shape} is not 4x4"
+    if not np.isfinite(p).all():
+        return "candidate has non-finite entries"
+    if not np.allclose(p[3], [0.0, 0.0, 0.0, 1.0], rtol=0, atol=1e-9):
+        return "candidate bottom row is not [0,0,0,1]"
+    R = p[:3, :3]
+    if not np.allclose(R.T @ R, np.eye(3), rtol=0, atol=1e-5) or abs(float(np.linalg.det(R)) - 1.0) > 1e-5:
+        return "candidate rotation is not proper orthonormal"
+    return None
+
+
 @dataclass(frozen=True)
 class MetricBundle:
     family: str
@@ -2042,12 +2119,23 @@ class GoTrackMetricBackend(NeuralBackend):
     loss the seed is not reused: recovery is reported unavailable (automatic
     reacquisition, e.g. a FoundPose bank, is not integrated here). Public
     tracking requires two consecutive consistent solutions.
+
+    Opt-in (``allow_reacquisition=True`` with a ``reacquirer``): after a loss,
+    the next observed-mask frame asks the reacquirer for a fresh candidate from
+    that frame's RGB and observed mask only, refines it like any frame and still
+    requires two consecutive consistent checks before publishing. Stale prior,
+    seed or reference poses are never reused for recovery.
     """
 
     def __init__(self, role: str, bundle: MetricBundle, *, head_path: Path | None = None, device: str = "cpu",
                  iterations: int = 5, min_inliers: int = 24, network_loader: Callable | None = None,
                  refiner_factory: Callable | None = None, consistency_deg: float = 10.0,
-                 consistency_translation: float = 0.1):
+                 consistency_translation: float = 0.1,
+                 reacquirer: Callable[[np.ndarray, np.ndarray, np.ndarray, Mapping[str, Any]], np.ndarray | None] | None = None,
+                 allow_reacquisition: bool = False, max_reacquire_gap_frames: int = 30):
+        if (not isinstance(max_reacquire_gap_frames, int) or isinstance(max_reacquire_gap_frames, bool)
+                or max_reacquire_gap_frames < 1):
+            raise ValueError("max_reacquire_gap_frames must be a positive integer")
         if role == "primary_neural":
             if head_path is None:
                 raise NeuralUnavailable("primary backend requires the pinned head.pt path")
@@ -2065,6 +2153,49 @@ class GoTrackMetricBackend(NeuralBackend):
         # Frame on which the labelled seed may be used: the frame immediately
         # after ``bundle.seed_frame_id``. Set by the pipeline; None blocks seeding.
         self.seed_target_frame_id: str | None = None
+        # Opt-in observed-evidence reacquisition (default off = legacy behaviour).
+        self.reacquirer = reacquirer
+        self.allow_reacquisition = bool(allow_reacquisition)
+        self.max_reacquire_gap_frames = max_reacquire_gap_frames
+        self._reacquisition_events = 0
+        self._reacquisition_attempts = 0
+
+    def _reacquisition_enabled(self) -> bool:
+        # getattr: some callers build the backend via __new__ without __init__.
+        return getattr(self, "allow_reacquisition", False) is True and callable(getattr(self, "reacquirer", None))
+
+    def _reacquire(self, rgb, observed_mask, Kn, state) -> tuple[np.ndarray | None, str | None]:
+        """Fresh candidate from the current RGB + current observed mask only.
+
+        The reacquirer never receives a prior, seed or reference pose; the
+        session has already cleared ``prior_pose`` on loss.
+        """
+        lost_since, current = state.get("_lost_since_index"), state.get("_source_frame_index")
+        limit = getattr(self, "max_reacquire_gap_frames", 30)
+
+        def integral(value):
+            return isinstance(value, numbers.Integral) and not isinstance(value, (bool, np.bool_))
+        # Fail closed: an unknown or inconsistent gap never disables the window.
+        if not (integral(lost_since) and integral(current)) or int(current) < int(lost_since):
+            return None, (f"reacquisition_gap_unknown: loss/current frame indices are missing or invalid "
+                          f"(lost_since={lost_since!r}, current={current!r})")
+        gap = int(current) - int(lost_since)
+        if gap > limit:
+            return None, f"reacquisition window expired ({gap} frames since loss > {limit})"
+        self._reacquisition_attempts = getattr(self, "_reacquisition_attempts", 0) + 1
+        context = {"frame_id": state.get("_frame_id"), "obj_id": self.bundle.obj_id,
+                   "glb_sha256": self.bundle.glb_sha256}
+        try:
+            candidate = self.reacquirer(np.asarray(rgb), np.asarray(observed_mask), np.asarray(Kn, float), context)
+        except Exception as exc:  # noqa: BLE001 - a failed reacquirer keeps the session lost
+            return None, f"reacquirer raised {type(exc).__name__}: {exc}"
+        reason = _rigid_pose_problem(candidate)
+        if reason is not None:
+            return None, f"reacquirer candidate rejected: {reason}"
+        self._reacquisition_events = getattr(self, "_reacquisition_events", 0) + 1
+        pose = np.array(candidate, dtype=np.float64, copy=True)
+        pose[3] = (0.0, 0.0, 0.0, 1.0)  # canonical: tolerance-accepted residuals never propagate
+        return pose, None
 
     def identity_extras(self, clip_K) -> dict:
         """Calibration/initialization facts the evaluator needs (no labels)."""
@@ -2080,13 +2211,24 @@ class GoTrackMetricBackend(NeuralBackend):
         return dict(self._provenance)
 
     def limits(self) -> dict:
-        return {"initialization": self.bundle.seed_label, "seed_single_use": True,
-                "recovery": "unavailable_after_loss (no automatic reacquisition integrated)",
-                "iterations": self.iterations, "min_inliers": self.min_inliers,
-                "public_after_consecutive_consistent": 2}
+        out = {"initialization": self.bundle.seed_label, "seed_single_use": True,
+               "recovery": "unavailable_after_loss (no automatic reacquisition integrated)",
+               "iterations": self.iterations, "min_inliers": self.min_inliers,
+               "public_after_consecutive_consistent": 2}
+        if self._reacquisition_enabled():
+            out.update(recovery=("observed_reacquirer (opt-in): fresh candidate from current-frame RGB + observed "
+                                 "mask only, refined and published after 2 consecutive consistent checks"),
+                       max_reacquire_gap_frames=self.max_reacquire_gap_frames)
+        return out
+
+    def recovery_evidence(self) -> dict:
+        return {"reacquisition_events": int(getattr(self, "_reacquisition_events", 0)),
+                "reacquisition_attempts": int(getattr(self, "_reacquisition_attempts", 0))}
 
     def reset(self) -> None:
         self._seed_used = False
+        self._reacquisition_events = 0
+        self._reacquisition_attempts = 0
 
     def close(self) -> None:
         close = getattr(self.refiner, "close", None)
@@ -2098,21 +2240,34 @@ class GoTrackMetricBackend(NeuralBackend):
     def estimate(self, rgb, observed_mask, K, state) -> dict:
         Kn = native_K(np.asarray(K, float).ravel(), self.bundle.principal_point_origin)
         init, label = state.get("prior_pose"), "prior_validated_pose"
+        reacquiring = self._reacquisition_enabled()
         if init is None:
             frame_id = state.get("_frame_id")
             if self._seed_used or self.bundle.seed_pose_m is None:
-                state.clear()
-                return {"status": "lost", "pose_m": None,
-                        "reason": "recovery_unavailable: no validated prior pose and the labelled seed is single-use",
-                        "evidence": {"limits": self.limits()}}
-            if self.seed_target_frame_id is None or frame_id != self.seed_target_frame_id:
+                if not reacquiring:
+                    state.clear()
+                    return {"status": "lost", "pose_m": None,
+                            "reason": "recovery_unavailable: no validated prior pose and the labelled seed is single-use",
+                            "evidence": {"limits": self.limits()}}
+                candidate, failure = self._reacquire(rgb, observed_mask, Kn, state)
+                if candidate is None:
+                    state.clear()
+                    return {"status": "lost", "pose_m": None, "reason": f"reacquisition_unavailable: {failure}",
+                            "evidence": {"limits": self.limits(), "recovery_source": "observed_reacquirer",
+                                         **self.recovery_evidence()}}
+                init, label = candidate, "observed_reacquirer"
+                state["_recovery_source"] = "observed_reacquirer"
+            elif self.seed_target_frame_id is None or frame_id != self.seed_target_frame_id:
                 state.clear()
                 return {"status": "lost", "pose_m": None,
                         "reason": "seed_not_applicable: the onboarding seed applies only to the frame immediately "
                                   f"after {self.bundle.seed_frame_id} (got {frame_id})",
                         "evidence": {"limits": self.limits()}}
-            init, label = self.bundle.seed_pose_m, self.bundle.seed_label
-            self._seed_used = True
+            else:
+                init, label = self.bundle.seed_pose_m, self.bundle.seed_label
+                self._seed_used = True
+                if reacquiring:
+                    state["_recovery_source"] = "single_use_seed"
         pose = np.asarray(init, dtype=np.float64)
         inliers = 0
         for iteration in range(self.iterations):
@@ -2121,17 +2276,34 @@ class GoTrackMetricBackend(NeuralBackend):
                                         "obj_id": self.bundle.obj_id, "rng_seed": iteration})
             inliers = int(np.asarray(trace["ransac_inliers"]).size)
             if int(np.asarray(trace["solver_state"])) != 1 or inliers < self.min_inliers:
+                failed_evidence = {"initialization": label}
+                if reacquiring:
+                    failed_evidence.update(recovery_source=state.get("_recovery_source"), **self.recovery_evidence())
                 state.clear()
                 return {"status": "lost", "pose_m": None,
                         "reason": f"solver_unavailable at iteration {iteration} ({inliers} inliers)",
                         "metrics": {"inliers": inliers, "iterations": iteration + 1},
-                        "evidence": {"initialization": label}}
+                        "evidence": failed_evidence}
             pose = np.asarray(trace["solved_native_pose_m"], dtype=np.float64)
+            if reacquiring:
+                problem = _rigid_pose_problem(pose)
+                if problem is not None:
+                    # Opt-in path only: a malformed refined pose never becomes a prior.
+                    state.clear()
+                    return {"status": "lost", "pose_m": None,
+                            "reason": f"solver_unavailable at iteration {iteration}: {problem}",
+                            "metrics": {"inliers": inliers, "iterations": iteration + 1},
+                            "evidence": {"initialization": label, **self.recovery_evidence()}}
+                # Canonical bottom row: tolerance-accepted residuals cannot reach wc._pose.
+                pose = pose.copy()
+                pose[3] = (0.0, 0.0, 0.0, 1.0)
         previous = state.get("prior_pose")
         consecutive = int(state.get("consecutive", 0))
         state["prior_pose"] = pose
         metrics = {"inliers": inliers, "iterations": self.iterations}
         evidence = {"initialization": label}
+        if reacquiring:
+            evidence.update(recovery_source=state.get("_recovery_source"), **self.recovery_evidence())
         if consecutive >= 1 and previous is not None:
             from . import workbench_geometry as wg
             ang = wg.rotation_angle_deg(previous[:3, :3], pose[:3, :3])
