@@ -14,6 +14,7 @@ Implements the multi-model council architecture:
 from __future__ import annotations
 
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 from dataclasses import dataclass, field, replace
 import inspect
@@ -337,6 +338,74 @@ class MultiViewRelocalizer:
         pt = view.points_3d[[m.trainIdx for m in ms]]
         return px, pt
 
+    def _prior_crop_hypotheses(self, gray, K, prior, nearest, reproj_thr, scale, *, check_rivals=False):
+        """Try the recent object's region when strong background corners starved the full-frame query."""
+        uv, z = PredictiveRigidTracker._project(self.model, K, prior)
+        if np.any(z <= .03) or not np.isfinite(uv).all():
+            return []
+        span = np.ptp(uv, axis=0)
+        padding = np.maximum(32. * scale, .25 * span)
+        lo = np.maximum(0, np.floor(uv.min(axis=0) - padding)).astype(int)
+        hi = np.minimum(gray.shape[::-1], np.ceil(uv.max(axis=0) + padding)).astype(int)
+        if np.min(hi - lo) < 32 or np.prod(hi - lo) > .6 * gray.size:
+            return []
+        px, desc = extract_rootsift(gray[lo[1]:hi[1], lo[0]:hi[0]], max_features=self.max_query_features)
+        if len(px) < self.min_inliers:
+            return []
+        px += lo  # still in native pixel units; K and all PnP thresholds are unchanged
+        groups = []
+        candidates = list(nearest)
+        if check_rivals:
+            candidates = list(dict.fromkeys(candidates + self._shortlist(desc)))
+        rivals = []
+        for idx in candidates:
+            view = self.views[idx]
+            xy, pt = self._match_view(px, desc, view)
+            if check_rivals and len(pt) >= self.min_inliers:
+                # Don't prior-gate the challenger: a conflicting CAD pose in the
+                # same crop must still go through normal ambiguity arbitration.
+                rivals.append((xy, pt, view))
+            if idx not in nearest:
+                continue
+            predicted, depth = PredictiveRigidTracker._project(pt, K, prior)
+            near = (depth > .03) & (np.linalg.norm(xy - predicted, axis=1) < .4 * max(span))
+            if near.any():
+                groups.append((xy[near], pt[near], view))
+        # A rotating side can offer only a handful of matches per rendered view.
+        # Pool those matches; the solver still requires independent image/3D
+        # identities, non-planarity, coverage and the stricter pooled inlier floor.
+        groups.sort(key=lambda g: -len(g[0]))
+        groups = groups[:self.top_k_views]
+        if len(groups) < 2:
+            return []
+
+        def solve(group):
+            return self._solve_hypothesis(np.concatenate([g[0] for g in group]), np.concatenate([g[1] for g in group]),
+                                          K, reproj_thr, [g[2].view_id for g in group],
+                                          [g[2].camera_dir for g in group], scale=scale)
+
+        pooled = solve(groups)
+        if pooled is None:
+            return []
+        rivals.sort(key=lambda g: -len(g[0]))
+        checks = [[g] for g in rivals[:self.top_k_views]]
+        if len(rivals) >= 2:
+            checks.append(rivals[:3])
+        return [pooled, *self._solve_groups(solve, checks, parallel=True)]
+
+    @staticmethod
+    def _solve_groups(solve, groups, *, parallel):
+        # RANSACs are independent. Retain both proposal order (including ties)
+        # and the full iteration budget rather than shortening difficult searches.
+        if parallel and len(groups) >= 3:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                return [h for h in pool.map(solve, groups) if h is not None]
+        return [h for h in map(solve, groups) if h is not None]
+
+    @staticmethod
+    def _noisy_shallow(h, scale):
+        return h.median_reproj_px > 1.2 * scale and _support_nonplanarity(h.points_3d)[1] < .04
+
     def _solve_hypothesis(
         self,
         pixels: np.ndarray,
@@ -442,6 +511,7 @@ class MultiViewRelocalizer:
         rgb_image: np.ndarray | None = None,
         appearance_scorer: Any | None = None,
         fallback_full_scan: bool | None = None,
+        recent_loss: bool = False,
     ) -> RelocalizationResult:
         t0 = time.perf_counter()
         gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
@@ -450,18 +520,32 @@ class MultiViewRelocalizer:
         scale = max(1.0, h / 720.0)
         reproj_thr = float(reproj_threshold) if reproj_threshold is not None else 3.5 * scale
 
-        q_px, q_desc = extract_rootsift(gray, max_features=self.max_query_features)
-        if len(q_desc) < self.min_inliers:
-            return RelocalizationResult(False, None, None, 0, None, False,
-                                        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                                        reason="insufficient_query_features")
-
         if prior_age_s is not None and not prior_age_s <= max_prior_age_s:
             prior_pose = None  # An expired prior must not even influence candidate selection.
         nearest = []
         if prior_pose is not None:
             pr_dir = -_project_so3(prior_pose[0]).T @ np.asarray(prior_pose[1]).reshape(3)
-            nearest = sorted(range(len(self.views)), key=lambda i: -float(self.views[i].camera_dir @ pr_dir))[:3]
+            by_direction = sorted(range(len(self.views)), key=lambda i: -float(self.views[i].camera_dir @ pr_dir))
+            nearest = by_direction[:3]
+
+        local = None
+        if recent_loss and prior_pose is not None and len(self.views) >= 16:
+            local = self._prior_crop_hypotheses(gray, K, prior_pose, by_direction[:16], reproj_thr, scale,
+                                                check_rivals=True)
+            if local:
+                result = self._select_hypothesis(local.copy(), t0, scale, prior_pose, max_prior_deg, max_prior_m,
+                                                 rgb_image, K, appearance_scorer)
+                if result.success and len(result.hypotheses) == 1:
+                    ang, dist = _pose_diff(result.rotation, result.translation, *prior_pose)
+                    if (result.inlier_ratio >= .30 and result.median_reproj_px <= 1.5 * scale
+                            and ang <= math.radians(min(25., max_prior_deg)) and dist <= min(.075, max_prior_m)):
+                        return result
+
+        q_px, q_desc = extract_rootsift(gray, max_features=self.max_query_features)
+        if len(q_desc) < self.min_inliers:
+            return RelocalizationResult(False, None, None, 0, None, False,
+                                        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                                        reason="insufficient_query_features")
         candidates = list(range(len(self.views)))
         if self.use_shortlist and len(candidates) > self.shortlist_views:
             candidates = list(dict.fromkeys(self._shortlist(q_desc) + nearest))
@@ -480,27 +564,43 @@ class MultiViewRelocalizer:
             groups = [[x] for x in top]
             if len(top) >= 2:
                 groups.append(top[:3])
-            hyps = []
-            for group in groups:
+            def solve(group):
                 px, pt = group[0][2:] if len(group) == 1 else (
                     np.concatenate([x[2] for x in group]), np.concatenate([x[3] for x in group]))
-                hyp = self._solve_hypothesis(px, pt, K, reproj_thr, [x[1].view_id for x in group],
-                                             [x[1].camera_dir for x in group], scale=scale)
-                if hyp is not None:
-                    hyps.append(hyp)
-            return hyps
+                return self._solve_hypothesis(px, pt, K, reproj_thr, [x[1].view_id for x in group],
+                                              [x[1].camera_dir for x in group], scale=scale)
+
+            return self._solve_groups(solve, groups, parallel=gray.size >= 640 * 480)
 
         raw_hyps = scan(candidates)
+        # A noisy cold fit to one nearly planar label can explain the wrong
+        # tilt. Give excluded CAD views a chance to contradict it before lock;
+        # a high inlier count on that one plane is not independent depth support.
+        if prior_pose is None and raw_hyps and len(candidates) < len(self.views):
+            winner = max(raw_hyps, key=lambda h: (h.inliers, -h.median_reproj_px))
+            if self._noisy_shallow(winner, scale):
+                already = set(candidates)
+                raw_hyps.extend(scan(i for i in range(len(self.views)) if i not in already))
         if not raw_hyps and len(candidates) < len(self.views):
             retry = self.fallback_full_scan if fallback_full_scan is None else fallback_full_scan
             if retry or (prior_pose is None and sum(x[0] >= 10 for x in scored) < 2):
                 already = set(candidates)
                 raw_hyps = scan(i for i in range(len(self.views)) if i not in already)
+        if (not raw_hyps or local) and prior_pose is not None and len(self.views) >= 16:
+            if local is None:
+                local = self._prior_crop_hypotheses(gray, K, prior_pose, by_direction[:16], reproj_thr, scale)
+            raw_hyps.extend(local)
         if not raw_hyps:
             return RelocalizationResult(False, None, None, 0, None, False,
                                         elapsed_ms=(time.perf_counter() - t0) * 1000.0,
                                         reason="pnp_no_valid_hypothesis" if scored else "no_view_matches")
 
+        rgb = rgb_image if rgb_image is not None else (image if image.ndim == 3 else None)
+        return self._select_hypothesis(raw_hyps, t0, scale, prior_pose, max_prior_deg, max_prior_m,
+                                       rgb, K, appearance_scorer)
+
+    def _select_hypothesis(self, raw_hyps, t0, scale, prior_pose, max_prior_deg, max_prior_m,
+                           rgb, K, appearance_scorer):
         # Stage 2: deduplicate in SE(3), keeping strongest representative per pose cluster.
         raw_hyps.sort(key=lambda h_i: (-h_i.inliers, h_i.median_reproj_px))
         clusters: list[PoseHypothesis] = []
@@ -542,10 +642,12 @@ class MultiViewRelocalizer:
             twin = (ang > math.radians(45.) and
                     second.inliers >= max(self.min_inliers + 8, int(.60 * chosen.inliers)))
             if twin or second.inliers >= int(.78 * chosen.inliers):
-                _score_candidates(clusters[:2], rgb_image if rgb_image is not None else
-                                  (image if image.ndim == 3 else None), K,
+                _score_candidates(clusters[:2], rgb, K,
                                   self.appearance_scorer if appearance_scorer is None else appearance_scorer)
                 return reject('ambiguous_symmetry_tie', ambiguous=True)
+
+        if prior_pose is None and self._noisy_shallow(chosen, scale):
+            return reject('cold_shallow_support_unverified')
 
         return RelocalizationResult(
             success=True,
@@ -617,7 +719,7 @@ class AsyncRelocalizerRunner:
         self.relocalizer = relocalizer
         self._ready = threading.Condition()
         self._generation = 0
-        self._pending: tuple[int, int, float, np.ndarray, np.ndarray, tuple[np.ndarray, np.ndarray] | None] | None = None
+        self._pending: tuple[int, int, float, np.ndarray, np.ndarray, tuple[np.ndarray, np.ndarray] | None, bool] | None = None
         self._latest_result: tuple[int, int, float, RelocalizationResult] | None = None
         self._stop = False
         self._active = False
@@ -633,9 +735,10 @@ class AsyncRelocalizerRunner:
                 job = self._pending
                 self._pending = None
                 self._active = True
-            generation, fid, submitted, gray, K, prior = job
+            generation, fid, submitted, gray, K, prior, recent_loss = job
             try:
-                res = self.relocalizer.relocalize(gray, K, prior_pose=prior)
+                kw = {'recent_loss': True} if recent_loss else {}
+                res = self.relocalizer.relocalize(gray, K, prior_pose=prior, **kw)
             except Exception as exc:
                 res = RelocalizationResult(False, None, None, 0, None, False,
                                            reason=f'worker_error:{type(exc).__name__}')
@@ -646,7 +749,7 @@ class AsyncRelocalizerRunner:
 
     def submit(self, frame_id: int, gray: np.ndarray, K: np.ndarray,
                prior_pose: tuple[np.ndarray, np.ndarray] | None = None, *,
-               submitted_time_s: float | None = None, only_if_idle: bool = False) -> bool:
+               submitted_time_s: float | None = None, only_if_idle: bool = False, recent_loss: bool = False) -> bool:
         with self._ready:
             if self._stop:
                 raise RuntimeError('Relocalizer runner is closed')
@@ -655,7 +758,7 @@ class AsyncRelocalizerRunner:
             submitted = time.monotonic() if submitted_time_s is None else float(submitted_time_s)
             prior = None if prior_pose is None else (prior_pose[0].copy(), prior_pose[1].copy())
             self._pending = (self._generation, int(frame_id), submitted, gray.copy(),
-                             np.asarray(K, dtype=np.float64).copy(), prior)
+                             np.asarray(K, dtype=np.float64).copy(), prior, recent_loss)
             self._ready.notify()
             return True
 
@@ -981,10 +1084,21 @@ class HybridRelocalizingTracker:
         # Ray-lifted tracks are not independent CAD observations. Do not lower
         # the historical support floor on a weak, purely self-propagated lock.
         min_inliers = self.replenish_min_inliers if anchored else max(24, self.replenish_min_inliers)
+        max_reproj = self.replenish_max_reproj_px
+        if not anchored and isinstance(self.fast, PredictiveRigidTracker) and self.fast._frames_since_fresh_anchor > 6:
+            # A full ORB refresh cycle has passed without CAD support. Don't
+            # propagate a noisy fit into new identities on an unverified face.
+            max_reproj = min(max_reproj, 1.2)
+        # Don't spend the last unanchored additions repeatedly topping up a
+        # nearly full bank. Reserve them for when surviving coverage is scarce.
+        below = self.replenish_tracks_below
+        if self.replenish_max_consecutive > 0 and self._replenish_without_anchor:
+            remaining = 1. - self._replenish_without_anchor / self.replenish_max_consecutive
+            below = min(below, max(2 * min_inliers, below * remaining))
         if (self.replenish_tracks_below <= 0 or previous is None
-                or len(previous) >= self.replenish_tracks_below
+                or len(previous) >= below
                 or stats.get('inliers', 0) < min_inliers
-                or median is None or not math.isfinite(median) or median > self.replenish_max_reproj_px * scale
+                or median is None or not math.isfinite(median) or median > max_reproj * scale
                 or self._replenish_without_anchor >= self.replenish_max_consecutive):
             return
         flow_cap = getattr(self.fast, 'flow_cap', None)
@@ -1307,7 +1421,12 @@ class HybridRelocalizingTracker:
                 # Only one extra color image (not an RGB replay ring) for fresh appearance votes.
                 self._async_input = (*self._async_input[:2], (frame_id, rgb_image.copy()))
             interval_ok = self._last_submit is None or frame_id - self._last_submit >= self.async_submit_interval
-            if check and interval_ok and not is_blackout and runner.submit(frame_id, gray, K, prior, only_if_idle=True):
+            # Only a recent loss uses the localized first pass. An independent
+            # twin audit or a cold start must search the full image as before.
+            quick = (not tracked and prior is not None and isinstance(self.relocalizer, MultiViewRelocalizer)
+                     and len(self.relocalizer.views) >= 16)
+            submit_kw = {'recent_loss': True} if quick else {}
+            if check and interval_ok and not is_blackout and runner.submit(frame_id, gray, K, prior, only_if_idle=True, **submit_kw):
                 self._async_input = (rgb_image.copy() if self.appearance_scorer is not None and rgb_image is not None
                                      else None, prior, None)
                 self._last_submit = frame_id
