@@ -265,9 +265,10 @@ def _mounted_mesh(asset, mounts, revision, texture_png):
     positions, rotated, materials, indices = [], [], [], []
     shadows, shadow_indices = [], []
     offset = shadow_offset = 0
+    conformal = (not model) or textured or asset.metadata.get('generator') == 'relief'
     for mount in mounts:
         frame, spin, origin = _mount_transform(mount)
-        radius = mount.cylinder_radius_m
+        radius = mount.cylinder_radius_m if conformal else None
         local = verts @ spin.T * mount.scale
         local[:, 2] += mount.lift_m
         local_normals, attrs, triangles = normals @ spin.T, material, faces.ravel()

@@ -268,12 +268,16 @@ def _asset_compositor(verts, faces, mounts, asset: GeneratedAsset,
                  or asset.source_kind == "image")
             and asset.artwork_rgba is not None
         )
+        conformal = use_texture or asset.metadata.get("generator") == "relief"
+        render_mounts = mounts if conformal else tuple(
+            replace(m, cylinder_radius_m=None) for m in mounts
+        )
         return GpuModelOverlayCompositor(
             asset.vertices, asset.faces,
             model_normals=asset.normals, model_uvs=asset.uvs,
             model_colors=None if use_texture else asset.vertex_colors,
             model_texture_rgba=asset.artwork_rgba if use_texture else None,
-            mount=mounts, target_verts=target_verts, target_faces=target_faces,
+            mount=render_mounts, target_verts=target_verts, target_faces=target_faces,
         )
 
     artwork = np.asarray(asset.artwork_rgba)
