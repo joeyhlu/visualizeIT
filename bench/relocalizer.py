@@ -763,9 +763,9 @@ class HybridRelocalizingTracker:
         async_catchup_stride: int = 2,
         max_catchup_frames: int | None = None,
         appearance_scorer: Any | None = None,
-        replenish_tracks_below: int = 65,
-        replenish_min_inliers: int = 24,
-        replenish_max_reproj_px: float = 1.2,
+        replenish_tracks_below: int = 80,
+        replenish_min_inliers: int = 18,
+        replenish_max_reproj_px: float = 1.85,
         replenish_max_consecutive: int = 4,
     ):
         self.fast = fast_tracker
@@ -969,14 +969,21 @@ class HybridRelocalizingTracker:
 
     def _replenish_surface_tracks(self, gray, K, result, exclude_mask):
         stats = result.statistics
-        if stats.get('freshInliers', 0) >= 6:
-            self._replenish_without_anchor = 0
         previous = self.fast.previous_pixels
         median = stats.get('medianReprojectionErrorPixels')
         scale = max(1.0, gray.shape[0] / 720.0)
+        # Match the fast tracker's two confidence levels: four CAD inliers on a
+        # normal-quality flow fit, or six to corroborate a noisier pose.
+        fresh = stats.get('freshInliers', 0)
+        anchored = fresh >= 6 or (fresh >= 4 and median is not None and median <= 1.75 * scale)
+        if anchored:
+            self._replenish_without_anchor = 0
+        # Ray-lifted tracks are not independent CAD observations. Do not lower
+        # the historical support floor on a weak, purely self-propagated lock.
+        min_inliers = self.replenish_min_inliers if anchored else max(24, self.replenish_min_inliers)
         if (self.replenish_tracks_below <= 0 or previous is None
                 or len(previous) >= self.replenish_tracks_below
-                or stats.get('inliers', 0) < self.replenish_min_inliers
+                or stats.get('inliers', 0) < min_inliers
                 or median is None or not math.isfinite(median) or median > self.replenish_max_reproj_px * scale
                 or self._replenish_without_anchor >= self.replenish_max_consecutive):
             return
@@ -1002,7 +1009,7 @@ class HybridRelocalizingTracker:
             self.fast.previous_pixels = np.concatenate([previous, px[added]])
             self.fast.previous_points = np.concatenate([self.fast.previous_points, pt[added]])
             self.fast.search_pixels = self.fast.previous_pixels.copy()
-        self._replenish_without_anchor += 1
+            self._replenish_without_anchor += 1
         stats['replenishedTracks'] = len(added)
 
     def _track_frame(self, tracker, gray, K, frame_id, timestamp_s, exclude_mask):

@@ -582,6 +582,38 @@ class RelocalizerTests(unittest.TestCase):
             self.assertIs(seed.call_args.kwargs['exclude_mask'], mask)
             self.assertEqual(hybrid._replenish_without_anchor, 0)
 
+    def test_replenishment_sustains_orbit_with_moderate_reproj_and_does_not_burn_budget_on_empty_add(self):
+        verts, faces = box_mesh()
+        K = np.array([[500., 0., 240.], [0., 500., 180.], [0., 0., 1.]])
+        pose = rigid(rot_y(32.) @ rot_x(18.), [0., 0., .4])
+        rgb, _, _ = render_box(verts, faces, K, pose, 480, 360)
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        px, pt = seed_dense_surface_tracks(gray, K, pose, verts, faces)
+        fast = PredictiveRigidTracker([], [], verts)
+        with HybridRelocalizingTracker(fast, Mock(), verts, faces) as hybrid:
+            def replenish(n, fresh, image=gray):
+                # Surviving tracks on the old face. The new face has not been seeded yet.
+                old = np.argsort(px[:, 0])[:n]
+                fast.previous_pixels, fast.previous_points = px[old].copy(), pt[old].copy()
+                result = TrackingResult(1, 'tracking', None, pose[:3, :3], pose[:3, 3],
+                                        dict(inliers=n, freshInliers=fresh, medianReprojectionErrorPixels=1.5))
+                hybrid._replenish_surface_tracks(image, K, result, None)
+                return result.statistics.get('replenishedTracks')
+
+            hybrid._replenish_without_anchor = hybrid.replenish_max_consecutive
+            added = replenish(22, 4)
+            self.assertIsNotNone(added)
+            self.assertGreater(added, 0)
+            projected, _ = fast._project(fast.previous_points[22:], K, (pose[:3, :3], pose[:3, 3]))
+            np.testing.assert_allclose(projected, fast.previous_pixels[22:], atol=1e-5)
+            budget_used = hybrid._replenish_without_anchor
+            self.assertEqual(replenish(30, 0, np.zeros_like(gray)), 0)
+            self.assertEqual(hybrid._replenish_without_anchor, budget_used)
+            for _ in range(hybrid.replenish_max_consecutive - budget_used):
+                self.assertGreater(replenish(30, 0), 0)
+            self.assertIsNone(replenish(30, 0))
+            self.assertEqual(len(fast.previous_points), 30)
+
     def test_absent_object_in_textured_clutter(self):
         K = np.array([[500., 0., 320.], [0., 500., 240.], [0., 0., 1.]])
         verts, faces = box_mesh()
