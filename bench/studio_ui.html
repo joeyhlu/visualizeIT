@@ -1,0 +1,442 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark"><title>VisualizeIT · AR Studio</title>
+<style>
+:root{color-scheme:dark;--base:#121416;--panel:#1b1e20;--line:#3a3f41;--ink:#f3f2ea;--muted:#b0b6b5;--accent:#bbeb9b;--active:#28382a}
+*{box-sizing:border-box}body{margin:0;background:var(--base);color:var(--ink);font:15px/1.45 system-ui,sans-serif}header{display:flex;align-items:baseline;gap:14px;padding:15px clamp(16px,3vw,48px);border-bottom:1px solid var(--line)}header strong{letter-spacing:-.05em;font-size:23px}header span{color:var(--muted)}main{display:grid;grid-template-columns:minmax(290px,345px) minmax(0,1fr);gap:clamp(18px,3vw,48px);max-width:1800px;margin:auto;padding:20px clamp(16px,3vw,48px) 48px}
+aside{min-width:0}section.controls{border-bottom:1px solid var(--line);padding:0 0 18px;margin:0 0 18px}h1,h2,p{margin:0}h1{font-size:clamp(22px,2.4vw,36px);letter-spacing:-.04em}h2{font-size:17px;margin-bottom:12px;letter-spacing:-.025em}h2 small{font:12px monospace;color:var(--accent);margin-right:8px}.stack{display:grid;gap:10px}.pair,.segments,.row,.chips,.exports{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.pair>*{flex:1;min-width:0}.segments{padding:3px;gap:3px;background:#0d0f10;border:1px solid var(--line);border-radius:5px}.segments button{flex:1;min-width:0;background:transparent;border-color:transparent;padding:6px 3px;font-size:13px}.segments button[aria-pressed=true]{color:var(--ink);background:#33383a;border-color:#494f51}button,select,input:not([type=checkbox],[type=range],[type=file]),.fileBtn{font:inherit;color:var(--ink);background:var(--panel);border:1px solid #52585a;border-radius:4px;padding:8px 10px}button,.fileBtn,select{cursor:pointer}button:enabled:hover,.fileBtn:hover{border-color:var(--accent)}button.primary{background:var(--accent);border-color:var(--accent);color:#182116;font-weight:650}button:disabled,select:disabled{opacity:.5;cursor:not-allowed}:focus-visible{outline:2px solid var(--accent);outline-offset:3px}input[type=range],input[type=checkbox]{accent-color:var(--accent)}input[type=range]{width:100%;margin:2px 0}label,.hint,.assetMeta,.fileBtn{font-size:13px}.hint,.assetMeta,.meter dt{color:var(--muted)}label.line{display:flex;align-items:center;gap:6px}label.field{display:grid;gap:4px}output{color:var(--accent);font-variant-numeric:tabular-nums}.chips{gap:4px}.chips button{font-size:12px;padding:4px 7px;border-radius:20px}.drop{padding:12px;border:1px dashed #737a7b;border-radius:4px;overflow-wrap:anywhere}.drop.over{border-color:var(--accent);background:var(--active)}input[type=file]{width:100%;font-size:13px}.preview{display:flex;gap:12px;align-items:center}.checker{width:80px;height:80px;flex:none;border:1px solid var(--line);border-radius:4px;background:repeating-conic-gradient(#394044 0 25%,#292e31 0 50%) 0 0/14px 14px}.checker img{width:100%;height:100%;object-fit:contain}.assetMeta{font-variant-numeric:tabular-nums}.exports{gap:10px;margin-top:5px}.exports a{font-size:12px;color:var(--accent);text-underline-offset:3px}.exports a[aria-disabled=true]{color:var(--muted);text-decoration:none}
+.stage{position:sticky;align-self:start;top:18px;min-width:0}.stageHead{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin:0 0 12px}.stageHead span{font:13px monospace;color:var(--muted)}.screen{border:1px solid var(--line);background:#0b0d0e;display:grid;place-items:center;position:relative;min-height:180px}.empty{min-height:clamp(210px,32vw,520px);display:grid;align-content:center;justify-items:center;gap:10px;text-align:center;padding:20px}.empty svg{color:#717a78;margin-bottom:8px}.empty strong{font-size:20px;font-weight:550}.screen canvas{display:block;width:100%;height:auto}.selecting{cursor:crosshair;touch-action:none}.meter{display:flex;flex-wrap:wrap;gap:14px 24px;padding:14px 0;margin:0;border-bottom:1px solid var(--line)}.meter dt{font-size:12px}.meter dd{margin:2px 0 0;font:15px ui-monospace,monospace}.notice{margin:12px 0;color:var(--muted);overflow-wrap:anywhere}.notice.error{color:#ffb1a2}.stageTools{margin:12px 0}.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}[hidden]{display:none!important}
+@media(max-width:820px){main{grid-template-columns:minmax(250px,290px) minmax(0,1fr);gap:16px}.meter{gap:8px 14px}.stageHead{display:block}}@media(max-width:680px){main{display:flex;flex-direction:column}.stage{position:static;order:-1;width:100%}.empty{min-height:170px}.stageHead{display:flex}.screen canvas{max-width:100%}.meter{padding:8px 0}.notice{margin:6px 0}header{padding-block:8px}}
+#view.placeable{cursor:grab;touch-action:none}#view.placeable.dragging{cursor:grabbing}
+#state{display:inline-block;padding:0 6px;border:1px solid currentColor;border-radius:4px;color:var(--muted)}
+#state[data-source=measured]{color:var(--accent)}#state[data-source=coasting]{color:#e8c148}#state[data-state=LOST]{color:#ffb1a2}
+#meshTint{padding:2px;width:36px;height:24px;cursor:pointer}#assetTitle{overflow-wrap:anywhere}
+.stack{grid-template-columns:minmax(0,1fr);gap:7px}.stack>*,label.field,.segments,.segments button,select,input,.preview>*{min-width:0}
+select{max-width:100%;width:100%;overflow:hidden;text-overflow:ellipsis}.segments{flex-wrap:nowrap}.segments button{white-space:nowrap}
+section.controls{padding-bottom:12px;margin-bottom:12px}h2{margin-bottom:7px}.checker{width:58px;height:58px}.chips button{padding:3px 7px}
+summary{cursor:pointer;color:var(--muted);font-size:13px;padding:4px 0}summary:hover{color:var(--ink)}details[open]>summary{margin-bottom:6px}
+.screen{grid-template-columns:minmax(0,1fr)}.screen canvas{min-width:0;max-width:100%}.empty{width:100%;gap:8px}.quickActions{display:grid;gap:7px;width:min(100%,340px);margin-top:5px}.quickActions .pair button{font-size:13px}
+.busyOverlay{position:absolute;inset:0;display:grid;align-content:center;justify-items:center;gap:12px;padding:16px;text-align:center;background:rgb(11 13 14 / 92%)}
+.spinner{width:32px;height:32px;border:3px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:spin 850ms linear infinite}@keyframes spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.spinner{animation:none}}
+.stageTools{padding:10px 12px;border:1px solid var(--line);background:var(--panel)}.stageTools .row{margin-top:7px}.stageTools p{font-size:14px}
+</style>
+</head>
+<body>
+<header><strong>VisualizeIT</strong><span>AR Studio</span></header>
+<main>
+<aside aria-label="Studio controls">
+  <section class="controls"><h2><small>01</small>Design</h2><div class="stack">
+    <div class="segments" aria-label="Design source" role="group"><button id="promptTab" aria-pressed="true">Prompt</button><button id="pictureTab" aria-pressed="false">Picture</button><button id="meshTab" aria-pressed="false">3D Mesh</button></div>
+    <div id="promptPane" class="stack"><label class="field">Design prompt<input id="prompt" value="gold royal crown" maxlength="2048"></label><div class="chips" id="presets" aria-label="Prompt presets"></div>
+    </div>
+    <div id="picturePane" class="stack" hidden><label class="field drop" id="drop">Drop a design picture or choose a file<input type="file" id="designFile" accept="image/png,image/jpeg,image/webp"><span id="fileName" class="hint"></span></label><label class="line"><input type="checkbox" id="removeBg" checked> Remove background</label></div>
+    <div id="meshPane" class="stack" hidden><label class="field drop" id="meshDrop">Drop a GLB, OBJ, or ASCII PLY, or choose a file<input type="file" id="meshFile" accept=".glb,.obj,.ply"><span id="meshName" class="hint"></span></label><label class="line hint">Mesh tint (if untextured) <input type="color" id="meshTint" value="#e8c462"></label></div>
+    <div class="segments" role="group" aria-label="Asset mode"><button id="model" aria-pressed="true">3D Model</button><button id="decal" aria-pressed="false">2D Surface Decal</button></div>
+    <details><summary>Customize size &amp; AI</summary><div class="stack">
+      <div class="pair"><label class="field"><span>Size · <output id="sizeOut" for="size">65 mm</output></span><input id="size" type="range" min="10" max="200" value="65"></label><label class="field"><span>Depth · <output id="depthOut" for="depth">45 mm</output></span><input id="depth" type="range" min="1" max="100" value="45"></label></div>
+      <label id="providerLabel" class="line hint" title="Set OPENAI_API_KEY or HF_TOKEN to enable"><input type="checkbox" id="useProvider" disabled> Use AI provider for prompts</label>
+    </div></details>
+    <button id="generate" class="primary">Generate</button>
+    <div class="preview"><div class="checker"><img id="preview" alt="Current design artwork" hidden></div><div><strong id="assetTitle">Current asset</strong><div id="mesh" class="assetMeta">Loading…</div><div class="exports"><a data-fmt="ply" download>Export .PLY</a><a data-fmt="obj" download>Export .OBJ</a><a data-fmt="png" download>Export .PNG</a></div></div></div>
+  </div></section>
+  <section class="controls"><h2><small>02</small>Target</h2><div class="stack">
+    <div class="segments" role="group" aria-label="Target source"><button id="cadTab" aria-pressed="true">Demo Video</button><button id="webTab" aria-pressed="false">Webcam / Photo</button></div>
+    <div id="cadPane" class="stack"><label class="field">Demo clip<select id="clips"></select></label><button id="loadCad" class="primary" disabled>▶ Load &amp; Play Clip</button><details><summary>Clip settings</summary><label class="line" title="Relocalize in the background during playback"><input type="checkbox" id="asyncReloc" checked> Async Reloc</label></details></div>
+    <div id="webPane" class="stack" hidden><div class="pair"><button id="startCam">Start Webcam</button><button id="openStill">Open Photo</button><input id="still" type="file" accept="image/jpeg,image/png,image/webp" hidden></div>
+      <div class="pair"><button id="switchCam" disabled>Switch Camera</button><button id="stopCam" disabled>Stop Camera</button></div>
+      <div class="pair"><label class="field">Surface<select id="shape"><option value="planar">Planar</option><option value="cylinder">Cylinder</option></select></label><label class="field">Target width (cm)<input id="physical" type="number" min="0.1" max="1000" step="0.1" value="14"></label></div>
+      <button id="lock" class="primary" disabled>Lock Instant Target</button>
+    </div>
+  </div></section>
+  <section class="controls"><h2><small>03</small>Controls</h2><div class="stack"><div class="pair"><button id="play" disabled>Play</button><button id="reset" disabled>Reset Tracker</button></div><button id="snapshot" disabled>Save Snapshot PNG</button><div class="row"><label class="line"><input type="checkbox" id="occ" checked> Occlusion Mask</label><label class="line"><input type="checkbox" id="split"> Split Compare</label></div>
+    <p class="hint">Shortcuts: Space play/pause · R reset · O occlusion · S split</p>
+    <p class="hint">Drag canvas to slide · Arrow keys nudge 2 mm (Shift: 10 mm) · Wheel scale · Shift+Wheel rotate</p>
+  </div></section>
+  <details id="placement"><summary>Fine-tune placement · drag canvas or use sliders</summary><div class="stack">
+    <div class="pair">
+      <label class="field"><span>Slide X (mm) · <output for="offset_u_mm">0</output></span><input id="offset_u_mm" type="range" min="-60" max="60" value="0"></label>
+      <label class="field"><span>Slide Y (mm) · <output for="offset_v_mm">0</output></span><input id="offset_v_mm" type="range" min="-60" max="60" value="0"></label>
+    </div><div class="pair">
+      <label class="field"><span>Rotate (°) · <output for="rotation_deg">0</output></span><input id="rotation_deg" type="range" min="-180" max="180" value="0"></label>
+      <label class="field"><span>Lift (mm) · <output for="lift_mm">0.5</output></span><input id="lift_mm" type="range" min="0" max="30" step="0.5" value="0.5"></label>
+    </div><div class="pair">
+      <label class="field"><span>Scale · <output for="scale">1×</output></span><input id="scale" type="range" min="0.5" max="2" step="0.05" value="1"></label>
+      <button id="resetPlacement">Reset Placement</button>
+    </div>
+    <div class="row"><button id="copyDiag">Copy Diagnostics</button></div>
+  </div></details>
+</aside>
+<section class="stage" aria-label="Live output"><div class="stageHead"><h1>Live viewport</h1><span id="frameNo">No target</span></div>
+  <div class="screen"><div id="empty" class="empty"><strong>See your design in AR</strong><p class="hint" id="startHint">Play a demo clip or try it on an object of your own.</p>
+    <div class="quickActions"><button id="quickDemo" class="primary" disabled>▶ Try Instant 3D Demo</button><div class="pair"><button id="quickCam">📷 Start Live Webcam</button><button id="quickPhoto">🖼 Try With a Photo</button></div></div>
+  </div><canvas id="view" aria-label="Live frame and target selection area" hidden></canvas>
+    <div id="busyOverlay" class="busyOverlay" aria-hidden="true" hidden><span class="spinner"></span><strong id="busyMessage"></strong></div>
+  </div>
+  <div class="stageTools" id="boxTools" hidden><p>Drag a box over your object → then click Lock &amp; Track</p><div class="row"><button id="quickLock" class="primary" disabled>Lock &amp; Track Object</button><button id="redraw">Redraw</button><span class="hint" id="boxInfo">Minimum 32 × 32 px</span></div></div>
+  <dl class="meter"><div><dt>State</dt><dd id="state">WAITING</dd></div><div><dt>Live FPS</dt><dd id="fps">—</dd></div><div><dt>Track / Occl / GPU ms</dt><dd id="times">— / — / —</dd></div><div><dt>Occlusion</dt><dd id="fraction">—</dd></div><div><dt>Painted px</dt><dd id="painted">—</dd></div></dl>
+  <p id="notice" class="notice" role="status" aria-live="polite">Connecting to studio…</p>
+</section>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const view = $('view'), ctx = view.getContext('2d');
+// The clean source buffer never contains selection chrome or composited artwork.
+const source = document.createElement('canvas'), src = source.getContext('2d');
+const video = document.createElement('video'); video.muted = true; video.playsInline = true;
+let mode = 'model_3d', designSource = 'prompt', designFile = null, meshFile = null, stream = null, stillImage = null;
+let active = null, selecting = false, frozen = false, box = null, anchor = null;
+let lastAsset = null, lastTelemetry = null, facingMode = 'environment';
+let busy = false, playing = false, inFlight = false, epoch = 0, frameId = 0, lastDisplay = 0, frameRendered = false;
+const displayIntervals = [];
+const placementInputs = [...document.querySelectorAll('#placement input[type=range]')];
+let placementDue = null;
+let slide = null, wheelInput = null, wheelRemainder = 0;
+const notice = (text, error=false) => { $('notice').textContent = text; $('notice').classList.toggle('error',error); };
+function pressed(first, second, yes) { $(first).setAttribute('aria-pressed',String(yes)); $(second).setAttribute('aria-pressed',String(!yes)); }
+function sync() {
+  view.classList.toggle('placeable', !!active && !selecting);
+  $('busyOverlay').hidden = !busy; $('boxTools').hidden = !selecting;
+  $('generate').disabled = busy || (designSource === 'picture' && !designFile) || (designSource === 'mesh' && !meshFile);
+  $('designFile').disabled = $('meshFile').disabled = busy;
+  for (const chip of $('presets').children) chip.disabled = busy;
+  $('quickDemo').disabled = $('loadCad').disabled = busy || !$('clips').value;
+  $('quickCam').disabled = $('quickPhoto').disabled = $('startCam').disabled = $('openStill').disabled = $('webTab').disabled = $('cadTab').disabled = busy;
+  $('switchCam').disabled = $('stopCam').disabled = busy || !stream?.active;
+  $('quickLock').disabled = $('lock').disabled = busy || !selecting || !box || !!anchor;
+  $('reset').disabled = busy || !active; $('play').disabled = busy || (!active && !$('clips').value) || (active === 'instant' && !stream);
+  $('snapshot').disabled = !frameRendered;
+  $('play').textContent = playing ? 'Pause' : !active && $('clips').value ? 'Play demo' : 'Play'; $('redraw').disabled = busy;
+}
+$('snapshot').onclick = () => {
+  const link = document.createElement('a');
+  link.href = '/api/snapshot'; link.download = 'visualizeit-snapshot.png';
+  document.body.append(link); link.click(); link.remove();
+};
+async function api(path, body) {
+  const res = await fetch('/api/' + path, body === undefined ? {cache:'no-store'} : {
+    method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)
+  });
+  const data = await res.json(); if (!res.ok) throw Error(data.error || `HTTP ${res.status}`); return data;
+}
+async function fetchJpeg(path, type, body) {
+  const res = await fetch('/api/session/' + path, {method:'POST', headers:{'Content-Type':type}, body});
+  if (!res.ok) throw Error((await res.json()).error || `HTTP ${res.status}`);
+  return {telemetry:JSON.parse(res.headers.get('X-Studio-Telemetry')), blob:await res.blob()};
+}
+async function action(label, fn) {
+  if (busy) return; busy = true; $('busyMessage').textContent = label; sync(); notice(label);
+  try { await fn(); } catch (e) { notice(e.message || String(e),true); }
+  finally { busy = false; sync(); }
+}
+function showAsset(a) {
+  lastAsset = {mode:a.mode, source_kind:a.source_kind, prompt:a.prompt, filename:a.filename, size_m:a.size_m, verts:a.verts, faces:a.faces};
+  const isModel = a.mode === 'model_3d';
+  $('preview').src = 'data:image/png;base64,' + (isModel ? a.preview_3d_b64 : a.preview_b64);
+  $('preview').alt = isModel ? 'Lit isometric view of the current mesh' : 'Current decal artwork'; $('preview').hidden = false;
+  $('assetTitle').textContent = a.prompt || a.filename || 'Design picture';
+  $('mesh').textContent = `${a.verts.toLocaleString()} verts · ${a.faces.toLocaleString()} tris`;
+  for (const link of document.querySelectorAll('[data-fmt]')) {
+    const fmt = link.dataset.fmt, ok = fmt === 'png' || a.mode === 'model_3d';
+    if (ok) link.href = '/api/export?format=' + fmt; else link.removeAttribute('href');
+    link.setAttribute('aria-disabled',String(!ok)); link.title = ok ? '' : 'Mesh export requires a 3D model';
+  }
+}
+function showAssetMode() {
+  const isMesh = designSource === 'mesh', isModel = isMesh || mode === 'model_3d';
+  pressed('model','decal',isModel); $('decal').disabled = isMesh; $('depth').disabled = isMesh || !isModel;
+}
+const designSources = ['prompt','picture','mesh'];
+function designTab(name) {
+  designSource = name;
+  $('providerLabel').hidden = name !== 'prompt';
+  for (const id of designSources) {
+    $(id+'Tab').setAttribute('aria-pressed',String(id === name)); $(id+'Pane').hidden = id !== name;
+  }
+  showAssetMode(); sync();
+}
+for (const name of designSources) $(name+'Tab').onclick = () => designTab(name);
+for (const text of ['gold royal crown','crimson rocket','ice blue diamond gem','golden star','crimson heart','gold trophy cup','neon saturn planet','neon shield','navy and cream stripes "VIZIT"','#ff3366 checkerboard']) {
+  const chip = document.createElement('button'); chip.textContent = text;
+  chip.onclick = () => { $('prompt').value = text; $('generate').click(); }; $('presets').append(chip);
+}
+function assetMode(isModel) { if (designSource !== 'mesh') mode = isModel ? 'model_3d' : 'decal_2d'; showAssetMode(); }
+$('model').onclick = () => assetMode(true); $('decal').onclick = () => assetMode(false);
+for (const id of ['size','depth']) $(id).oninput = () => { $(id+'Out').value = $(id).value + ' mm'; };
+function showPlacement() {
+  for (const input of placementInputs) document.querySelector(`output[for="${input.id}"]`).value = input.value + (input.id==='scale' ? '×' : '');
+}
+function placementValues() { return Object.fromEntries(placementInputs.map(input=>[input.id,+input.value])); }
+$('copyDiag').onclick = async () => {
+  const snapshot = {state:$('state').dataset.state || 'WAITING', fps:parseFloat($('fps').textContent) || null,
+    telemetry:lastTelemetry, placement:placementValues(), asset:lastAsset, target_mode:active || 'none',
+    viewport:{width:window.innerWidth, height:window.innerHeight, frame_width:view.hidden ? null : view.width, frame_height:view.hidden ? null : view.height}};
+  try { await navigator.clipboard.writeText(JSON.stringify(snapshot,null,2)); notice('Diagnostics copied.'); }
+  catch { notice('Could not copy diagnostics. Check clipboard permission or open the studio on localhost.',true); }
+};
+function queuePlacement() {
+  showPlacement();
+  // Sample the latest slider values once per window, even during a continuous drag.
+  if (placementDue === null) placementDue = performance.now() + 80;
+}
+for (const input of placementInputs) input.oninput = queuePlacement;
+$('resetPlacement').onclick = () => { for (const input of placementInputs) input.value = input.defaultValue; queuePlacement(); };
+function setDesignFile(file) { designFile = file || null; $('fileName').textContent = file?.name || ''; sync(); }
+function setMeshFile(file) {
+  meshFile = file || null;
+  if (file && (!/\.(glb|obj|ply)$/i.test(file.name) || !file.size)) {
+    meshFile = null; $('meshFile').value = ''; notice('Choose a nonempty GLB, OBJ, or ASCII PLY file.',true);
+  }
+  $('meshName').textContent = meshFile ? `${meshFile.name} · ${meshFile.size.toLocaleString()} bytes` : ''; sync();
+}
+function fileDrop(zone, input, select) {
+  input.onchange = () => { select(input.files[0]); $('generate').click(); };
+  for (const evt of ['dragenter','dragover','dragleave','drop']) zone.addEventListener(evt,e => {
+    e.preventDefault(); zone.classList.toggle('over',evt === 'dragenter' || evt === 'dragover');
+    if (evt === 'drop' && !busy) { input.files = e.dataTransfer.files; input.onchange(); }
+  });
+}
+fileDrop($('drop'),$('designFile'),setDesignFile); fileDrop($('meshDrop'),$('meshFile'),setMeshFile);
+function readData(file) {
+  if (!file || file.size > 9*1024*1024-4096) throw Error('Choose a file smaller than 9 MiB.');
+  return new Promise((resolve,reject) => { const r = new FileReader(); r.onerror = () => reject(Error('Could not read the file')); r.onload = () => resolve(r.result); r.readAsDataURL(file); });
+}
+$('generate').onclick = () => action('Generating design…',async () => {
+  const options = {mode,size_m:+$('size').value/1000,depth_m:+$('depth').value/1000};
+  let result;
+  if (designSource === 'mesh') {
+    const color_rgb = $('meshTint').value.slice(1).match(/../g).map(channel => parseInt(channel,16));
+    result = await api('generate/mesh',{size_m:options.size_m,filename:meshFile.name,color_rgb,mesh_b64:(await readData(meshFile)).split(',')[1]});
+  } else if (designSource === 'picture') {
+    result = await api('generate/image',{...options,remove_bg:$('removeBg').checked,image_b64:(await readData(designFile)).split(',')[1]});
+  } else {
+    result = await api('generate/prompt',{...options,prompt:$('prompt').value,use_env_provider:!$('useProvider').disabled && $('useProvider').checked});
+  }
+  showAsset(result);
+  if (active && !playing && result.frame) await display(result.frame,epoch);
+  notice(active ? 'Design applied to the active target.' : selecting ? 'Design ready. Lock your selection to see it.' : 'Design ready. Try a demo, webcam or photo in the viewport.');
+});
+function pause() {
+  playing = false; epoch++; lastDisplay = 0; displayIntervals.length = 0; $('fps').textContent = '—'; sync();
+}
+function stopCamera() { if (stream) stream.getTracks().forEach(t => t.stop()); video.srcObject = null; stream = null; }
+function showState(state='WAITING', source='none', age=null) {
+  const badge=$('state'); badge.dataset.state=state; badge.dataset.source=source;
+  badge.textContent=source==='coasting' && Number.isInteger(age) ? `${state} (+${age}f)` : state;
+}
+function clearMeter() { lastTelemetry = null; showState(); for (const id of ['times','fraction','painted','fps']) $(id).textContent = '—'; }
+function clearTarget() {
+  pause(); stopCamera(); active = stillImage = box = anchor = null; selecting = frozen = false; frameRendered = false;
+  endSlide(); wheelInput=null; wheelRemainder=0;
+  view.hidden = true; $('empty').hidden = false; view.classList.remove('selecting');
+  $('frameNo').textContent = 'No target'; clearMeter(); sync();
+}
+function targetTab(web) {
+  if ($('webPane').hidden === !web) return;
+  clearTarget(); pressed('webTab','cadTab',web); $('webPane').hidden = !web; $('cadPane').hidden = web;
+  notice(web ? 'Start the camera or upload a frame.' : 'Select a cached clip.');
+}
+$('cadTab').onclick = () => targetTab(false); $('webTab').onclick = () => targetTab(true);
+function startDemo() { $('cadTab').click(); $('loadCad').click(); }
+$('quickDemo').onclick = startDemo;
+$('quickCam').onclick = () => { $('webTab').click(); $('startCam').click(); };
+$('quickPhoto').onclick = () => { $('webTab').click(); $('openStill').click(); };
+function showCanvas(w,h) {
+  if (view.width !== w || view.height !== h) { view.width=w; view.height=h; }
+  view.hidden = false; $('empty').hidden = true;
+}
+async function display(data, token) {
+  if (token !== epoch) return;
+  const img = new Image(), url = data.blob ? URL.createObjectURL(data.blob) : null;
+  try {
+    img.src = url || 'data:image/jpeg;base64,' + data.frame_jpeg_b64; await img.decode();
+    if (token !== epoch) return;
+    showCanvas(img.width,img.height); ctx.drawImage(img,0,0);
+  } finally { if (url) URL.revokeObjectURL(url); } // canvas owns its painted pixels
+  const t = data.telemetry, now = performance.now();
+  lastTelemetry = t;
+  if (playing) {
+    if (lastDisplay) {
+      const interval = now - lastDisplay;
+      if (interval > 0 && interval < 1500 && Number.isFinite(interval)) {
+        displayIntervals.push(interval);
+        if (displayIntervals.length > 8) displayIntervals.shift();
+        const average = displayIntervals.reduce((sum,value) => sum + value, 0) / displayIntervals.length;
+        $('fps').textContent = (1000 / average).toFixed(1);
+      }
+    } else if (t.total_ms > 0) {
+      $('fps').textContent = (1000 / t.total_ms).toFixed(1);
+    }
+    lastDisplay = now;
+  } else if (t.total_ms > 0) {
+    $('fps').textContent = (1000 / t.total_ms).toFixed(1);
+  }
+  frameRendered = true; sync();
+  showState(t.display_state,t.tracking_source,t.pose_age);
+  $('times').textContent=[t.track_ms,t.occlusion_ms,t.composite_ms].map(v=>Number.isFinite(v) ? v.toFixed(1) : '—').join(' / ');
+  $('fraction').textContent=Number.isFinite(t.occluded_fraction) ? (100*t.occluded_fraction).toFixed(1)+'%' : '—';
+  $('painted').textContent=t.painted_pixels?.toLocaleString() ?? '—';
+  $('frameNo').textContent = t.n_frames ? `Frame ${t.frame_index+1} / ${t.n_frames}` : `Camera frame ${t.frame_index}`;
+}
+$('loadCad').onclick = () => action('Loading 3D target… This may take a few seconds the first time.',async () => {
+  clearTarget(); const data = await api('session/cad',{alias:$('clips').value,enable_occlusion:$('occ').checked,async_mode:$('asyncReloc').checked});
+  await display(data,epoch); active = 'cad'; playing = true; notice('Playing cached clip.');
+});
+function capture() {
+  const img = stillImage || video;
+  const w = stillImage ? img.naturalWidth : img.videoWidth, h = stillImage ? img.naturalHeight : img.videoHeight;
+  if (!w || !h) throw Error('Camera did not provide a frame.');
+  const scale = Math.min(1,960/w,720/h), width = Math.max(1,Math.round(w*scale)), height = Math.max(1,Math.round(h*scale));
+  if (source.width !== width || source.height !== height) { source.width = width; source.height = height; }
+  src.drawImage(img,0,0,width,height);
+}
+function paintSelection() {
+  showCanvas(source.width,source.height); ctx.drawImage(source,0,0);
+  if (box) { const [x,y,r,b] = box; ctx.fillStyle = '#bbeb9b24'; ctx.fillRect(x,y,r-x,b-y); ctx.strokeStyle = '#bbeb9b'; ctx.lineWidth = 3; ctx.strokeRect(x,y,r-x,b-y); }
+}
+function beginSelection() {
+  capture(); selecting=true; frozen=!!stillImage; box=anchor=null; active=null;
+  view.classList.add('selecting'); $('frameNo').textContent='Target selection';
+  $('boxInfo').textContent='Minimum 32 × 32 px'; paintSelection(); sync(); notice('Choose a textured part of the object. The frame freezes as you draw.');
+}
+async function openCamera(constraints) {
+  clearTarget();
+  if (!navigator.mediaDevices?.getUserMedia) throw Error('Camera access requires localhost or HTTPS. You can upload a frame instead.');
+  stream = await navigator.mediaDevices.getUserMedia({video:{width:{ideal:960},height:{ideal:540},...constraints},audio:false});
+  try { video.srcObject=stream; await video.play(); beginSelection(); } catch (e) { clearTarget(); throw e; }
+}
+$('startCam').onclick = () => action('Waiting for camera permission…', () => openCamera({facingMode:{ideal:facingMode}}));
+$('stopCam').onclick = () => { clearTarget(); notice('Camera stopped.'); };
+$('switchCam').onclick = () => action('Switching camera…',async () => {
+  const current = stream.getVideoTracks()[0].getSettings();
+  const cameras = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+  if (cameras.length === 1) { notice('Only one camera is available.'); return; }
+  const i = cameras.findIndex(d => d.deviceId === current.deviceId);
+  const nextId = cameras[(i+1) % cameras.length]?.deviceId;
+  const nextFacing = (current.facingMode || facingMode) === 'environment' ? 'user' : 'environment';
+  try { await openCamera(nextId ? {deviceId:{exact:nextId}} : {facingMode:{exact:nextFacing}}); facingMode=nextFacing; }
+  catch (e) { notice(`Could not switch camera: ${e.message}. Use Start Webcam to reconnect.`,true); }
+});
+$('openStill').onclick = () => $('still').click();
+$('still').onchange = e => { const file = e.target.files[0]; e.target.value=''; if (file) action('Opening frame…',async () => {
+  clearTarget(); const img = new Image(); img.src = await readData(file); await img.decode(); stillImage = img; beginSelection();
+}); };
+function point(e) {
+  const r = view.getBoundingClientRect(); return [Math.max(0,Math.min(view.width,Math.round((e.clientX-r.left)*view.width/r.width))),Math.max(0,Math.min(view.height,Math.round((e.clientY-r.top)*view.height/r.height)))];
+}
+function moveBox(e) { const [x,y] = point(e); box = [Math.min(anchor[0],x),Math.min(anchor[1],y),Math.max(anchor[0],x),Math.max(anchor[1],y)]; paintSelection(); }
+const clampRange = (input,value) => Math.max(+input.min,Math.min(+input.max,value));
+function endSlide() { slide=null; view.classList.remove('dragging'); }
+function moveSlide(e) {
+  const u=$('offset_u_mm'), v=$('offset_v_mm'), oldU=u.value, oldV=v.value;
+  u.value=clampRange(u,slide.u+(e.clientX-slide.x)*slide.mmPerPx);
+  v.value=clampRange(v,slide.v+(e.clientY-slide.y)*slide.mmPerPx);
+  if (u.value!==oldU || v.value!==oldV) queuePlacement();
+}
+view.onpointerdown = e => {
+  if (!e.isPrimary || e.button!==0) return;
+  if (selecting && !busy) {
+    frozen=true; $('boxInfo').textContent='Minimum 32 × 32 px'; view.setPointerCapture(e.pointerId); anchor=point(e); moveBox(e); sync();
+  } else if (active && !selecting && !slide) {
+    const r=view.getBoundingClientRect();
+    slide={id:e.pointerId,x:e.clientX,y:e.clientY,u:+$('offset_u_mm').value,v:+$('offset_v_mm').value,
+           mmPerPx:120/Math.max(1,Math.min(r.width,r.height))};
+    view.setPointerCapture(e.pointerId); view.classList.add('dragging');
+  }
+};
+view.onpointermove = e => {
+  if (slide?.id===e.pointerId) moveSlide(e);
+  else if (anchor && e.isPrimary) moveBox(e);
+};
+view.onpointerup = e => {
+  if (slide?.id===e.pointerId) { moveSlide(e); endSlide(); return; }
+  if (!anchor || !e.isPrimary) return; moveBox(e); anchor=null;
+  if (box[2]-box[0]<32 || box[3]-box[1]<32) { box=null; notice('Select a box at least 32 × 32 pixels.',true); }
+  else { $('boxInfo').textContent=`Selection: ${box[2]-box[0]} × ${box[3]-box[1]} px`; notice('Selection ready. Lock the target to track it.'); }
+  paintSelection(); sync();
+};
+view.onpointercancel = view.onlostpointercapture = e => {
+  if (slide?.id===e.pointerId) endSlide();
+  else if (anchor && e.isPrimary) { anchor=box=null; frozen=!!stillImage; sync(); }
+};
+view.addEventListener('wheel', e => {
+  if (!active || selecting) return;
+  e.preventDefault();
+  const input=$(e.shiftKey ? 'rotation_deg' : 'scale'), old=input.value;
+  if (input!==wheelInput) { wheelInput=input; wheelRemainder=0; }
+  const pixels=(e.deltaY || e.deltaX)*(e.deltaMode===1 ? 16 : e.deltaMode===2 ? view.clientHeight : 1);
+  const wanted=clampRange(input,+old+wheelRemainder-pixels*(e.shiftKey ? 0.1 : 0.001));
+  input.value=wanted;
+  wheelRemainder=wanted-(+input.value); // Retain sub-step trackpad deltas after the range input snaps.
+  if (input.value!==old) queuePlacement();
+}, {passive:false});
+$('redraw').onclick = () => beginSelection();
+const jpeg = () => source.toDataURL('image/jpeg',.9).split(',')[1];
+$('quickLock').onclick = $('lock').onclick = () => action('Building instant target…',async () => {
+  const data=await api('session/instant',{image_b64:jpeg(),bbox_xyxy:box,shape:$('shape').value,physical_width_m:+$('physical').value/100,fov_deg:60});
+  selecting=false; view.classList.remove('selecting'); frameId=0;
+  active='instant'; await display(data,epoch); playing=!!stream; notice(playing ? 'Tracking camera frames.' : 'Tracking the uploaded frame.');
+});
+$('play').onclick = () => { if (!active) { startDemo(); return; } if (playing) pause(); else { playing=true; lastDisplay=0; displayIntervals.length=0; sync(); } notice(playing ? 'Playing.' : 'Paused.'); };
+$('reset').onclick = () => action('Resetting tracker…',async () => {
+  const resume=playing; pause(); await api('session/reset',{}); clearMeter(); frameId=0;
+  if (active==='instant' && stillImage) await displayLiveFrame(epoch);
+  playing=resume; notice('Tracker reset.');
+});
+const shortcutControls = {' ':'play', r:'reset', o:'occ', s:'split'};
+const nudges = {ArrowLeft:['offset_u_mm',-1], ArrowRight:['offset_u_mm',1], ArrowUp:['offset_v_mm',1], ArrowDown:['offset_v_mm',-1]};
+document.addEventListener('keydown', e => {
+  if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.target.closest?.('input, textarea, select, [contenteditable]')) return;
+  if (Object.hasOwn(nudges,e.key)) {
+    if (!active || selecting) return;
+    e.preventDefault();
+    const [id,sign] = nudges[e.key], input = $(id);
+    input.value = clampRange(input,+input.value + sign*(e.shiftKey ? 10 : 2)); queuePlacement(); return;
+  }
+  if (e.key === ' ' && e.target.closest?.('button, summary, a[href]')) return; // Keep native keyboard activation on focused controls.
+  const control = $(shortcutControls[e.key.toLowerCase()]);
+  if (!control || control.disabled) return;
+  e.preventDefault();
+  if (!e.repeat) control.click();
+});
+function flags() { return {enable_occlusion:$('occ').checked,compare_split:$('split').checked,draw_hud:false}; }
+async function displayLiveFrame(token) {
+  const blob = await new Promise((resolve,reject) => source.toBlob(
+    b => b ? resolve(b) : reject(Error('Could not encode camera frame')), 'image/jpeg', 0.84));
+  if (token !== epoch) return; // target may have changed during asynchronous encoding
+  const query = new URLSearchParams({frame_id:++frameId, fov_deg:60, ...flags()});
+  await display(await fetchJpeg('step_frame_bin?' + query, 'image/jpeg', blob), token);
+}
+async function tick() {
+  // Capture on demand, after the previous decode & paint. Never enqueue stale video frames.
+  const token=epoch;
+  try {
+    if (selecting && !frozen && !busy) { capture(); paintSelection(); }
+    if (!busy && placementDue!==null && performance.now()>=placementDue) {
+      placementDue=null;
+      const result=await api('session/placement',placementValues());
+      if (active && !playing && !busy && result.frame) await display(result.frame,token);
+    }
+    if (token===epoch && playing && !busy && !inFlight && !document.hidden) {
+      inFlight=true;
+      if (active==='cad') await display(await fetchJpeg('step_clip_bin', 'application/json', JSON.stringify(flags())),token);
+      else { capture(); await displayLiveFrame(token); }
+    }
+  } catch (e) { if (token===epoch) { pause(); notice(e.message,true); } }
+  finally { inFlight=false; requestAnimationFrame(tick); }
+}
+window.addEventListener('pagehide',() => { pause(); stopCamera(); });
+action('Connecting to studio…',async () => {
+  const data=await api('status'); showAsset(data.asset);
+  $('useProvider').disabled = !data.ai_provider_available; $('useProvider').checked = false;
+  if (data.ai_provider_available) $('providerLabel').title = 'Send the prompt to the configured image provider';
+  if (placementDue===null) { for (const input of placementInputs) input.value=data.placement[input.id]; showPlacement(); }
+  for (const c of data.clips) $('clips').add(new Option(`${c.name} · ${c.n_frames} frames`,c.alias));
+  if (!data.clips.length) { $('clips').add(new Option('No cached targets','')); $('clips').disabled=true; $('startHint').textContent='No demo clips are cached. Use your webcam or choose a photo.'; }
+  notice(data.clips.length ? 'Ready. Choose a target to preview your design.' : 'No cached CAD clips. Use Live Webcam or upload a frame.');
+}); requestAnimationFrame(tick);
+</script>
+</body>
+</html>
