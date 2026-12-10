@@ -1,0 +1,216 @@
+"""Unit tests for ModernGL textured CAD spherical view synthesis (bench.cad_onboarding)."""
+from __future__ import annotations
+
+import math
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from .cad_onboarding import build_cad_orb_bank, load_textured_ply, render_spherical_cad_views
+from .relocalizer import MultiViewRelocalizer
+from .test_offline_evidence import box_mesh
+
+
+class CadOnboardingTests(unittest.TestCase):
+    def test_appearance_scorer_asymmetric_box_and_context_reuse(self):
+        from .cad_onboarding import CADAppearanceScorer
+
+        v, faces = box_mesh()
+        verts = v[faces.ravel()]
+        # Front and back lie in disjoint halves of the atlas. Paint a synthetic
+        # camera image independently by intersecting rays with the front plane.
+        u = .04 + .42 * (verts[:, 0] + .06)/.12 + .5*(verts[:, 2] > 0)
+        uv = np.column_stack((u, .04 + .92*(verts[:, 1]+.05)/.1))
+        def paint(u, v):
+            a = (np.sin(35*u + 19*v) > .3)
+            b = (np.cos(21*v - 15*u) > .2)
+            return np.stack((35+160*a, 20+195*b, 45+140*(a^b)), axis=-1).astype(np.uint8)
+        yy, xx = np.indices((256, 512))
+        texture = paint((xx+.5)/512., 1.-(yy+.5)/256.)
+        K = np.array([[430., 0., 154.2], [0., 429., 115.3], [0., 0., 1.]])
+        y, x = np.indices((239, 321))
+        X, Y = (x-K[0, 2])*.36/K[0, 0], (y-K[1, 2])*.36/K[1, 1]
+        rgb = paint(.04+.42*(X+.06)/.12, .04+.92*(Y+.05)/.1)
+        rgb[(np.abs(X)>.06) | (np.abs(Y)>.05)] = 0
+        with CADAppearanceScorer(verts, uv, np.arange(len(verts)).reshape(-1, 3), texture) as scorer:
+            t = np.array([0., 0., .4])
+            true = scorer.score_pose(rgb, K, np.eye(3), t)
+            ctx, fbo = scorer._ctx, scorer._fbo
+            false = scorer.score_pose(rgb, K, np.diag([-1., 1., -1.]), t)
+            self.assertGreater(true[0], false[0]+.15)
+            self.assertGreater(true[1], .9)
+            self.assertGreater(true[2], .8)
+            self.assertAlmostEqual(true[0], (true[1]+true[2])*.5)
+            self.assertIs(scorer._fbo, fbo)
+            self.assertEqual(scorer.score_pose(rgb[:40, :40], K, np.eye(3), t), (-1., -1., 0.))
+            self.assertIs(scorer._ctx, ctx)
+            self.assertIsNot(scorer._fbo, fbo)
+        scorer.close()
+        with self.assertRaises(RuntimeError):
+            scorer.score_pose(rgb, K, np.eye(3), t)
+
+    def test_load_textured_ply_and_render_spherical_views(self):
+        verts, faces = box_mesh(half=(0.05, 0.04, 0.03))
+        # Write a minimal ASCII PLY with texture_u / texture_v in millimetres.
+        v_mm = verts * 1000.0
+        with tempfile.TemporaryDirectory() as d:
+            ply = Path(d) / "box.ply"
+            lines = [
+                "ply",
+                "format ascii 1.0",
+                f"element vertex {len(v_mm)}",
+                "property float x",
+                "property float y",
+                "property float z",
+                "property float texture_u",
+                "property float texture_v",
+                f"element face {len(faces)}",
+                "property list uchar int vertex_indices",
+                "end_header",
+            ]
+            for i, (x, y, z) in enumerate(v_mm):
+                u = 0.1 + 0.8 * ((i & 1))
+                v = 0.1 + 0.8 * (((i >> 1) & 1))
+                lines.append(f"{x:.4f} {y:.4f} {z:.4f} {u:.4f} {v:.4f}")
+            for a, b, c in faces:
+                lines.append(f"3 {a} {b} {c}")
+            ply.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            lv, luv, lf = load_textured_ply(ply, scale=0.001)
+            np.testing.assert_allclose(lv, verts, atol=1e-5)
+            self.assertEqual(luv.shape, (len(verts), 2))
+            self.assertEqual(lf.shape, faces.shape)
+
+            # High-contrast textured image so SIFT finds rich features on every rendered face.
+            rng = np.random.default_rng(42)
+            tex = rng.integers(30, 230, (256, 256, 3), dtype=np.uint8)
+            out = render_spherical_cad_views(lv, luv, lf, tex, n_views=12, size=256)
+            self.assertEqual(len(out["grays"]), 12)
+            self.assertTrue(all(g.shape == (256, 256) for g in out["grays"]))
+            self.assertTrue(all(int(m.sum()) > 1000 for m in out["masks"]))
+
+    def test_held_out_rotated_brightness_shifted_view(self):
+        # Give each of six faces its own patch in a texture atlas.
+        v, faces = box_mesh()
+        verts = v[faces.ravel()]
+        uv = []
+        for i in range(6):
+            face = verts[6*i:6*i+6]
+            coords = face[:, np.ptp(face, axis=0) > 0.]
+            uv.extend(((coords - coords.min(axis=0)) / np.ptp(coords, axis=0) * .96 +
+                       [.02 + i % 3, .02 + i // 3]) / [3., 2.])
+        tris = np.arange(len(verts)).reshape(-1, 3)
+        texture = np.random.default_rng(42).integers(20, 230, (128, 192, 1), dtype=np.uint8)
+        args = (verts, np.asarray(uv), tris, np.repeat(texture, 3, axis=2))
+        bank = render_spherical_cad_views(*args, n_views=12, size=384)
+        reloc = MultiViewRelocalizer.from_posed_images(bank['grays'], bank['poses'], bank['Ks'], verts, tris,
+                                                      masks=bank['masks'], max_view_features=400)
+        # Different sphere sampling gives a real out-of-plane rotation, not an in-bank query.
+        held = render_spherical_cad_views(*args, n_views=13, size=384, distance_factor=3.45)
+        truth = held['poses'][3]
+        def angle_deg(R):
+            return math.degrees(math.acos(np.clip((np.trace(R @ truth[:3, :3].T) - 1.) / 2., -1., 1.)))
+        self.assertGreater(min(angle_deg(T[:3, :3]) for T in bank['poses']), 2.)
+        query = (.8 * held['grays'][3] + 25.).astype(np.uint8)
+        res = reloc.relocalize(query, held['Ks'][3])
+        self.assertTrue(res.success, res.reason)
+        self.assertGreaterEqual(res.inliers, 12)
+        self.assertLess(angle_deg(res.rotation), 3.)
+        self.assertLess(np.linalg.norm(res.translation - truth[:3, 3]), .01)
+
+    def test_off_axis_fiducials_at_integer_pixel_centers(self):
+        # For one view the camera looks along -X. UV maps linearly across this YZ quad.
+        uvs = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], dtype=float)
+        def vertex(u, v):
+            return [0., (v-.5)*.12, (.5-u)*.12]
+        verts = np.array([vertex(u, v) for u, v in uvs])
+        faces = np.array([[0, 1, 2], [0, 2, 3]])
+        rows, cols = np.indices((160, 160))
+        texture = np.zeros(rows.shape, np.uint8)
+        marks = [(39, 68), (112, 42), (88, 123)]
+        for x, y in marks:
+            texture[(cols-x)**2 + (rows-y)**2 <= 9**2] = 220
+        for size in (256, 257):
+            out = render_spherical_cad_views(verts, uvs, faces, np.repeat(texture[..., None], 3, axis=2),
+                                             n_views=1, size=size, distance_factor=2.45)
+            gray, K, T = out['grays'][0], out['Ks'][0], out['poses'][0]
+            for x, y in marks:
+                with self.subTest(size=size, mark=(x, y)):
+                    # The texel center is (x+1/2,y+1/2); flip V just as the painted texture dictates.
+                    xyz = np.array(vertex((x+.5)/160., 1.-(y+.5)/160.))
+                    cam = T[:3, :3] @ xyz + T[:3, 3]
+                    uv = (K @ cam)[:2] / cam[2]
+                    yy, xx = np.indices(gray.shape)
+                    weight = gray * ((xx-uv[0])**2 + (yy-uv[1])**2 < 16**2)
+                    self.assertGreater(weight.sum(), 0)
+                    centroid = np.array([(weight*xx).sum(), (weight*yy).sum()]) / weight.sum()
+                    self.assertLess(np.linalg.norm(centroid-uv), .15)
+
+    def test_ply_declared_property_and_element_order(self):
+        ply = '''ply
+format ascii 1.0
+element face 1
+property int material
+property list uchar float weights
+property list uchar int vertex_indices
+element edge 1
+property int id
+element vertex 4
+property float z
+property float y
+property float x
+property float s
+property float t
+end_header
+2 2 .3 .7 4 0 1 2 3
+9
+3 2 1 .2 .3
+0 0 1 .5 .5
+1 1 1 .5 .5
+1 0 0 .4 .7
+'''
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 'ordered.ply'
+            p.write_text(ply, encoding='ascii')
+            v, uv, faces = load_textured_ply(p, scale=1., require_uv=True)
+            np.testing.assert_array_equal(v[0], [1., 2., 3.])
+            np.testing.assert_allclose(uv[-1], [.4, .7])
+            np.testing.assert_array_equal(faces, [[0, 1, 2], [0, 2, 3]])
+
+    def test_ply_rejects_invalid_indices_encoding_and_missing_properties(self):
+        ply = '''ply
+format ascii 1.0
+element vertex 3
+property float x
+property float y
+property float z
+element face 1
+property list uchar int vertex_indices
+end_header
+0 0 0
+1 0 0
+0 1 0
+3 0 1 2
+'''
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 'invalid.ply'
+            for old, new, kwargs in [('3 0 1 2', '3 0 1 -1', {}), ('3 0 1 2', '3 0 1 3', {}),
+                                     ('ascii', 'binary_little_endian', {}), ('float z', 'float a', {}),
+                                     ('ascii', 'ascii', dict(require_uv=True))]:
+                with self.subTest(new=new), self.assertRaises(ValueError):
+                    p.write_text(ply.replace(old, new), encoding='ascii')
+                    load_textured_ply(p, **kwargs)
+
+    def test_blank_orb_bank_has_no_fabricated_evidence(self):
+        verts, faces = box_mesh()
+        out = render_spherical_cad_views(verts, np.zeros((len(verts), 2)), faces,
+                                         np.zeros((32, 32, 3), np.uint8), n_views=1, size=256)
+        pts, desc = build_cad_orb_bank(out, verts, faces)
+        self.assertEqual((pts.shape, pts.dtype), ((0, 3), np.float64))
+        self.assertEqual((desc.shape, desc.dtype), ((0, 32), np.uint8))
+
+
+if __name__ == "__main__":
+    unittest.main()

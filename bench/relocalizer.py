@@ -1,0 +1,1148 @@
+"""Zero-GT decoupled multi-view 6D object relocalizer and hybrid tracking coordinator.
+
+Implements the multi-model council architecture:
+- RootSIFT (L1-normalized, square-rooted SIFT) multi-view 3D reference bank
+  for cross-scene, cross-lighting, and textured-CAD relocalization.
+- Multi-hypothesis EPnP-RANSAC + LM refinement with SE(3) deduplication and
+  symmetry-aware ambiguity reporting (no silent 90°/180° flips).
+- Mesh-surface corner seeding from the relocalizer's OWN estimated pose (zero
+  GT poses, zero oracle masks) to hand off 150–300 dense 3D surface anchors to
+  ``PredictiveRigidTracker``.
+- Single-slot async mailbox (``AsyncRelocalizerRunner``) with generation and
+  staleness checks and explicit pose-space delta transport conventions.
+"""
+from __future__ import annotations
+
+from collections import deque
+from copy import copy
+from dataclasses import dataclass, field, replace
+import inspect
+import math
+import threading
+import time
+from typing import Any
+
+import numpy as np
+
+from .fast_tracker import PredictiveRigidTracker, _unmasked_pixels
+from .motion_model import _project_so3, make_pose
+from .tracker import TrackingResult, _support_nonplanarity
+from .vision import cv2
+
+
+def extract_rootsift(
+    gray: np.ndarray,
+    mask: np.ndarray | None = None,
+    *,
+    max_features: int = 1200,
+    use_clahe: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Extract (pixels [Nx2 float64], RootSIFT descriptors [Nx128 float32])."""
+    if gray.ndim == 3:
+        gray = cv2.cvtColor(gray, cv2.COLOR_RGB2GRAY)
+    proc = gray
+    if use_clahe and gray.size > 0:
+        proc = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8)).apply(gray)
+    sift = cv2.SIFT_create(nfeatures=int(max_features))
+    mask_u8 = None if mask is None else (np.asarray(mask) > 0).astype(np.uint8) * 255
+    kps, desc = sift.detectAndCompute(proc, mask_u8)
+    if desc is None or not len(kps):
+        return np.empty((0, 2), dtype=np.float64), np.empty((0, 128), dtype=np.float32)
+    desc = desc.astype(np.float32)
+    # RootSIFT: L1 normalize then element-wise square root (Hellinger kernel in L2 space).
+    l1 = np.sum(np.abs(desc), axis=1, keepdims=True) + 1e-7
+    desc = np.sqrt(np.maximum(desc / l1, 0.0)).astype(np.float32)
+    pixels = np.asarray([kp.pt for kp in kps], dtype=np.float64).reshape(-1, 2)
+    return pixels, desc
+
+
+def _pose_diff(R1: np.ndarray, t1: np.ndarray, R2: np.ndarray, t2: np.ndarray) -> tuple[float, float]:
+    cos_t = float(np.clip((np.trace(_project_so3(R1) @ _project_so3(R2).T) - 1.0) * 0.5, -1.0, 1.0))
+    return math.acos(cos_t), float(np.linalg.norm(np.reshape(t1, 3) - np.reshape(t2, 3)))
+
+
+def rasterize_surface_points(
+    verts: np.ndarray,
+    faces: np.ndarray,
+    K: np.ndarray,
+    pose: np.ndarray,
+    width: int,
+    height: int,
+    pixels: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Lift 2D pixels onto the nearest visible front-facing mesh triangle at ``pose``.
+
+    Exact vectorized ray-triangle intersection (calibrated pinhole rays against
+    screen-bbox-culled mesh triangles). Works cleanly for sparse keypoints (<= 1500)
+    without full-frame Z-buffer memory overhead.
+    Returns ``(valid_mask [N bool], points_3d [Nx3 float64 in object frame])``.
+    """
+    pts = np.asarray(pixels, dtype=np.float64).reshape(-1, 2)
+    n_q = len(pts)
+    if n_q == 0 or len(faces) == 0:
+        return np.zeros(n_q, dtype=bool), np.zeros((n_q, 3), dtype=np.float64)
+
+    R = np.asarray(pose[:3, :3], dtype=np.float64)
+    t = np.asarray(pose[:3, 3], dtype=np.float64)
+    K = np.asarray(K, dtype=np.float64).reshape(3, 3)
+
+    # Transform mesh to camera space once; cull behind-camera and out-of-frame triangles.
+    v_obj = np.asarray(verts, dtype=np.float64)
+    cam = v_obj @ R.T + t[None, :]
+    f0, f1, f2 = faces[:, 0], faces[:, 1], faces[:, 2]
+    z0, z1, z2 = cam[f0, 2], cam[f1, 2], cam[f2, 2]
+    valid_f = (z0 > 0.03) & (z1 > 0.03) & (z2 > 0.03)
+    if not valid_f.any():
+        return np.zeros(n_q, dtype=bool), np.zeros((n_q, 3), dtype=np.float64)
+
+    fids = np.flatnonzero(valid_f)
+    cf0, cf1, cf2 = f0[fids], f1[fids], f2[fids]
+    # Project triangle bounding boxes to screen space for fast broad-phase culling.
+    inv_z = np.where(cam[:, 2] > 0.03, 1.0 / np.maximum(cam[:, 2], 0.03), 0.0)
+    u_all = K[0, 0] * cam[:, 0] * inv_z + K[0, 2]
+    v_all = K[1, 1] * cam[:, 1] * inv_z + K[1, 2]
+    umin = np.minimum(np.minimum(u_all[cf0], u_all[cf1]), u_all[cf2]) - 0.5
+    umax = np.maximum(np.maximum(u_all[cf0], u_all[cf1]), u_all[cf2]) + 0.5
+    vmin = np.minimum(np.minimum(v_all[cf0], v_all[cf1]), v_all[cf2]) - 0.5
+    vmax = np.maximum(np.maximum(v_all[cf0], v_all[cf1]), v_all[cf2]) + 0.5
+
+    # Keep only triangles overlapping the overall query pixel bounding box.
+    qu_min, qu_max = float(pts[:, 0].min()), float(pts[:, 0].max())
+    qv_min, qv_max = float(pts[:, 1].min()), float(pts[:, 1].max())
+    in_qbox = (umax >= qu_min) & (umin <= qu_max) & (vmax >= qv_min) & (vmin <= qv_max)
+    if not in_qbox.any():
+        return np.zeros(n_q, dtype=bool), np.zeros((n_q, 3), dtype=np.float64)
+
+    fids = fids[in_qbox]
+    umin, umax, vmin, vmax = umin[in_qbox], umax[in_qbox], vmin[in_qbox], vmax[in_qbox]
+    tri_a = cam[faces[fids, 0]]
+    tri_e1 = cam[faces[fids, 1]] - tri_a
+    tri_e2 = cam[faces[fids, 2]] - tri_a
+
+    # Camera rays from origin (0, 0, 0) in camera space.
+    dirs = np.column_stack([
+        (pts[:, 0] - K[0, 2]) / K[0, 0],
+        (pts[:, 1] - K[1, 2]) / K[1, 1],
+        np.ones(n_q, dtype=np.float64),
+    ])
+    dirs /= np.linalg.norm(dirs, axis=1, keepdims=True)
+
+    hit_valid = np.zeros(n_q, dtype=bool)
+    hit_pts = np.zeros((n_q, 3), dtype=np.float64)
+    for i in range(n_q):
+        px, py = pts[i, 0], pts[i, 1]
+        if not (0.0 <= px < width and 0.0 <= py < height):
+            continue
+        cand = np.flatnonzero((umin <= px) & (umax >= px) & (vmin <= py) & (vmax >= py))
+        if not len(cand):
+            continue
+        d = dirs[i]
+        a = tri_a[cand]
+        e1 = tri_e1[cand]
+        e2 = tri_e2[cand]
+        pvec = np.cross(d, e2)
+        det = np.einsum("ij,ij->i", e1, pvec)
+        nz = np.abs(det) > 1e-10
+        if not nz.any():
+            continue
+        inv_det = np.where(nz, 1.0 / np.where(nz, det, 1.0), 0.0)
+        tvec = -a  # origin is 0 in camera frame
+        bu = np.einsum("ij,ij->i", tvec, pvec) * inv_det
+        qvec = np.cross(tvec, e1)
+        bv = np.einsum("ij,j->i", qvec, d) * inv_det
+        dist = np.einsum("ij,ij->i", e2, qvec) * inv_det
+        ok = nz & (bu >= -1e-6) & (bv >= -1e-6) & (bu + bv <= 1.0 + 1e-6) & (dist > 0.03)
+        if not ok.any():
+            continue
+        best_dist = float(np.min(dist[ok]))
+        p_cam = d * best_dist
+        hit_pts[i] = R.T @ (p_cam - t)
+        hit_valid[i] = True
+    return hit_valid, hit_pts
+
+
+@dataclass
+class ReferenceView:
+    view_id: str
+    points_3d: np.ndarray        # Nx3 float64 in object frame (metres)
+    descriptors: np.ndarray      # Nx128 float32 RootSIFT
+    camera_dir: np.ndarray       # 3-vector unit direction of camera in object frame
+
+
+@dataclass
+class PoseHypothesis:
+    rotation: np.ndarray         # 3x3 SO(3)
+    translation: np.ndarray      # 3-vector metres
+    inliers: int
+    inlier_ratio: float
+    median_reproj_px: float
+    source_views: list[str]
+    pixels: np.ndarray           # Mx2 inlier image pixels
+    points_3d: np.ndarray        # Mx3 inlier object 3D points
+    correspondences: int = 0     # independent proposals tested before PnP
+    appearance_score: float | None = None
+
+
+@dataclass
+class RelocalizationResult:
+    success: bool
+    rotation: np.ndarray | None
+    translation: np.ndarray | None
+    inliers: int
+    median_reproj_px: float | None
+    ambiguous: bool
+    hypotheses: list[PoseHypothesis] = field(default_factory=list)
+    pixels: np.ndarray = field(default_factory=lambda: np.empty((0, 2), dtype=np.float64))
+    points_3d: np.ndarray = field(default_factory=lambda: np.empty((0, 3), dtype=np.float64))
+    elapsed_ms: float = 0.0
+    reason: str | None = None
+    correspondences: int = 0
+    inlier_ratio: float = 0.0
+
+
+def _score_candidates(hypotheses, rgb, K, scorer):
+    if rgb is None or scorer is None:
+        return
+    for h in hypotheses:
+        if h.appearance_score is None:
+            score = float(scorer.score_pose(rgb, K, h.rotation, h.translation)[0])
+            if math.isfinite(score) and score > -1.:  # -1 is the empty-render sentinel
+                h.appearance_score = score
+
+
+class MultiViewRelocalizer:
+    """Decoupled, full-frame, zero-prior RootSIFT multi-view 6D relocalizer."""
+
+    def __init__(
+        self,
+        views: list[ReferenceView],
+        model_positions: np.ndarray,
+        *,
+        max_query_features: int = 1600,
+        ratio_threshold: float = 0.80,
+        min_inliers: int = 12,
+        top_k_views: int = 6,
+        use_shortlist: bool = True,
+        shortlist_views: int = 12,
+        coarse_per_view: int = 200,
+        fallback_full_scan: bool = False,
+        appearance_scorer: Any | None = None,
+    ):
+        self.views = [v for v in views if len(v.points_3d) >= 4]
+        if not self.views:
+            raise ValueError("MultiViewRelocalizer requires at least one non-empty reference view")
+        self.model = np.asarray(model_positions, dtype=np.float64).reshape(-1, 3)
+        self.max_query_features = int(max_query_features)
+        self.ratio_threshold = float(ratio_threshold)
+        self.min_inliers = int(min_inliers)
+        self.top_k_views = int(top_k_views)
+        self._matcher = cv2.BFMatcher(cv2.NORM_L2)
+        self.use_shortlist = use_shortlist
+        self.shortlist_views = max(1, int(shortlist_views))
+        self.fallback_full_scan = fallback_full_scan
+        self.appearance_scorer = appearance_scorer
+        coarse = [self._unit_sample(v.descriptors, max(1, int(coarse_per_view))) for v in self.views]
+        sizes = [len(c) for c in coarse]
+        self._coarse_desc = np.concatenate(coarse)
+        self._coarse_view_idx = np.repeat(np.arange(len(coarse), dtype=np.int32), sizes)
+        self._coarse_offsets = np.cumsum([0, *sizes[:-1]])
+
+    @staticmethod
+    def _unit_sample(desc: np.ndarray, limit: int) -> np.ndarray:
+        rows = np.linspace(0, len(desc) - 1, min(limit, len(desc)), dtype=int)
+        sample = desc[rows].astype(np.float32, copy=False)
+        return sample / np.maximum(np.linalg.norm(sample, axis=1, keepdims=True), 1e-12)
+
+    def _shortlist(self, descriptors: np.ndarray) -> list[int]:
+        # Descriptors for a view occupy one contiguous block. Reduce each block
+        # before comparing runners-up so duplicate features cannot vote twice.
+        budget = min(600, max(96, len(descriptors) // 4))
+        sim = self._unit_sample(descriptors, budget) @ self._coarse_desc.T
+        best = np.maximum.reduceat(sim, self._coarse_offsets, axis=1)
+        rows = np.arange(len(best))
+        winner = best.argmax(axis=1)
+        s1 = best[rows, winner].copy()
+        best[rows, winner] = -np.inf
+        s2 = best.max(axis=1)
+        # 1 - squared Lowe ratio, comparing two distinct views. Many clutter
+        # features can pick the *same* bland CAD anchor. Also count a vote per
+        # reference anchor (best query vs best in another query block), using
+        # the same similarity matrix. Repeated background cannot win on volume.
+        margin = np.maximum(0., s1-s2) / np.maximum(1e-6, 1.-s2)
+        votes = np.bincount(winner, weights=np.where(s1 >= .65, margin**2, 0.),
+                            minlength=len(self.views))
+        if len(sim) >= 2:
+            blocks = np.stack([block.max(axis=0) for block in np.array_split(sim, min(8, len(sim)))])
+            blocks.sort(axis=0)
+            first, second = blocks[-1], blocks[-2]
+            reverse_margin = np.maximum(0., first-second) / np.maximum(1e-6, 1.-second)
+            votes += np.bincount(self._coarse_view_idx, weights=np.where(first >= .65, reverse_margin**2, 0.),
+                                 minlength=len(self.views))
+        return np.argsort(-votes, kind='stable')[:self.shortlist_views].tolist()
+
+    @classmethod
+    def from_posed_images(
+        cls,
+        images_gray_or_rgb: list[np.ndarray],
+        poses: list[np.ndarray],
+        Ks: list[np.ndarray],
+        verts: np.ndarray,
+        faces: np.ndarray,
+        *,
+        masks: list[np.ndarray | None] | None = None,
+        view_ids: list[str] | None = None,
+        max_view_features: int = 900,
+        **kwargs,
+    ) -> "MultiViewRelocalizer":
+        """Build multi-view RootSIFT 3D bank from posed images (cross-scene, cross-pass, or CAD renders)."""
+        pts_model = np.asarray(verts, dtype=np.float64)
+        if len(pts_model) > 512:
+            pts_model = pts_model[np.linspace(0, len(pts_model) - 1, 512, dtype=int)]
+        views: list[ReferenceView] = []
+        for idx, (im, pose, K) in enumerate(zip(images_gray_or_rgb, poses, Ks)):
+            gray = im if im.ndim == 2 else cv2.cvtColor(im, cv2.COLOR_RGB2GRAY)
+            h, w = gray.shape[:2]
+            msk = None if masks is None else masks[idx]
+            px, desc = extract_rootsift(gray, mask=msk, max_features=max_view_features)
+            if len(px) < 4:
+                continue
+            ok, pts3d = rasterize_surface_points(verts, faces, K, pose, w, h, px)
+            if int(ok.sum()) < 4:
+                continue
+            R, t = np.asarray(pose[:3, :3], dtype=np.float64), np.asarray(pose[:3, 3], dtype=np.float64)
+            cam_dir = -R.T @ t
+            nrm = float(np.linalg.norm(cam_dir))
+            cam_dir = cam_dir / max(nrm, 1e-12)
+            vid = view_ids[idx] if view_ids is not None else f"view_{idx:03d}"
+            views.append(ReferenceView(vid, pts3d[ok], desc[ok], cam_dir))
+        return cls(views, pts_model, **kwargs)
+
+    def _match_view(self, q_px: np.ndarray, q_desc: np.ndarray, view: ReferenceView) -> tuple[np.ndarray, np.ndarray]:
+        if len(q_desc) < 2 or len(view.descriptors) < 2:
+            return np.empty((0, 2), dtype=np.float64), np.empty((0, 3), dtype=np.float64)
+        knn = self._matcher.knnMatch(q_desc, view.descriptors, k=2)
+        owners: dict[int, Any] = {}
+        ratio = self.ratio_threshold
+        for pair in knn:
+            if len(pair) != 2:
+                continue
+            a, b = pair
+            if a.distance < ratio * b.distance:
+                if a.trainIdx not in owners or a.distance < owners[a.trainIdx].distance:
+                    owners[a.trainIdx] = a
+        if not owners:
+            return np.empty((0, 2), dtype=np.float64), np.empty((0, 3), dtype=np.float64)
+        ms = list(owners.values())
+        px = q_px[[m.queryIdx for m in ms]]
+        pt = view.points_3d[[m.trainIdx for m in ms]]
+        return px, pt
+
+    def _solve_hypothesis(
+        self,
+        pixels: np.ndarray,
+        points: np.ndarray,
+        K: np.ndarray,
+        reproj_thr: float,
+        source_views: list[str],
+        view_dirs: list[np.ndarray],
+        *,
+        scale: float = 1.0,
+    ) -> PoseHypothesis | None:
+        pooled = len(source_views) > 1
+        min_count = max(self.min_inliers + 4, 16) if pooled else self.min_inliers
+        if len(points) < min_count:
+            return None
+        # A query corner can match different anchors in overlapping reference views.
+        # Keep at most one vote per pixel and per millimetre cell, strongest view first.
+        seen_px, seen_pt, uniq = set(), set(), []
+        for i, (xy, xyz) in enumerate(zip(np.rint(pixels).astype(np.int64),
+                                          np.rint(points / .001).astype(np.int64))):
+            a, b = tuple(xy), tuple(xyz)
+            if a not in seen_px and b not in seen_pt:
+                seen_px.add(a)
+                seen_pt.add(b)
+                uniq.append(i)
+        pixels = pixels[uniq]
+        points = points[uniq]
+        if len(points) < min_count:
+            return None
+        nonplanar, _ = _support_nonplanarity(points)
+        if not nonplanar:
+            return None
+        cv2.setRNGSeed(17)
+        try:
+            ok, rvec, tvec, inliers = cv2.solvePnPRansac(
+                points, pixels, K, None,
+                iterationsCount=300, reprojectionError=float(reproj_thr),
+                confidence=0.995, flags=cv2.SOLVEPNP_EPNP,
+            )
+            if not ok or inliers is None:
+                return None
+            inl = inliers.ravel().astype(np.int64)
+            if len(inl) < self.min_inliers:
+                return None
+            rvec, tvec = cv2.solvePnPRefineLM(points[inl], pixels[inl], K, None, rvec, tvec)
+            R = cv2.Rodrigues(rvec)[0]
+            t = tvec.reshape(3)
+            if not (np.isfinite(R).all() and np.isfinite(t).all()):
+                return None
+            if abs(float(np.linalg.det(R)) - 1.0) > 1e-4:
+                return None
+            # Re-evaluate all correspondences against refined pose.
+            proj = cv2.projectPoints(points, rvec, tvec, K, None)[0].reshape(-1, 2)
+            errs = np.linalg.norm(proj - pixels, axis=1)
+            inl = np.flatnonzero(np.isfinite(errs) & (errs <= float(reproj_thr)))
+            ratio = len(inl) / len(points)
+            if len(inl) < min_count or ratio < (.15 if pooled else .25):
+                return None
+            nonplanar_in, _ = _support_nonplanarity(points[inl])
+            if not nonplanar_in:
+                return None
+            # Positive depth check for entire model.
+            cam_m = self.model @ R.T + t[None, :]
+            if not np.isfinite(cam_m).all() or float(cam_m[:, 2].min()) <= 0.03:
+                return None
+            model_uv = (cam_m @ K.T)[:, :2] / cam_m[:, 2:3]
+            span = np.ptp(pixels[inl], axis=0)
+            model_area = np.prod(np.ptp(model_uv, axis=0))
+            if np.any(span < 18.0 * scale) or np.prod(span) < .08 * model_area:
+                return None
+            solved_dir = -R.T @ t
+            solved_dir /= max(float(np.linalg.norm(solved_dir)), 1e-12)
+            if not any(float(solved_dir @ vdir) >= math.cos(math.radians(75.)) for vdir in view_dirs):
+                return None
+            med_err = float(np.median(errs[inl]))
+            if med_err > 0.70 * float(reproj_thr):
+                return None
+            return PoseHypothesis(
+                rotation=_project_so3(R),
+                translation=t.copy(),
+                inliers=int(len(inl)),
+                correspondences=len(points),
+                inlier_ratio=ratio,
+                median_reproj_px=med_err,
+                source_views=list(source_views),
+                pixels=pixels[inl].copy(),
+                points_3d=points[inl].copy(),
+            )
+        except cv2.error:
+            return None
+
+    def relocalize(
+        self,
+        image: np.ndarray,
+        K: np.ndarray,
+        *,
+        prior_pose: tuple[np.ndarray, np.ndarray] | None = None,
+        prior_age_s: float | None = None,
+        max_prior_age_s: float = 0.50,
+        max_prior_deg: float = 50.0,
+        max_prior_m: float = 0.25,
+        reproj_threshold: float | None = None,
+        rgb_image: np.ndarray | None = None,
+        appearance_scorer: Any | None = None,
+        fallback_full_scan: bool | None = None,
+    ) -> RelocalizationResult:
+        t0 = time.perf_counter()
+        gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+        K = np.asarray(K, dtype=np.float64).reshape(3, 3)
+        h = gray.shape[0]
+        scale = max(1.0, h / 720.0)
+        reproj_thr = float(reproj_threshold) if reproj_threshold is not None else 3.5 * scale
+
+        q_px, q_desc = extract_rootsift(gray, max_features=self.max_query_features)
+        if len(q_desc) < self.min_inliers:
+            return RelocalizationResult(False, None, None, 0, None, False,
+                                        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                                        reason="insufficient_query_features")
+
+        if prior_age_s is not None and not prior_age_s <= max_prior_age_s:
+            prior_pose = None  # An expired prior must not even influence candidate selection.
+        nearest = []
+        if prior_pose is not None:
+            pr_dir = -_project_so3(prior_pose[0]).T @ np.asarray(prior_pose[1]).reshape(3)
+            nearest = sorted(range(len(self.views)), key=lambda i: -float(self.views[i].camera_dir @ pr_dir))[:3]
+        candidates = list(range(len(self.views)))
+        if self.use_shortlist and len(candidates) > self.shortlist_views:
+            candidates = list(dict.fromkeys(self._shortlist(q_desc) + nearest))
+
+        scored: list[tuple[int, ReferenceView, np.ndarray, np.ndarray]] = []
+        def scan(indices):
+            for idx in indices:
+                view = self.views[idx]
+                px, pt = self._match_view(q_px, q_desc, view)
+                if len(pt) >= 6:
+                    scored.append((len(pt), view, px, pt))
+            scored.sort(key=lambda x: -x[0])
+            top = scored[:self.top_k_views]
+            ids = {self.views[i].view_id for i in nearest} - {x[1].view_id for x in top}
+            top.extend(x for x in scored if x[1].view_id in ids)
+            groups = [[x] for x in top]
+            if len(top) >= 2:
+                groups.append(top[:3])
+            hyps = []
+            for group in groups:
+                px, pt = group[0][2:] if len(group) == 1 else (
+                    np.concatenate([x[2] for x in group]), np.concatenate([x[3] for x in group]))
+                hyp = self._solve_hypothesis(px, pt, K, reproj_thr, [x[1].view_id for x in group],
+                                             [x[1].camera_dir for x in group], scale=scale)
+                if hyp is not None:
+                    hyps.append(hyp)
+            return hyps
+
+        raw_hyps = scan(candidates)
+        if not raw_hyps and len(candidates) < len(self.views):
+            retry = self.fallback_full_scan if fallback_full_scan is None else fallback_full_scan
+            if retry or (prior_pose is None and sum(x[0] >= 10 for x in scored) < 2):
+                already = set(candidates)
+                raw_hyps = scan(i for i in range(len(self.views)) if i not in already)
+        if not raw_hyps:
+            return RelocalizationResult(False, None, None, 0, None, False,
+                                        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                                        reason="pnp_no_valid_hypothesis" if scored else "no_view_matches")
+
+        # Stage 2: deduplicate in SE(3), keeping strongest representative per pose cluster.
+        raw_hyps.sort(key=lambda h_i: (-h_i.inliers, h_i.median_reproj_px))
+        clusters: list[PoseHypothesis] = []
+        for cand in raw_hyps:
+            merged = False
+            for existing in clusters:
+                ang, dist = _pose_diff(cand.rotation, cand.translation, existing.rotation, existing.translation)
+                if ang < math.radians(15.0) and dist < 0.05:
+                    merged = True
+                    break
+            if not merged:
+                clusters.append(cand)
+
+        # Stage 3: a geometric candidate alone is not an accepted pose.
+        def reject(reason: str, *, ambiguous: bool = False) -> RelocalizationResult:
+            return RelocalizationResult(False, None, None, 0, None, ambiguous, hypotheses=clusters,
+                                        elapsed_ms=(time.perf_counter() - t0) * 1000., reason=reason)
+
+        chosen = clusters[0]
+        if prior_pose is not None:
+            consistent = []
+            for c in clusters:
+                ang, dist = _pose_diff(c.rotation, c.translation, *prior_pose)
+                if ang <= math.radians(max_prior_deg) and dist <= max_prior_m:
+                    consistent.append((ang, c))
+            if not consistent:
+                return reject('prior_innovation_rejected')
+            chosen = consistent[0][1]  # clusters already ordered by geometric support
+            ties = [(a, c) for a, c in consistent if c.inliers >= int(.80 * chosen.inliers)]
+            if len(ties) > 1:
+                ties.sort(key=lambda item: item[0])
+                # Require a 5-degree separation in innovation to break an evidence tie.
+                if ties[1][0] - ties[0][0] <= math.radians(5.):
+                    return reject('ambiguous_symmetry_tie', ambiguous=True)
+                chosen = ties[0][1]
+        elif len(clusters) >= 2:
+            second = clusters[1]
+            ang, _ = _pose_diff(chosen.rotation, chosen.translation, second.rotation, second.translation)
+            twin = (ang > math.radians(45.) and
+                    second.inliers >= max(self.min_inliers + 8, int(.60 * chosen.inliers)))
+            if twin or second.inliers >= int(.78 * chosen.inliers):
+                _score_candidates(clusters[:2], rgb_image if rgb_image is not None else
+                                  (image if image.ndim == 3 else None), K,
+                                  self.appearance_scorer if appearance_scorer is None else appearance_scorer)
+                return reject('ambiguous_symmetry_tie', ambiguous=True)
+
+        return RelocalizationResult(
+            success=True,
+            rotation=chosen.rotation,
+            translation=chosen.translation,
+            inliers=chosen.inliers,
+            median_reproj_px=chosen.median_reproj_px,
+            ambiguous=False,
+            hypotheses=clusters,
+            pixels=chosen.pixels,
+            points_3d=chosen.points_3d,
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            correspondences=chosen.correspondences,
+            inlier_ratio=chosen.inlier_ratio,
+        )
+
+
+def seed_dense_surface_tracks(
+    gray: np.ndarray,
+    K: np.ndarray,
+    pose: np.ndarray,
+    verts: np.ndarray,
+    faces: np.ndarray,
+    *,
+    max_corners: int = 280,
+    exclude_mask: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Lift corners inside the estimated mesh silhouette, excluding known foreground.
+
+    Zero GT poses and zero oracle masks: gives ``PredictiveRigidTracker`` dense
+    LK surface tracks immediately after cold-start or blackout relocalization!
+    """
+    h, w = gray.shape[:2]
+    R, t = np.asarray(pose[:3, :3], dtype=np.float64), np.asarray(pose[:3, 3], dtype=np.float64)
+    cam = np.asarray(verts, dtype=np.float64) @ R.T + t[None, :]
+    triangles = cam[faces]
+    normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+    front = (np.einsum('ij,ij->i', normals, triangles[:, 0]) < 0) & (triangles[:, :, 2] > .03).all(axis=1)
+    if not front.any():
+        return np.empty((0, 2), dtype=np.float64), np.empty((0, 3), dtype=np.float64)
+    triangles = triangles[front]
+    uv = (triangles @ K.T)[:, :, :2] / triangles[:, :, 2:3]
+    mask = np.zeros((h, w), dtype=np.uint8)
+    for tri in np.rint(uv).astype(np.int32):
+        cv2.fillConvexPoly(mask, tri, 255)
+    # Slightly erode silhouette boundary so background edge corners are excluded.
+    mask = cv2.erode(mask, np.ones((5, 5), dtype=np.uint8))
+    if exclude_mask is not None:
+        mask[np.asarray(exclude_mask) > 0] = 0
+    corners = cv2.goodFeaturesToTrack(gray, maxCorners=int(max_corners), qualityLevel=0.01, minDistance=5, mask=mask)
+    if corners is None or len(corners) < 4:
+        return np.empty((0, 2), dtype=np.float64), np.empty((0, 3), dtype=np.float64)
+    px = corners.reshape(-1, 2).astype(np.float64)
+    ok, pts3d = rasterize_surface_points(verts, faces, K, pose, w, h, px)
+    return px[ok], pts3d[ok]
+
+
+class AsyncRelocalizerRunner:
+    """Background relocalizer with a single-slot mailbox per direction.
+
+    Fast thread calls ``submit(frame_id, gray, K, prior_pose)`` and ``poll()``.
+    Newer requests overwrite unstarted slots; completed results overwrite the
+    single output slot. Invalidate when resetting/changing the stream. Times
+    default to the monotonic clock; explicit submission and poll times must
+    share one clock. Poll returns ``(source_frame_id, result)`` at most once.
+    """
+
+    def __init__(self, relocalizer: MultiViewRelocalizer):
+        self.relocalizer = relocalizer
+        self._ready = threading.Condition()
+        self._generation = 0
+        self._pending: tuple[int, int, float, np.ndarray, np.ndarray, tuple[np.ndarray, np.ndarray] | None] | None = None
+        self._latest_result: tuple[int, int, float, RelocalizationResult] | None = None
+        self._stop = False
+        self._active = False
+        self._thread = threading.Thread(target=self._worker, daemon=True)
+        self._thread.start()
+
+    def _worker(self) -> None:
+        while True:
+            with self._ready:
+                self._ready.wait_for(lambda: self._stop or self._pending is not None)
+                if self._stop:
+                    return
+                job = self._pending
+                self._pending = None
+                self._active = True
+            generation, fid, submitted, gray, K, prior = job
+            try:
+                res = self.relocalizer.relocalize(gray, K, prior_pose=prior)
+            except Exception as exc:
+                res = RelocalizationResult(False, None, None, 0, None, False,
+                                           reason=f'worker_error:{type(exc).__name__}')
+            with self._ready:
+                self._active = False
+                if not self._stop and generation == self._generation:
+                    self._latest_result = (generation, fid, submitted, res)
+
+    def submit(self, frame_id: int, gray: np.ndarray, K: np.ndarray,
+               prior_pose: tuple[np.ndarray, np.ndarray] | None = None, *,
+               submitted_time_s: float | None = None, only_if_idle: bool = False) -> bool:
+        with self._ready:
+            if self._stop:
+                raise RuntimeError('Relocalizer runner is closed')
+            if only_if_idle and (self._active or self._pending is not None or self._latest_result is not None):
+                return False
+            submitted = time.monotonic() if submitted_time_s is None else float(submitted_time_s)
+            prior = None if prior_pose is None else (prior_pose[0].copy(), prior_pose[1].copy())
+            self._pending = (self._generation, int(frame_id), submitted, gray.copy(),
+                             np.asarray(K, dtype=np.float64).copy(), prior)
+            self._ready.notify()
+            return True
+
+    @property
+    def busy(self) -> bool:
+        with self._ready:
+            return self._active or self._pending is not None
+
+    def invalidate(self) -> None:
+        """Discard queued/output jobs and suppress publication by any in-flight worker."""
+        with self._ready:
+            self._generation += 1
+            self._pending = self._latest_result = None
+
+    def poll(self, current_frame_id: int | None = None, max_age_frames: int | None = None,
+             current_time_s: float | None = None, max_age_s: float | None = None) -> tuple[int, RelocalizationResult] | None:
+        with self._ready:
+            out = self._latest_result
+            self._latest_result = None
+            if out is None:
+                return None
+            generation, fid, submitted, res = out
+            if generation != self._generation:
+                return None
+            if max_age_frames is not None and current_frame_id is not None and current_frame_id - fid > max_age_frames:
+                return None
+            if max_age_s is not None:
+                now = time.monotonic() if current_time_s is None else current_time_s
+                if now - submitted > max_age_s:
+                    return None
+            return fid, res
+
+    def close(self) -> None:
+        with self._ready:
+            self._stop = True
+            self._pending = self._latest_result = None
+            self._ready.notify()
+        self._thread.join()
+
+    @staticmethod
+    def transport_delta(T_k_reloc: np.ndarray, T_k_track: np.ndarray, T_t_track: np.ndarray, *,
+                        convention: str = 'left_error') -> np.ndarray:
+        """Transport a correction from frame k to t (camera-from-object poses).
+
+        ``left_error``: for left camera-frame bias T_track = E @ T_true,
+        object-frame increments inv(T_k_track) @ T_t_track are preserved.
+        Hence T_t_corrected = T_k_reloc @ inv(T_k_track) @ T_t_track.
+
+        ``camera_motion``: for right object-frame bias T_track = T_true @ E,
+        camera-frame increments T_t_track @ inv(T_k_track) are preserved.
+        Hence T_t_corrected = T_t_track @ inv(T_k_track) @ T_k_reloc.
+        """
+        inv_k = np.linalg.inv(T_k_track)
+        if convention == 'left_error':
+            T_out = T_k_reloc @ inv_k @ T_t_track
+        elif convention == 'camera_motion':
+            T_out = T_t_track @ inv_k @ T_k_reloc
+        else:
+            raise ValueError(f'Unknown transport convention: {convention}')
+        return make_pose(T_out[:3, :3], T_out[:3, 3])
+
+
+@dataclass
+class _TwinTrack:
+    pose: tuple[np.ndarray, np.ndarray]
+    last_frame_id: int
+    cumulative_votes: float = 0.
+    consecutive_wins: int = 0
+    last_appearance_score: float | None = None
+
+
+def _accepted(rel):
+    return rel.success and not rel.ambiguous and rel.rotation is not None and rel.translation is not None
+
+
+def _choose(rel, h):
+    return replace(rel, success=True, ambiguous=False, reason=None, rotation=h.rotation,
+                   translation=h.translation, inliers=h.inliers, inlier_ratio=h.inlier_ratio,
+                   correspondences=h.correspondences, median_reproj_px=h.median_reproj_px,
+                   pixels=h.pixels, points_3d=h.points_3d)
+
+
+class HybridRelocalizingTracker:
+    """Fast tracking with synchronous or background RootSIFT acquisition and optional twin audits.
+
+    Owns the active fast tracker. Caller owns any appearance scorer; score_pose
+    always runs on the update thread, never the background worker's GL context.
+    """
+
+    def __init__(
+        self,
+        fast_tracker: PredictiveRigidTracker,
+        relocalizer: MultiViewRelocalizer,
+        verts: np.ndarray,
+        faces: np.ndarray,
+        *,
+        reloc_cooldown: int = 1,
+        seed_corners: int = 280,
+        max_prior_gap_frames: int = 6,
+        max_prior_age_s: float = 0.35,
+        twin_audit_interval: int = 0,
+        async_mode: bool = False,
+        async_submit_interval: int = 3,
+        async_max_age_frames: int = 16,
+        async_catchup_stride: int = 2,
+        appearance_scorer: Any | None = None,
+        replenish_tracks_below: int = 65,
+        replenish_min_inliers: int = 24,
+        replenish_max_reproj_px: float = 1.2,
+        replenish_max_consecutive: int = 4,
+    ):
+        self.fast = fast_tracker
+        self.relocalizer = relocalizer
+        self.verts = np.asarray(verts, dtype=np.float64)
+        self.faces = np.asarray(faces, dtype=np.int32)
+        self.reloc_cooldown = int(max(1, reloc_cooldown))
+        self.seed_corners = int(seed_corners)
+        self.replenish_tracks_below = int(replenish_tracks_below)
+        self.replenish_min_inliers = int(replenish_min_inliers)
+        self.replenish_max_reproj_px = float(replenish_max_reproj_px)
+        self.replenish_max_consecutive = int(replenish_max_consecutive)
+        self._replenish_without_anchor = 0
+        self.max_prior_gap_frames = int(max_prior_gap_frames)
+        self.max_prior_age_s = float(max_prior_age_s)
+        self._fast_accepts_time = 'timestamp_s' in inspect.signature(self.fast.update).parameters
+        self._last_reloc_iter = -999
+        self._last_pose: tuple[np.ndarray, np.ndarray] | None = None
+        self._last_frame_id: int | None = None
+        self._last_pose_step = 0
+        self._last_pose_frame_id: int | None = None
+        self._last_pose_time_s: float | None = None
+        self._lock_support = 0  # geometric support at acquisition, not the number of corners seeded
+        self._step_count = 0
+        self.twin_audit_interval = max(0, int(twin_audit_interval))
+        self._twin_tracks: list[_TwinTrack] = []
+        self._challenger: _TwinTrack | None = None
+        self._had_symmetry_competitor = False
+        self.appearance_scorer = (appearance_scorer if appearance_scorer is not None else
+                                  getattr(relocalizer, 'appearance_scorer', None))
+        self.async_mode = async_mode
+        self.async_submit_interval = max(1, int(async_submit_interval))
+        self.async_max_age_frames = max(0, int(async_max_age_frames))
+        self.async_catchup_stride = max(1, int(async_catchup_stride))
+        self._async_runner: AsyncRelocalizerRunner | None = None
+        self._last_submit: int | None = None
+        self._last_async_blackout: int | None = None
+        self._async_input = None   # source RGB + prior for the single outstanding check
+        ring_size = max(24, self.async_max_age_frames + 2)
+        self._frame_ring: deque[tuple[int, np.ndarray, np.ndarray, np.ndarray | None]] = deque(maxlen=ring_size)
+        self._timestamps = deque(maxlen=ring_size)
+        self._closed = False
+
+    def close(self):
+        if self._async_runner is not None:
+            self._async_runner.close()
+        self._frame_ring.clear()
+        self._timestamps.clear()
+        self._async_input = None
+        self._closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def _vote_twins(self, rel, frame_id, rgb, K):
+        hyps = rel.hypotheses[:2]
+        _score_candidates(hyps, rgb, K, self.appearance_scorer)
+        tracks = []
+        unmatched = list(self._twin_tracks)
+        # Match by pose, never by the changing rank of SIFT support.
+        for h in hyps:
+            pose = h.rotation, h.translation
+            distances = [_pose_diff(*pose, *t.pose) for t in unmatched]
+            eligible = [i for i, (a, d) in enumerate(distances) if a < math.radians(35.) and d < .15
+                        and frame_id - unmatched[i].last_frame_id <= max(self.async_max_age_frames, self.reloc_cooldown)]
+            track = (unmatched.pop(min(eligible, key=distances.__getitem__)) if eligible else
+                     _TwinTrack(pose, frame_id))
+            track.pose, track.last_frame_id, track.last_appearance_score = pose, frame_id, h.appearance_score
+            tracks.append(track)
+        self._twin_tracks = tracks
+        total = max(1, sum(h.inliers for h in hyps))
+        ranks = [h.inliers / total for h in hyps]
+        a, b = [h.appearance_score for h in hyps]
+        # Chroma/edge scores on nearly identical package faces can differ by
+        # only a few thousandths; require the same face to win repeatedly.
+        if a is not None and b is not None and abs(a-b) >= .002:
+            ranks[int(b > a)] += .20
+        win = int(ranks[1] > ranks[0])
+        for i, track in enumerate(tracks):
+            track.cumulative_votes += ranks[i]
+            track.consecutive_wins = track.consecutive_wins + 1 if i == win and abs(ranks[0]-ranks[1]) > .01 else 0
+        return _choose(rel, hyps[win]) if tracks[win].consecutive_wins >= 3 else rel
+
+    def _audit(self, rel, prior, rgb, K, frame_id):
+        """Compare current-image PnP support, not unrelated historical LK counts."""
+        incumbent = challenger = None
+        for h in sorted(rel.hypotheses, key=lambda x: -x.inliers):
+            a, d = _pose_diff(h.rotation, h.translation, *prior)
+            if d <= .15 and a >= math.radians(120.) and challenger is None:
+                challenger = h
+            if d <= .25 and a <= math.radians(50.) and incumbent is None:
+                incumbent = h
+        incumbent_support = incumbent.inliers if incumbent else self._lock_support
+        if challenger is not None and challenger.inliers >= max(24, int(1.35*incumbent_support)):
+            better = True
+            if self.appearance_scorer is not None and rgb is not None:
+                _score_candidates([challenger] + ([incumbent] if incumbent else []), rgb, K, self.appearance_scorer)
+                score = (incumbent.appearance_score if incumbent else
+                         float(self.appearance_scorer.score_pose(rgb, K, *prior)[0]))
+                better = (score is not None and score > -1. and challenger.appearance_score is not None
+                          and challenger.appearance_score > score)
+            if better:
+                pose = challenger.rotation, challenger.translation
+                prev = self._challenger
+                a, d = _pose_diff(*pose, *prev.pose) if prev else (math.inf, math.inf)
+                if a < math.radians(35.) and d < .15:
+                    self._challenger = None
+                    self._had_symmetry_competitor = True
+                    return _choose(rel, challenger)
+                self._challenger = _TwinTrack(pose, frame_id, consecutive_wins=1)
+                return None
+        self._challenger = None
+        return None
+
+    def _arbitrate(self, rel, prior, rgb, K, frame_id, *, lost):
+        if prior is not None:
+            reversal = self._audit(rel, prior, rgb, K, frame_id)
+            if reversal is not None:
+                self._twin_tracks.clear()
+                return reversal, True
+        else:
+            self._challenger = None
+        if lost and rel.ambiguous and len(rel.hypotheses) >= 2:
+            self._had_symmetry_competitor = True
+            # A fresh prior's ambiguity refers to prior-consistent clusters only.
+            # A conjugate cannot bypass the stricter repeated audit via this path.
+            if prior is None or all(a <= math.radians(50.) and d <= .25 for a, d in (
+                    _pose_diff(h.rotation, h.translation, *prior) for h in rel.hypotheses[:2])):
+                return self._vote_twins(rel, frame_id, rgb, K), False
+        self._twin_tracks.clear()
+        return rel, False
+
+    def _fresh_prior(self, frame_id, timestamp_s):
+        if self._last_pose_frame_id is not None:
+            gap = max(frame_id - self._last_pose_frame_id, self._step_count - self._last_pose_step)
+            age = None if timestamp_s is None or self._last_pose_time_s is None else timestamp_s - self._last_pose_time_s
+            if gap <= self.max_prior_gap_frames and (age is None or 0. <= age <= self.max_prior_age_s):
+                return self._last_pose
+        return None
+
+    def _remember_pose(self, R, t, frame_id, timestamp_s) -> None:
+        self._last_pose = R.copy(), t.copy()
+        self._last_pose_step = self._step_count
+        self._last_pose_frame_id = frame_id
+        self._last_pose_time_s = timestamp_s
+
+    def _seed_fast_from_pose(self, gray: np.ndarray, K: np.ndarray, rel: RelocalizationResult,
+                             frame_id: int, timestamp_s: float | None, tracker=None, *,
+                             exclude_mask: np.ndarray | None = None) -> int:
+        fast = self.fast if tracker is None else tracker
+        R, t = rel.rotation, rel.translation
+        pose = make_pose(R, t)
+        px, pt = seed_dense_surface_tracks(gray, K, pose, self.verts, self.faces,
+                                          max_corners=self.seed_corners, exclude_mask=exclude_mask)
+        if len(pt) < 20 and len(rel.points_3d) >= 10:
+            rel_px, rel_pt = rel.pixels, rel.points_3d
+            if exclude_mask is not None:
+                keep = _unmasked_pixels(rel_px, exclude_mask)
+                rel_px, rel_pt = rel_px[keep], rel_pt[keep]
+            px = np.concatenate([px, rel_px], axis=0)
+            pt = np.concatenate([pt, rel_pt], axis=0)
+        if hasattr(fast, 'seed_external_pose'):
+            fast.seed_external_pose(gray, px, pt, R, t, descriptor_inliers=int(rel.inliers),
+                                    frame_id=frame_id, timestamp_s=timestamp_s)
+            return len(pt)
+        # Compatibility with trackers predating the external-pose seeding API.
+        fast.previous_gray = gray.copy()
+        fast.previous_pixels = px.copy()
+        fast.previous_points = pt.copy()
+        fast.lost = False
+        fast.grace_age = 0
+        fast.search_failures = 0
+        fast.search_pixels = px.copy() if len(px) else None
+        fast._last_inliers = int(rel.inliers)
+        fast.motion.reset()
+        fast.motion.update(R, t, dt=1.0 / fast.fps_hint)
+        return int(len(pt))
+
+    def _replenish_surface_tracks(self, gray, K, result, exclude_mask):
+        stats = result.statistics
+        if stats.get('freshInliers', 0) >= 6:
+            self._replenish_without_anchor = 0
+        previous = self.fast.previous_pixels
+        median = stats.get('medianReprojectionErrorPixels')
+        scale = max(1.0, gray.shape[0] / 720.0)
+        if (self.replenish_tracks_below <= 0 or previous is None
+                or len(previous) >= self.replenish_tracks_below
+                or stats.get('inliers', 0) < self.replenish_min_inliers
+                or median is None or not math.isfinite(median) or median > self.replenish_max_reproj_px * scale
+                or self._replenish_without_anchor >= self.replenish_max_consecutive):
+            return
+        flow_cap = getattr(self.fast, 'flow_cap', None)
+        if flow_cap is None:  # Legacy fast trackers need not expose a flow budget.
+            return
+        pose = make_pose(result.rotation, result.translation)
+        px, pt = seed_dense_surface_tracks(gray, K, pose, self.verts, self.faces,
+                                          max_corners=self.seed_corners, exclude_mask=exclude_mask)
+        room = flow_cap - len(previous)
+        added = []
+        if room > 0 and len(px):
+            min_dist_sq = (10.0 * scale) ** 2
+            separated = np.all(np.sum((px[:, None] - previous[None, :]) ** 2, axis=2) >= min_dist_sq, axis=1)
+            # Greedily thin new corners too, without pruning or reordering any surviving anchors.
+            for i in range(len(px)):
+                if separated[i]:
+                    added.append(i)
+                    if len(added) >= room:
+                        break
+                    separated[i+1:] &= np.sum((px[i+1:] - px[i]) ** 2, axis=1) >= min_dist_sq
+        if added:
+            self.fast.previous_pixels = np.concatenate([previous, px[added]])
+            self.fast.previous_points = np.concatenate([self.fast.previous_points, pt[added]])
+            self.fast.search_pixels = self.fast.previous_pixels.copy()
+        self._replenish_without_anchor += 1
+        stats['replenishedTracks'] = len(added)
+
+    def _track_frame(self, tracker, gray, K, frame_id, timestamp_s, exclude_mask):
+        kw = {'timestamp_s': timestamp_s} if self._fast_accepts_time and timestamp_s is not None else {}
+        if exclude_mask is not None:
+            kw['exclude_mask'] = exclude_mask
+        return tracker.update(gray, K, frame_id, **kw)
+
+    def _catch_up(self, rel, source_id, frame_id):
+        t_catch = time.perf_counter()
+        # A uniform frame anywhere in the span invalidates the replay, even if the stride skips it.
+        if self._last_async_blackout is not None and source_id <= self._last_async_blackout:
+            return None
+        frames = [(*frame, ts) for frame, ts in zip(self._frame_ring, self._timestamps) if frame[0] >= source_id]
+        if len(frames) < 2 or frames[0][0] != source_id or frames[-1][0] != frame_id:
+            return None
+        tail = frames[1:]
+        stride = self.async_catchup_stride if len(tail) > 2 else 1
+        strides = (stride, 1) if stride > 1 and len(tail) <= 10 else (stride,)
+        hops_run = 0
+        for used_stride in strides:
+            schedule = tail[used_stride - 1::used_stride]
+            if not schedule or schedule[-1][0] != frame_id:
+                schedule.append(tail[-1])
+
+            # Start each attempt from the independently verified source; never change the live lock.
+            replay = copy(self.fast)
+            replay.motion = copy(self.fast.motion)
+            replay._last_timestamp_s = replay._last_timestamp_frame_id = None
+            _, gray, K, exclude_mask, ts = frames[0]
+            seeded = self._seed_fast_from_pose(gray, K, rel, source_id, ts, tracker=replay, exclude_mask=exclude_mask)
+            if seeded < 12:
+                return None
+            for fid, gray, K, exclude_mask, ts in schedule:
+                intermediate = fid != frame_id
+                if intermediate:
+                    # Skip only the periodic ORB refresh; poor flow can still trigger ORB.
+                    iteration, replay.iteration = replay.iteration, 1
+                result = self._track_frame(replay, gray, K, fid, ts, exclude_mask)
+                hops_run += 1
+                if intermediate:
+                    replay.iteration = iteration + 1
+                if (result.state != 'tracking' or result.rotation is None or result.translation is None
+                        or not np.isfinite(result.rotation).all() or not np.isfinite(result.translation).all()):
+                    break
+            else:
+                break  # Every hop, including the exact current frame, verified.
+        else:
+            return None
+        self.fast = replay
+        self._replenish_without_anchor = 0
+        self._lock_support = rel.inliers
+        self._remember_pose(result.rotation, result.translation, frame_id, ts)
+        result.statistics.update(poseSource='async_relocalized', asyncLagFrames=int(frame_id - source_id),
+                                 asyncCatchupHops=hops_run, asyncCatchupStride=used_stride,
+                                 asyncCatchupMs=round((time.perf_counter() - t_catch) * 1000.0, 2),
+                                 seededSurfaceTracks=seeded, relocMs=round(rel.elapsed_ms, 2))
+        self._twin_tracks.clear()
+        return result
+
+    def update(self, rgb: np.ndarray, K: np.ndarray, frame_id: int, *,
+               timestamp_s: float | None = None, exclude_mask: np.ndarray | None = None) -> TrackingResult:
+        if self._closed:
+            raise RuntimeError('Hybrid tracker is closed')
+        if self._last_frame_id is not None and frame_id <= self._last_frame_id:
+            return TrackingResult(frame_id, 'lost', 'out_of_order_frame', None, None,
+                                  {'poseSource': 'none', 'inliers': 0})
+        if exclude_mask is not None:
+            exclude_mask = np.asarray(exclude_mask)
+            if exclude_mask.shape != rgb.shape[:2]:
+                raise ValueError('exclude_mask must match the image height and width.')
+        self._last_frame_id = frame_id
+        rgb_image = rgb if rgb.ndim == 3 else None
+        gray = rgb if rgb_image is None else cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        K = np.asarray(K, dtype=np.float64).reshape(3, 3)
+        self._step_count += 1
+
+        # 1. If fast tracker has an active track (or is within private grace), try fast path first.
+        has_fast_state = (
+            self.fast.previous_gray is not None
+            and self.fast.previous_pixels is not None
+            and len(self.fast.previous_pixels) >= 12
+        )
+        fast_res: TrackingResult | None = None
+        tracked = False
+        if has_fast_state:
+            fast_res = self._track_frame(self.fast, gray, K, frame_id, timestamp_s, exclude_mask)
+            if fast_res.state == "tracking" and fast_res.rotation is not None and fast_res.translation is not None:
+                self._remember_pose(fast_res.rotation, fast_res.translation, frame_id, timestamp_s)
+                fast_res.statistics["poseSource"] = "tracked"
+                self._replenish_surface_tracks(gray, K, fast_res, exclude_mask)
+                tracked = True
+
+        elapsed = self._step_count - self._last_reloc_iter
+        check = (not tracked and elapsed >= self.reloc_cooldown) or (
+            tracked and self.twin_audit_interval > 0 and elapsed >= self.twin_audit_interval)
+        prior = self._fresh_prior(frame_id, timestamp_s)
+        if self.async_mode:
+            is_blackout = gray.size == 0 or cv2.meanStdDev(gray)[1].item() < 4.0
+            if is_blackout:
+                self._last_async_blackout = frame_id
+            self._frame_ring.append((frame_id, gray.copy(), K.copy(),
+                                     None if exclude_mask is None else exclude_mask.copy()))
+            self._timestamps.append(timestamp_s)
+            if self._async_runner is None:
+                self._async_runner = AsyncRelocalizerRunner(self.relocalizer)
+            runner = self._async_runner
+            ready = runner.poll(current_frame_id=frame_id, max_age_frames=self.async_max_age_frames)
+            if ready is not None:
+                source, rel = ready
+                source_rgb, source_prior = self._async_input
+                self._async_input = None
+                source_K = next((k for fid, _, k, _ in self._frame_ring if fid == source), None)
+                if source_K is not None and (not tracked or source_prior is not None):
+                    rel, reversal = self._arbitrate(rel, source_prior, source_rgb, source_K, source, lost=not tracked)
+                    if _accepted(rel) and (not tracked or reversal):
+                        current = self._catch_up(rel, source, frame_id)
+                        if current is not None:
+                            return current
+            interval_ok = self._last_submit is None or frame_id - self._last_submit >= self.async_submit_interval
+            if check and interval_ok and not is_blackout and runner.submit(frame_id, gray, K, prior, only_if_idle=True):
+                self._async_input = (rgb_image.copy() if self.appearance_scorer is not None and rgb_image is not None
+                                     else None, prior)
+                self._last_submit = frame_id
+                self._last_reloc_iter = self._step_count
+        elif check:
+            self._last_reloc_iter = self._step_count
+            kwargs = {}
+            if rgb_image is not None:
+                kwargs['rgb_image'] = rgb_image
+                if self.appearance_scorer is not None:
+                    kwargs['appearance_scorer'] = self.appearance_scorer
+            rel = self.relocalizer.relocalize(gray, K, prior_pose=prior, **kwargs)
+            rel, reversal = self._arbitrate(rel, prior, rgb_image, K, frame_id, lost=not tracked)
+            if _accepted(rel) and (not tracked or reversal):
+                seeded = self._seed_fast_from_pose(gray, K, rel, frame_id, timestamp_s, exclude_mask=exclude_mask)
+                self._replenish_without_anchor = 0
+                self._remember_pose(rel.rotation, rel.translation, frame_id, timestamp_s)
+                self._lock_support = rel.inliers
+                self._twin_tracks.clear()
+                stats = {
+                    "correspondences": int(rel.correspondences),
+                    "inliers": int(rel.inliers),
+                    "inlierRatio": float(rel.inlier_ratio),
+                    "medianReprojectionErrorPixels": rel.median_reproj_px,
+                    "poseSource": "relocalized",
+                    "relocAmbiguous": bool(rel.ambiguous),
+                    "relocHypotheses": len(rel.hypotheses),
+                    "relocMs": round(rel.elapsed_ms, 2),
+                    "seededSurfaceTracks": int(seeded),
+                    "trackingConfidence": "relocalized_pnp_verified",
+                }
+                return TrackingResult(frame_id, "tracking", None, rel.rotation.copy(), rel.translation.copy(), stats)
+
+        if tracked:
+            return fast_res
+        if self._twin_tracks:
+            return TrackingResult(frame_id, 'lost', 'resolving_symmetry_ambiguity', None, None,
+                                  {'poseSource': 'none', 'inliers': 0})
+        if fast_res is not None and not self.async_mode:
+            fast_res.statistics["poseSource"] = "none"
+            return fast_res
+        return TrackingResult(frame_id, "lost", "relocalization_failed", None, None,
+                              {"poseSource": "none", "inliers": 0})
