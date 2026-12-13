@@ -207,6 +207,18 @@ class TestGpuModelOverlay(unittest.TestCase):
 
 
 class TestInstantSurfaceTarget(unittest.TestCase):
+    def test_snapshot_mesh_projects_selected_height(self):
+        image = _texture(240, 320)
+        for shape in ('planar', 'cylinder'):
+            for fy in (315., 420., 525.):
+                K = np.array([[420., 0, 160.], [0, fy, 120.], [0, 0, 1.]])
+                with self.subTest(shape=shape, fy=fy), InstantSurfaceTarget.from_snapshot(
+                        image, K, (50, 32, 170, 192), shape=shape) as target:
+                    column = target.verts[np.isclose(target.verts[:, 0], 0)]
+                    ends = column[[column[:, 1].argmin(), column[:, 1].argmax()]]
+                    np.testing.assert_allclose(_project(ends, K, target.initial_pose),
+                                               [[110., 32.], [110., 192.]], atol=1e-8)
+
     def test_spatial_quota_preserves_tracking_under_half_face_occlusion(self):
         K = np.array([[800., 0, 320.], [0, 800., 240.], [0, 0, 1.]])
         x0, y0, x1, y1 = bbox = (120, 80, 520, 400)

@@ -99,7 +99,8 @@ def _surface_mesh(width, height, shape, K, bbox, t):
         x0, y0, x1, y1 = bbox
         u = ((projected[:, 0] - x0) / (x1 - x0)).reshape(13, 13)
         v = ((projected[:, 1] - y0) / (y1 - y0)).reshape(13, 13)
-    uvs = np.stack((u, v), axis=-1).reshape(-1, 2).astype(np.float32)
+    # Image rows increase downwards; the shared CAD renderer expects V-up UVs.
+    uvs = np.stack((u, 1 - v), axis=-1).reshape(-1, 2).astype(np.float32)
     faces = []
     for row in range(12):
         for col in range(12):
@@ -188,6 +189,7 @@ class InstantSurfaceTarget:
             raise ValueError('physical_width_m and fps_hint must be positive')
         depth = K[0, 0] * physical_width_m / (x1-x0)
         height_m = physical_width_m * (y1-y0) / (x1-x0)
+        height_m *= K[0, 0] / K[1, 1]
         t = np.array([((x0+x1)/2 - K[0, 2]) * depth / K[0, 0],
                       ((y0+y1)/2 - K[1, 2]) * depth / K[1, 1], depth])
         pose = np.eye(4, dtype=np.float64)
@@ -197,8 +199,8 @@ class InstantSurfaceTarget:
         obj.verts, obj.uvs, obj.faces = _surface_mesh(
             physical_width_m, height_m, shape, K, (x0, y0, x1, y1), t)
         obj.texture_rgb = rgb[y0:y1, x0:x1].copy()
-        obj.default_mount = SurfaceMount(np.zeros(3), np.array([-1., 0., 0.]),
-                                         np.array([0., 1., 0.]), np.array([0., 0., -1.]),
+        obj.default_mount = SurfaceMount(np.zeros(3), np.array([1., 0., 0.]),
+                                         np.array([0., -1., 0.]), np.array([0., 0., -1.]),
                                          cylinder_radius_m=(float(physical_width_m * .5)
                                                             if shape == 'cylinder' else None))
         obj.initial_pose = pose.copy()
