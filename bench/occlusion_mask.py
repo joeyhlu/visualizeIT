@@ -67,13 +67,58 @@ class OcclusionConfig:
 @dataclass
 class OcclusionResult:
     visibility_alpha: np.ndarray  # full size float32, zero outside CAD (and on suspect poses)
-    occluder_mask: np.ndarray     # bool, foreground covering the CAD
+    occluder_mask: np.ndarray     # full-frame bool; CAD estimator only observes inside cad_mask
     cad_mask: np.ndarray          # bool, amodal CAD silhouette
     visible_fraction: float
     occluded_fraction: float
     pose_suspect: bool
     elapsed_ms: float
     reason: str | None = None
+    contact_margin_px: int = 12  # native pixels; estimator supplies its actual tolerance
+
+    @property
+    def valid(self) -> bool:
+        return not self.pose_suspect and self.reason is None and bool(self.cad_mask.any())
+
+    def _extend_overhang(self, alpha: np.ndarray) -> None:
+        """Permit exterior pixels except near foreground contacts on the rim."""
+        # Use the same clean-confidence criterion as the reference updater.
+        # A binary mask alone misses diffuse uncertainty during attack/release.
+        if not self.occluded_fraction < .25:
+            return
+        cad = self.cad_mask.view(np.uint8)
+        x, y, w, h = cv2.boundingRect(cad)
+        margin = self.contact_margin_px
+        crop = np.s_[max(0, y-margin):y+h+margin, max(0, x-margin):x+w+margin]
+        cad = cad[crop]
+        vis = self.visibility_alpha[crop]
+        if not cv2.mean(vis, mask=cad)[0] > .75:
+            return
+        alpha[~self.cad_mask] = 1.
+        # Only grow foreground close to the silhouette, and only *outward*.
+        # A small gap at the edge is possible after mask resampling/feathering.
+        # Keep the measured soft visibility intact inside the CAD footprint.
+        if margin > 0 and self.occluder_mask[crop].any():
+            interior = cv2.erode(cad, None, iterations=max(1, margin // 2),
+                                 borderType=cv2.BORDER_CONSTANT, borderValue=0)
+            contacts = (cad - interior) & self.occluder_mask[crop].view(np.uint8)
+            if contacts.any():
+                guard = cv2.dilate(contacts, None, iterations=margin)
+                alpha[crop][(guard != 0) & (cad == 0)] = 0.
+
+    def overlay_visibility(self, *, raised: bool) -> np.ndarray:
+        """Allow rigid overhang only when the observed surface supports it.
+
+        Keep soft visibility on the measured surface. Positive foreground
+        evidence is authoritative even when it extends beyond that surface.
+        """
+        if not self.valid:
+            return np.zeros_like(self.visibility_alpha)
+        alpha = self.visibility_alpha.copy()
+        if raised:
+            self._extend_overhang(alpha)
+        alpha[self.occluder_mask] = 0.
+        return alpha
 
 
 _K7 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
@@ -81,13 +126,18 @@ _K5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
 _SEED_AREA = cv2.countNonZero(_K5)
 _LAB_BINS = np.arange(256, dtype=np.int32)
 _LAB_LEVELS = _LAB_BINS[:, None].astype(np.float32)
+# Prefix-sum endpoints for every possible twice-median (including half
+# codes). Six rows, one per channel, are selected for each calibration.
+_MID = np.arange(511, dtype=np.int32)[:, None]
+_MAD_LO = np.maximum(0, _MID//2 - _LAB_BINS)
+_MAD_HI = np.minimum(256, (_MID+1)//2 + _LAB_BINS + 1)
 _CHANNELS = np.arange(6)[:, None]
 _GAIN_MIN = np.array([.50, .55, .55], np.float32)
 _GAIN_MAX = np.array([2., 1.85, 1.85], np.float32)
 _SHIFT_CAP = np.array([50., 24., 24.], np.float32)
 
 
-def _calibrate_lab(live, cad, mask):
+def _calibrate_lab(live, cad, mask, diff, near):
     """Robust centered affine fit in encoded Lab; never scale the +128 chroma offset."""
     core = cv2.erode(mask, _K5, borderType=cv2.BORDER_CONSTANT, borderValue=0)
     if cv2.countNonZero(core) < 30:
@@ -95,12 +145,10 @@ def _calibrate_lab(live, cad, mask):
     n = max(1, int(.55 * cv2.countNonZero(core)))
     # Do not fit illumination to quantization noise. If the required inlier
     # majority already agrees within one code in every channel, use identity.
-    near = cv2.inRange(cv2.absdiff(live, cad), (0, 0, 0), (1, 1, 1))
     if cv2.countNonZero(core & near) >= n:
         return None
     idx = np.flatnonzero(core)
-    diff = cv2.subtract(live, cad, dtype=cv2.CV_32F)
-    rank = cv2.transform(cv2.multiply(diff, diff), _UNIT_SUM).ravel()[idx]
+    rank = cv2.transform(cv2.multiply(diff, diff, dtype=cv2.CV_32F), _UNIT_SUM).ravel()[idx]
     inliers = np.zeros_like(mask)
     inliers.ravel()[idx[np.argpartition(rank, n - 1)[:n]]] = 1
     # Exact median and MAD of all six uint8 channels. Each interval count is
@@ -113,11 +161,14 @@ def _calibrate_lab(live, cad, mask):
         return ((cdf <= (n-1)//2).sum(axis=1, dtype=np.int32) +
                 (cdf <= n//2).sum(axis=1, dtype=np.int32))
 
-    mid = twice_median(prefix[:, 1:])[:, None]
-    lo = np.maximum(0, mid//2 - _LAB_BINS)
-    hi = np.minimum(256, (mid+1)//2 + _LAB_BINS + 1)
-    mad = (twice_median(prefix[_CHANNELS, hi] - prefix[_CHANNELS, lo]) + (mid[:, 0] % 2)).astype(np.float32) * .5
-    centers = mid[:, 0].astype(np.float32) * .5
+    mid = twice_median(prefix[:, 1:])
+    lo, hi = _MAD_LO[mid], _MAD_HI[mid]
+    mad = (twice_median(prefix[_CHANNELS, hi] - prefix[_CHANNELS, lo]) + (mid % 2)).astype(np.float32) * .5
+    # Even when the initial near-match check fails, the robust fit can
+    # still be exactly identity. Keep the byte envelope path in that case.
+    if np.array_equal(mid[:3], mid[3:]) and np.array_equal(mad[:3], mad[3:]):
+        return None
+    centers = mid.astype(np.float32) * .5
     mc, ml = centers[:3], centers[3:]
     gain = np.clip(mad[3:] / np.maximum(mad[:3], 3.), _GAIN_MIN, _GAIN_MAX)
     gain[mad[:3] <= 2.5] = 1.
@@ -155,9 +206,9 @@ def _envelope_distance(live, ref, valid, kernel, squared_weights, lut=None):
     return np.sqrt(dist, out=dist)
 
 
-def _cad_evidence(live, cad, mask, cfg):
+def _cad_evidence(live, cad, mask, cfg, diff, near):
     """Foreground-only local Lab mismatch; gradient disagreement is supporting evidence."""
-    lut = _calibrate_lab(live, cad, mask)
+    lut = _calibrate_lab(live, cad, mask, diff, near)
     side = 2*cfg.envelope_radius + 1
     kernel = _K7 if side == 7 else cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (side, side))
     chroma = 1./cfg.chroma_thresh**2
@@ -263,13 +314,11 @@ _LAB_STEP = np.array([[.30, 1., 1.]], np.float32)
 _CROSS = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
 
 
-def _separated_foreground(live, cad, live_rgb, cad_rgb, mask, area, cfg):
+def _separated_foreground(live, cad, live_rgb, cad_rgb, mask, area, cfg, diff, exact):
     """Cheap certificate for a separated foreground; None means use the full solver."""
     # A majority of true CAD matches is required (same core as the illumination
     # fit). Never use a global color range to reject a foreground on a shifted
     # or poorly registered surface.
-    diff = cv2.absdiff(live, cad)
-    exact = cv2.inRange(diff, (0, 0, 0), (1, 1, 1))
     if cv2.countNonZero(exact & mask) < .55 * area:
         return None
     core = cv2.erode(mask, _K5, borderType=cv2.BORDER_CONSTANT, borderValue=0)
@@ -340,18 +389,30 @@ def _spatial_probability(raw, mask, area, cfg, live_lab, live_gray, cad_rgb):
     ltype = cv2.CV_16U if seeds.size < 65535 else cv2.CV_32S
     count, labels, stats, _ = cv2.connectedComponentsWithStats(seeds, connectivity=8, ltype=ltype)
     sizes = stats[:, cv2.CC_STAT_AREA]
-    touches = np.zeros(count, bool)
-    touches[labels[boundary != 0]] = True
-    touches[0] = False
-    entering = touches & (sizes >= max(12, int(.004 * area)))
-    interior = (~touches) & (sizes >= max(64, cfg.min_component_px, int(cfg.min_component_frac * area)))
-    interior[0] = False
-    local = (_bounded_probability(raw, mask, interior[labels].view(np.uint8), area, cfg)
-             if np.any(interior) else None)
-    if not np.any(entering):
-        return np.zeros_like(raw) if local is None else local
-    if not entering[1:].all():
-        seeds = entering[labels].view(np.uint8)
+    min_entering = max(12, int(.004 * area))
+    if count == 1:
+        return np.zeros_like(raw)
+    if count == 2 and cv2.countNonZero(seeds & boundary):
+        # The only component enters at the rim. No interior labels or
+        # per-label lookups are needed, and seeds is already its mask.
+        largest = sizes[1]
+        if largest < min_entering:
+            return np.zeros_like(raw)
+        local = None
+    else:
+        touches = np.zeros(count, bool)
+        touches[labels[boundary != 0]] = True
+        touches[0] = False
+        entering = touches & (sizes >= min_entering)
+        interior = (~touches) & (sizes >= max(64, cfg.min_component_px, int(cfg.min_component_frac * area)))
+        interior[0] = False
+        local = (_bounded_probability(raw, mask, interior[labels].view(np.uint8), area, cfg)
+                 if np.any(interior) else None)
+        if not np.any(entering):
+            return np.zeros_like(raw) if local is None else local
+        largest = sizes[entering].max()
+        if not entering[1:].all():
+            seeds = entering[labels].view(np.uint8)
     # Even a textured foreground has local color support next to its seed;
     # edge costs govern extrapolation, not directly measured mismatches.
     collar = cv2.dilate(seeds, _K7) & mask
@@ -360,7 +421,7 @@ def _spatial_probability(raw, mask, area, cfg, live_lab, live_gray, cad_rgb):
 
     def finish(confidence, support):
         # A two-pixel shoulder can erase nearly all of a narrow intrusion.
-        sigma = 1 if sizes[entering].max() < cfg.min_component_px else 2
+        sigma = 1 if largest < cfg.min_component_px else 2
         prob = _contour_confidence(confidence, support, mask, sigma)
         return prob if local is None else np.maximum(prob, local)
 
@@ -390,14 +451,19 @@ def _spatial_probability(raw, mask, area, cfg, live_lab, live_gray, cad_rgb):
         cost = cfg.geodesic_base_step + cfg.geodesic_w_lab * np.sqrt(cv2.transform(diff * diff, _LAB_STEP))
         cost += np.maximum(edge[left], edge[right]) + np.maximum(wall[left], wall[right])
         weights[..., k][left] = cost
-    # Most strong foregrounds are enclosed by a wall immediately outside
-    # the seed. Search a small collar first. Any path to an omitted node
-    # must pass its inner frontier; if reached, run the unrestricted search.
+    # For a few thousand extra nodes, building a second CSR graph and
+    # starting Dijkstra again can cost more than including them up front.
+    # On larger graphs try the collar first: any path to an omitted node
+    # must pass its inner frontier.
     collar &= zone
-    distance = _solve_geodesic(collar, seeds, weights, cfg.geodesic_max_dist)
-    frontier = collar & cv2.dilate(zone - collar, _CROSS)
-    if cv2.countNonZero(frontier & np.isfinite(distance).view(np.uint8)):
+    outside = zone - collar
+    if cv2.countNonZero(outside) <= 4096:
         distance = _solve_geodesic(zone, seeds, weights, cfg.geodesic_max_dist)
+    else:
+        distance = _solve_geodesic(collar, seeds, weights, cfg.geodesic_max_dist)
+        frontier = collar & cv2.dilate(outside, _CROSS)
+        if cv2.countNonZero(frontier & np.isfinite(distance).view(np.uint8)):
+            distance = _solve_geodesic(zone, seeds, weights, cfg.geodesic_max_dist)
     support = cv2.morphologyEx((distance <= cfg.geodesic_max_dist).view(np.uint8) | measured, cv2.MORPH_CLOSE, _K7) & mask
     confidence = np.clip(1. - (.35 / cfg.geodesic_max_dist) * distance, .65, 1.)
     confidence[measured != 0] = 1.
@@ -633,7 +699,9 @@ class ForegroundOccluderEstimator(_TexturedRenderer):
         live = cv2.cvtColor(live_rgb, cv2.COLOR_RGB2LAB)
         live_gray = cv2.cvtColor(live_rgb, cv2.COLOR_RGB2GRAY)
         cad = cv2.cvtColor(cad_rgb, cv2.COLOR_RGB2LAB)
-        prob = (_separated_foreground(live, cad, live_rgb, cad_rgb, mask, area, cfg)
+        diff = cv2.absdiff(live, cad)
+        near = cv2.inRange(diff, (0, 0, 0), (1, 1, 1))
+        prob = (_separated_foreground(live, cad, live_rgb, cad_rgb, mask, area, cfg, diff, near)
                 if cfg.geodesic_enabled else None)
         history = self._prev_pose is not None
         flat_contradiction = False
@@ -641,7 +709,7 @@ class ForegroundOccluderEstimator(_TexturedRenderer):
             ref, valid, old, warp_ok, mx, my = self._warp(Ks, pose, origin, depth, with_maps=True)
             valid &= mask != 0
         if prob is None:
-            raw = _cad_evidence(live, cad, mask, cfg)
+            raw = _cad_evidence(live, cad, mask, cfg, diff, near)
         if history and prob is None:
             temp = _envelope_distance(live, ref, valid.view(np.uint8), _K5, _TEMP_WEIGHTS)
             temp *= np.float32(1. / cfg.temporal_lab_thresh)
@@ -701,9 +769,13 @@ class ForegroundOccluderEstimator(_TexturedRenderer):
             expand(vis, alpha)
             alpha[output_roi] *= cad_mask[output_roi]
         expand(occ, occ_mask, binary=True)
+        # Envelope matching tolerance plus the two-sigma uncertainty of the
+        # feathered contour, converted from working pixels to camera pixels.
+        margin = int(np.ceil((cfg.envelope_radius + 2 * cfg.feather_sigma) / scale))
         return OcclusionResult(alpha, occ_mask, cad_mask, 1.-frac, frac, suspect,
                                1000.*(perf_counter()-start),
-                               'excessive_occlusion_or_pose_mismatch' if suspect else None)
+                               'excessive_occlusion_or_pose_mismatch' if suspect else None,
+                               contact_margin_px=margin)
 
 
 def apply_visibility_alpha(base_rgb: np.ndarray, overlay_rgb: np.ndarray,

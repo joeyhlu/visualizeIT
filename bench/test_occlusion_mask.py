@@ -9,7 +9,8 @@ import cv2
 import numpy as np
 
 from .cad_onboarding import _TexturedRenderer
-from .occlusion_mask import (ForegroundOccluderEstimator, OcclusionConfig,
+from .gpu_model_overlay import GpuModelOverlayCompositor, SurfaceMount
+from .occlusion_mask import (ForegroundOccluderEstimator, OcclusionConfig, OcclusionResult,
                              _spatial_probability, apply_visibility_alpha, evaluate_occlusion_masks)
 from .test_offline_evidence import box_mesh, rigid, rot_x, rot_y
 
@@ -28,6 +29,73 @@ def textured_box():
     shade = .80 + .17*np.cos(y*.11 - x*.07)
     tex = np.stack((65+40*ink, 145+55*ink, 170+55*ink), axis=-1)*shade[..., None]
     return verts, np.asarray(uv), np.arange(len(verts)).reshape(-1, 3), tex.astype(np.uint8)
+
+
+class RaisedVisibilityTests(unittest.TestCase):
+    def test_real_planar_estimate_preserves_rigid_overhang(self):
+        size = (320, 240)
+        K = np.array([[400., 0, 159.5], [0, 400., 119.5], [0, 0, 1.]])
+        pose = rigid(np.eye(3), [0., 0., .5])
+        verts = np.array([[-.08, -.06, 0], [.08, -.06, 0],
+                          [.08, .06, 0], [-.08, .06, 0]], np.float32)
+        faces = np.array([[0, 2, 1], [0, 3, 2]], np.int32)
+        uv = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], np.float32)
+        texture = np.full((96, 128, 3), (45, 110, 150), np.uint8)
+        texture[20:70, 35:85] = (130, 145, 70)
+        with _TexturedRenderer(verts, uv, faces, texture) as camera:
+            rgba = camera._render(K, pose[:3, :3], pose[:3, 3], size, size)
+            rgb = rgba[..., :3].copy()
+            rgb[rgba[..., 3] == 0] = (28, 35, 50)
+        with ForegroundOccluderEstimator(verts, uv, faces, texture) as estimator:
+            result = estimator.estimate(rgb, K, pose)
+        self.assertTrue(result.valid)
+        self.assertTrue(result.cad_mask[120, 160])
+        self.assertFalse(result.cad_mask[120, 80] or result.cad_mask[120, 240])
+        mount = SurfaceMount(np.zeros(3), *np.diag([-1., 1., -1.]), lift_m=.01)
+        with GpuModelOverlayCompositor(verts * 1.5, faces, mount=mount,
+                                       target_verts=verts, target_faces=faces) as compositor:
+            output, _ = compositor.composite(rgb, K, pose,
+                                              visibility_alpha=result.overlay_visibility(raised=True))
+        for x in (80, 240):
+            self.assertGreater(cv2.absdiff(output, rgb)[120, x].max(), 10)
+        # A single bad rim sample must not veto unrelated overhang.
+        left = np.flatnonzero(result.cad_mask[120])[0]
+        result.visibility_alpha[120, left] = 0.
+        result.occluder_mask[120, left] = True
+        visibility = result.overlay_visibility(raised=True)
+        self.assertEqual(visibility[120, left - 1], 0.)
+        self.assertEqual(visibility[120, 240], 1.)
+
+    def test_unknown_space_requires_clear_surface_and_rim(self):
+        cad = np.zeros((100, 100), bool)
+        cad[10:90, 10:90] = True
+        alpha = cad.astype(np.float32)
+        foreground = np.zeros_like(cad)
+        result = OcclusionResult(alpha, foreground, cad, 1., 0., False, 0.)
+        self.assertTrue(result.overlay_visibility(raised=True)[5, 40])
+        # A narrow foreground crossing the rim may continue beyond observation.
+        alpha[10:30, 35:45] = 0.
+        foreground[10:30, 35:45] = True
+        result.occluded_fraction = foreground.sum() / cad.sum()
+        blocked = result.overlay_visibility(raised=True)
+        self.assertFalse(blocked[5, 40])
+        self.assertTrue(blocked[5, 75])  # isolated contact must not crop the whole rim
+        self.assertTrue(blocked[95, 40])
+        self.assertTrue(blocked[60, 40])
+        # A clear perimeter alone cannot establish a reliable reference.
+        alpha[:] = cad
+        foreground[:] = False
+        foreground[20:80, 20:80] = True
+        alpha[foreground] = 0.
+        result.occluded_fraction = foreground.sum() / cad.sum()
+        blocked = result.overlay_visibility(raised=True)
+        self.assertFalse(blocked[~cad].any())
+        self.assertTrue(blocked[15, 40])
+        # Diffuse uncertainty may never cross the binary foreground threshold.
+        result.occluded_fraction = 0.
+        foreground[:] = False
+        alpha[cad] = .6
+        self.assertFalse(result.overlay_visibility(raised=True)[~cad].any())
 
 
 class ForegroundOcclusionTests(unittest.TestCase):
