@@ -51,6 +51,7 @@ summary{cursor:pointer;color:var(--muted);font-size:13px;padding:4px 0}summary:h
     </div>
   </div></section>
   <section class="controls"><h2><small>03</small>Controls</h2><div class="stack"><div class="pair"><button id="play" disabled>Play</button><button id="reset" disabled>Reset Tracker</button></div><button id="snapshot" disabled>Save Snapshot PNG</button><div class="row"><label class="line"><input type="checkbox" id="occ" checked> Occlusion Mask</label><label class="line"><input type="checkbox" id="split"> Split Compare</label></div>
+    <p class="hint" id="renderMode">Split compares unmasked left with masked right.</p>
     <p class="hint">Shortcuts: Space play/pause · R reset · O occlusion · S split</p>
     <p class="hint">Drag canvas to slide · Arrow keys nudge 2 mm (Shift: 10 mm) · Wheel scale · Shift+Wheel rotate</p>
   </div></section>
@@ -76,7 +77,7 @@ summary{cursor:pointer;color:var(--muted);font-size:13px;padding:4px 0}summary:h
     <div id="busyOverlay" class="busyOverlay" aria-hidden="true" hidden><span class="spinner"></span><strong id="busyMessage"></strong></div>
   </div>
   <div class="stageTools" id="boxTools" hidden><p>Drag a box over your object → then click Lock &amp; Track</p><div class="row"><button id="quickLock" class="primary" disabled>Lock &amp; Track Object</button><button id="redraw">Redraw</button><span class="hint" id="boxInfo">Minimum 32 × 32 px</span></div></div>
-  <dl class="meter"><div><dt>State</dt><dd id="state">WAITING</dd></div><div><dt>Live FPS</dt><dd id="fps">—</dd></div><div><dt>Track / Occl / GPU ms</dt><dd id="times">— / — / —</dd></div><div><dt>Occlusion</dt><dd id="fraction">—</dd></div><div><dt>Painted px</dt><dd id="painted">—</dd></div></dl>
+  <dl class="meter"><div><dt>State</dt><dd id="state">WAITING</dd></div><div><dt>Redraw / fresh pose Hz</dt><dd><span id="fps">—</span> / <span id="poseRate">—</span></dd></div><div><dt>Track / Occl / GPU ms</dt><dd id="times">— / — / —</dd></div><div><dt>Occlusion</dt><dd id="fraction">—</dd></div><div><dt>Painted px</dt><dd id="painted">—</dd></div></dl>
   <p id="notice" class="notice" role="status" aria-live="polite">Connecting to studio…</p>
 </section>
 </main>
@@ -91,9 +92,12 @@ let mode = 'model_3d', designSource = 'prompt', designFile = null, meshFile = nu
 let active = null, selecting = false, frozen = false, box = null, anchor = null;
 let lastAsset = null, lastTelemetry = null, facingMode = 'environment';
 let busy = false, playing = false, inFlight = false, epoch = 0, frameId = 0, lastDisplay = 0, frameRendered = false;
+let pendingComposite = null;
 const displayIntervals = [];
-let renderer, native = false, sample = null, filtered = null, drawTime = 0, nativeRAF = 0;
-let desiredRevision = -1, firstPoseRevision = -1, loadingMesh = false, refreshFrame = false, cameraOcc = false, otherOcc = true;
+let renderer, native = false, sample = null, nativeRAF = 0, capturedAt = 0;
+let cameraClock = null;
+const maxPoseAgeMs = 250, poseTimes = [];
+let desiredRevision = -1, loadingMesh = false, refreshFrame = false, otherOcc = true;
 const placementInputs = [...document.querySelectorAll('#placement input[type=range]')];
 let placementDue = null;
 let slide = null, wheelInput = null, wheelRemainder = 0;
@@ -110,15 +114,16 @@ function sync() {
   $('switchCam').disabled = $('stopCam').disabled = busy || !stream?.active;
   $('quickLock').disabled = $('lock').disabled = busy || !selecting || !box || !!anchor;
   $('reset').disabled = busy || !active; $('play').disabled = busy || (!active && !$('clips').value) || (active === 'instant' && !stream);
-  $('snapshot').disabled = !frameRendered;
   $('play').textContent = playing ? 'Pause' : !active && $('clips').value ? 'Play demo' : 'Play'; $('redraw').disabled = busy;
 }
 $('snapshot').onclick = () => {
   const link = document.createElement('a');
   if (native) {
+    const now=performance.now();
+    if (!nativeSnapshotReady(now)) return;
     const canvas = document.createElement('canvas'); canvas.width=video.videoWidth; canvas.height=video.videoHeight;
     const context=canvas.getContext('2d'); context.drawImage(video,0,0);
-    drawOverlay(performance.now()); // The default WebGL drawing buffer isn't preserved after presentation.
+    drawOverlay(now); // The default WebGL drawing buffer isn't preserved after presentation.
     context.drawImage(overlayCanvas,0,0); link.href=canvas.toDataURL('image/png');
   } else link.href = '/api/snapshot';
   link.download = 'visualizeit-snapshot.png';
@@ -182,7 +187,9 @@ function makeRenderer(canvas) {
       free(){gl.deleteVertexArray(vao); for(const b of buffers)gl.deleteBuffer(b);}};
   }
   return {revision:-1, install(data,img) {
-    mesh?.free(); shadow?.free(); gl.deleteTexture(texture); mesh=geometry(data,data.indices); shadow=null;
+    mesh?.free(); shadow?.free(); gl.deleteTexture(texture); mesh=shadow=texture=null;
+    if(!data.indices.length){this.revision=data.revision; this.draw(null,null); return;}
+    mesh=geometry(data,data.indices);
     if(data.shadow_quad)shadow=geometry(data.shadow_quad,data.shadow_quad.indices);
     texture=gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D,texture);
     if(img) gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,img);
@@ -192,8 +199,8 @@ function makeRenderer(canvas) {
     kind=data.mode==='decal_2d'?2:data.textured?1:0; this.revision=data.revision;
   }, draw(s,pose) {
     gl.viewport(0,0,canvas.width,canvas.height); gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
-    // Keep this target's installed buffers visible until its replacement is ready.
-    if (!mesh || !s || !pose || s.alpha_mult<=0 || this.revision<firstPoseRevision) return;
+    // A newer placement may have no supported mounts. Never redraw the old one.
+    if (!mesh || !s || !pose || s.alpha_mult<=0 || this.revision<desiredRevision) return;
     const k=s.K; gl.uniformMatrix4fv(u.pose,false,pose); gl.uniform4f(u.intr,k[0],k[4],k[2],k[5]); gl.uniform1f(u.skew,k[1]);
     gl.uniform2f(u.size,...s.image_size); gl.uniform1f(u.fade,s.alpha_mult);
     if(shadow){gl.depthMask(false); gl.uniform1i(u.kind,3); shadow.draw(); gl.depthMask(true);}
@@ -204,14 +211,37 @@ function makeRenderer(canvas) {
 }
 
 function syncLayers() {
-  const eligible=active==='instant' && stream && !$('occ').checked && !$('split').checked;
+  // Surface decals require the server's target-triangle projection and clipping.
+  const eligible=active==='instant' && stream && lastAsset?.mode==='model_3d' && !$('occ').checked && !$('split').checked;
   if (eligible && renderer===undefined) { try { renderer=makeRenderer(overlayCanvas); } catch { renderer=null; } }
   const next=!!(eligible && renderer);
+  $('renderMode').textContent=active==='cad' && !playing ? 'Mask and split changes apply when you resume the clip.' :
+    $('split').checked ? 'Split: unmasked left, masked right.' :
+    next ? 'Fast pose-only preview: no foreground mask or target depth.' :
+    stream && lastAsset?.mode==='decal_2d' ? 'Server rendering keeps the decal on the target surface.' :
+    stream && $('occ').checked ? 'Masked server rendering. Turn off the mask for fast pose-only preview (no mask or target depth).' :
+    'Split compares unmasked left with masked right.';
+  if(native && !next){
+    // Pose-only requests discard the server snapshot. Never expose an older
+    // composite while the first new server frame is still in flight.
+    frameRendered=false;
+    if(!selecting)ctx.clearRect(0,0,view.width,view.height);
+  }
+  $('snapshot').disabled=next ? !nativeSnapshotReady() :
+    busy || !frameRendered || (!playing && (placementDue!==null || refreshFrame));
   if(next===native)return;
-  native=next; sample=filtered=null; drawTime=lastDisplay=0; displayIntervals.length=0;
+  epoch++; native=next; sample=null; resetRates();
   video.hidden=overlayCanvas.hidden=!native; view.hidden=native || !(active || selecting); screenEl.classList.toggle('native',native);
   cancelAnimationFrame(nativeRAF);
   if(native) { renderer.draw(null,null); nativeRAF=requestAnimationFrame(presentNative); }
+}
+function nativeSnapshotReady(now=performance.now()) {
+  // A completed lost sample is valid. Placement can replace the mesh without retracking.
+  return native && renderer && sample && !busy && !refreshFrame && !loadingMesh &&
+    placementDue===null && pendingComposite?.token!==epoch &&
+    renderer.revision===desiredRevision && desiredRevision>=sample.revision &&
+    video.readyState>=2 && video.videoWidth && video.videoHeight &&
+    (playing ? now-sample.capturedAt<=maxPoseAgeMs : video.paused && sample.pausedAt===video.currentTime);
 }
 function fallback(reason) {
   renderer=null; syncLayers(); refreshFrame=true; notice(`${reason} Using server-rendered frames.`,true);
@@ -222,32 +252,32 @@ async function ensureMesh(revision) {
   desiredRevision=Math.max(desiredRevision,revision);
   if(!native || loadingMesh || renderer.revision>=desiredRevision)return;
   loadingMesh=true; const owner=renderer;
+  $('snapshot').disabled=true;
   try {
     const data=await api('asset/mesh_data'); let img=null;
+    if(data.mode!=='model_3d' && data.revision>=desiredRevision){
+      if(native && renderer===owner){lastAsset.mode=data.mode; syncLayers(); refreshFrame=true;}
+      return;
+    }
     if(data.textured){img=new Image(); img.src='data:image/png;base64,'+data.texture_png_b64; await img.decode();}
     if(native && renderer===owner && data.revision>=desiredRevision){owner.install(data,img); desiredRevision=data.revision;}
   } catch(e) { if(native && renderer===owner)fallback(e.message); }
   finally { loadingMesh=false; if(native && renderer.revision<desiredRevision)void ensureMesh(desiredRevision); }
 }
-function smoothPose(previous,goal,mix) {
-  if(!previous)return new Float32Array(goal);
-  for(let i=0;i<12;i++)previous[i]+=(goal[i]-previous[i])*mix;
-  // Gram-Schmidt on the interpolated rotation rows; translations are at indices 3, 7 and 11.
-  const p=previous, nx=Math.hypot(p[0],p[1],p[2]); if(nx<1e-5)return new Float32Array(goal);
-  for(let i=0;i<3;i++)p[i]/=nx;
-  const dot=p[0]*p[4]+p[1]*p[5]+p[2]*p[6]; for(let i=0;i<3;i++)p[i+4]-=dot*p[i];
-  const ny=Math.hypot(p[4],p[5],p[6]); if(ny<1e-5)return new Float32Array(goal);
-  for(let i=4;i<7;i++)p[i]/=ny;
-  p[8]=p[1]*p[6]-p[2]*p[5]; p[9]=p[2]*p[4]-p[0]*p[6]; p[10]=p[0]*p[5]-p[1]*p[4]; return p;
+function expirePose() {
+  sample=null; clearMeter(); showState('STALE');
+  if(native)renderer.draw(null,null);
 }
 function drawOverlay(now) {
   if(overlayCanvas.width!==video.videoWidth || overlayCanvas.height!==video.videoHeight){overlayCanvas.width=video.videoWidth; overlayCanvas.height=video.videoHeight;}
-  filtered=sample?.pose ? smoothPose(filtered,sample.pose,1-Math.exp(-Math.max(0,now-drawTime)/45)) : null;
-  drawTime=now; renderer.draw(sample,filtered);
+  if(playing && sample && now-sample.capturedAt>maxPoseAgeMs)return expirePose();
+  // The server already supplies its filtered render pose, including relocks.
+  renderer.draw(sample,sample?.pose);
 }
 function presentNative(now) {
   if(!native)return;
-  drawOverlay(now); if(playing)displayRate(now); nativeRAF=requestAnimationFrame(presentNative);
+  drawOverlay(now); $('snapshot').disabled=!nativeSnapshotReady(now);
+  if(playing && sample)displayRate(now); nativeRAF=requestAnimationFrame(presentNative);
 }
 async function action(label, fn) {
   if (busy) return; busy = true; $('busyMessage').textContent = label; sync(); notice(label);
@@ -294,6 +324,7 @@ function showPlacement() {
 function placementValues() { return Object.fromEntries(placementInputs.map(input=>[input.id,+input.value])); }
 $('copyDiag').onclick = async () => {
   const snapshot = {state:$('state').dataset.state || 'WAITING', fps:parseFloat($('fps').textContent) || null,
+    fresh_pose_hz:parseFloat($('poseRate').textContent) || null,
     telemetry:lastTelemetry, placement:placementValues(), asset:lastAsset, target_mode:active || 'none',
     viewport:{width:window.innerWidth, height:window.innerHeight, frame_width:native ? video.videoWidth : view.hidden ? null : view.width,
       frame_height:native ? video.videoHeight : view.hidden ? null : view.height}, renderer:native ? 'webgl2' : 'server'};
@@ -303,7 +334,10 @@ $('copyDiag').onclick = async () => {
 function queuePlacement() {
   showPlacement();
   // Sample the latest slider values once per window, even during a continuous drag.
-  if (placementDue === null) placementDue = performance.now() + 80;
+  if (placementDue === null) {
+    placementDue = performance.now() + 80;
+    if (native || !playing) syncLayers();
+  }
 }
 for (const input of placementInputs) input.oninput = queuePlacement;
 $('resetPlacement').onclick = () => { for (const input of placementInputs) input.value = input.defaultValue; queuePlacement(); };
@@ -327,33 +361,85 @@ function readData(file) {
   if (!file || file.size > 9*1024*1024-4096) throw Error('Choose a file smaller than 9 MiB.');
   return new Promise((resolve,reject) => { const r = new FileReader(); r.onerror = () => reject(Error('Could not read the file')); r.onload = () => resolve(r.result); r.readAsDataURL(file); });
 }
+async function requestDesign(path, body) {
+  try { return await api(path,body); }
+  catch (e) {
+    // A lost or unreadable response may hide a committed design change.
+    if (e instanceof TypeError || e instanceof SyntaxError) frameRendered=false;
+    throw e;
+  }
+}
 $('generate').onclick = () => action('Generating design…',async () => {
+  if (pendingComposite?.token===epoch) await pendingComposite.promise;
+  else if (inFlight && !native) epoch++; // Cancel a camera encode not yet submitted.
   const options = {mode,size_m:+$('size').value/1000,depth_m:+$('depth').value/1000};
   let result;
   if (designSource === 'mesh') {
     const color_rgb = $('meshTint').value.slice(1).match(/../g).map(channel => parseInt(channel,16));
-    result = await api('generate/mesh',{size_m:options.size_m,filename:meshFile.name,color_rgb,mesh_b64:(await readData(meshFile)).split(',')[1]});
+    result = await requestDesign('generate/mesh',{size_m:options.size_m,filename:meshFile.name,color_rgb,mesh_b64:(await readData(meshFile)).split(',')[1]});
   } else if (designSource === 'picture') {
-    result = await api('generate/image',{...options,remove_bg:$('removeBg').checked,image_b64:(await readData(designFile)).split(',')[1]});
+    result = await requestDesign('generate/image',{...options,remove_bg:$('removeBg').checked,image_b64:(await readData(designFile)).split(',')[1]});
   } else {
-    result = await api('generate/prompt',{...options,prompt:$('prompt').value,use_env_provider:!$('useProvider').disabled && $('useProvider').checked});
+    result = await requestDesign('generate/prompt',{...options,prompt:$('prompt').value,use_env_provider:!$('useProvider').disabled && $('useProvider').checked});
   }
-  showAsset(result);
+  const wasNative=native;
+  if (!wasNative && active) frameRendered=false;
+  showAsset(result); syncLayers();
+  if(wasNative!==native)refreshFrame=true;
   if (native) void ensureMesh(result.revision);
-  else if (active && !playing && result.frame) await display(result.frame,epoch);
+  else if (!wasNative && active && result.frame) await display(result.frame,epoch,false);
   notice(active ? 'Design applied to the active target.' : selecting ? 'Design ready. Lock your selection to see it.' : 'Design ready. Try a demo, webcam or photo in the viewport.');
 });
-function pause() {
+function pause(finishComposite=false) {
   if (active==='instant' && stream) video.pause();
-  playing = false; epoch++; lastDisplay = 0; displayIntervals.length = 0; $('fps').textContent = '—'; sync();
+  if(native){sample=null; renderer.draw(null,null);}
+  // The server snapshot may already have advanced. Wait for its matching paint.
+  if (finishComposite && !native && pendingComposite?.token===epoch) frameRendered=false;
+  else epoch++;
+  playing = false; resetRates(); sync();
 }
-function stopCamera() { if(stream){stream.getTracks().forEach(t=>t.stop()); cameraOcc=$('occ').checked; $('occ').checked=otherOcc;}
+// Keep just the newest presentation while tracking is busy. The media playback
+// clock can keep advancing even when a camera stops delivering frames.
+function watchCamera() {
+  const clock=cameraClock={at:performance.now(), pending:true, callback:null};
+  function presented(now) {
+    if (clock!==cameraClock) return;
+    clock.at=now; clock.pending=true;
+    clock.callback=video.requestVideoFrameCallback(presented);
+  }
+  if (video.requestVideoFrameCallback) clock.callback=video.requestVideoFrameCallback(presented);
+  // Keep observing presentations and expiring old measurements even while tick awaits a reply.
+  function monitor() {
+    if (clock!==cameraClock) return;
+    if (clock.callback===null) {
+      const frame=video.getVideoPlaybackQuality?.().totalVideoFrames || video.currentTime;
+      if (frame!==clock.frame) {
+        clock.frame=frame; clock.at=performance.now(); clock.pending=true;
+      }
+    }
+    if (!native && lastTelemetry && cameraStalled()) expirePose();
+    clock.raf=requestAnimationFrame(monitor);
+  }
+  monitor();
+}
+function cameraStalled() {
+  return playing && cameraClock && performance.now()-(native ? cameraClock.at : cameraClock.pairedAt)>maxPoseAgeMs;
+}
+function stopCamera() {
+  if (cameraClock) cancelAnimationFrame(cameraClock.raf);
+  if (cameraClock?.callback!=null) video.cancelVideoFrameCallback?.(cameraClock.callback);
+  cameraClock=null;
+  if(stream){stream.getTracks().forEach(t=>t.stop()); $('occ').checked=otherOcc;}
   video.srcObject=null; stream=null; }
 function showState(state='WAITING', source='none', age=null) {
   const badge=$('state'); badge.dataset.state=state; badge.dataset.source=source;
   badge.textContent=source==='coasting' && Number.isInteger(age) ? `${state} (+${age}f)` : state;
 }
-function clearMeter() { lastTelemetry = null; showState(); for (const id of ['times','fraction','painted','fps']) $(id).textContent = '—'; }
+function resetRates() {
+  lastDisplay=0; displayIntervals.length=poseTimes.length=0;
+  $('fps').textContent=$('poseRate').textContent='—';
+}
+function clearMeter() { lastTelemetry = null; showState(); resetRates(); for (const id of ['times','fraction','painted']) $(id).textContent = '—'; }
 function clearTarget() {
   pause(); stopCamera(); active = stillImage = box = anchor = null; selecting = frozen = false; frameRendered = false;
   refreshFrame=false;
@@ -375,18 +461,21 @@ function showCanvas(w,h) {
   if (view.width !== w || view.height !== h) { view.width=w; view.height=h; }
   view.hidden = false; $('empty').hidden = true;
 }
-async function display(data, token) {
-  if (token !== epoch) return;
+async function display(data, token, advance=true) {
+  if (token !== epoch || native) return;
   const img = new Image(), url = data.blob ? URL.createObjectURL(data.blob) : null;
   try {
     img.src = url || 'data:image/jpeg;base64,' + data.frame_jpeg_b64; await img.decode();
-    if (token !== epoch) return;
+    if (token !== epoch || native) return;
     showCanvas(img.width,img.height); ctx.drawImage(img,0,0);
   } finally { if (url) URL.revokeObjectURL(url); } // canvas owns its painted pixels
-  displayRate(performance.now(),data.telemetry.total_ms); updateMeter(data.telemetry);
+  // Repainting a design or placement does not change the source frame's age.
+  if (advance && cameraClock) cameraClock.pairedAt=cameraClock.sourceAt;
+  if (advance) displayRate(performance.now());
+  updateMeter(data.telemetry,advance);
   frameRendered = true; sync();
 }
-function displayRate(now, totalMs=0) {
+function displayRate(now) {
   if (playing) {
     if (lastDisplay) {
       const interval = now - lastDisplay;
@@ -396,15 +485,17 @@ function displayRate(now, totalMs=0) {
         const average = displayIntervals.reduce((sum,value) => sum + value, 0) / displayIntervals.length;
         $('fps').textContent = (1000 / average).toFixed(1);
       }
-    } else if (totalMs > 0) {
-      $('fps').textContent = (1000 / totalMs).toFixed(1);
     }
     lastDisplay = now;
-  } else if (totalMs > 0) {
-    $('fps').textContent = (1000 / totalMs).toFixed(1);
   }
 }
-function updateMeter(t) {
+function updateMeter(t, advance=true) {
+  if (cameraStalled()) return expirePose();
+  if(advance && playing && t.tracking_source==='measured') {
+    const now=performance.now();
+    poseTimes.push(now); if(poseTimes.length>9)poseTimes.shift();
+    if(now>poseTimes[0])$('poseRate').textContent=(1000*(poseTimes.length-1)/(now-poseTimes[0])).toFixed(1);
+  } else if (advance || !playing) { poseTimes.length=0; $('poseRate').textContent=playing?'0':'—'; }
   lastTelemetry=t;
   showState(t.display_state,t.tracking_source,t.pose_age);
   $('times').textContent=[t.track_ms,t.occlusion_ms,t.composite_ms].map(v=>Number.isFinite(v) ? v.toFixed(1) : '—').join(' / ');
@@ -413,7 +504,7 @@ function updateMeter(t) {
   $('frameNo').textContent = t.n_frames ? `Frame ${t.frame_index+1} / ${t.n_frames}` : `Camera frame ${t.frame_index}`;
 }
 $('loadCad').onclick = () => action('Loading 3D target… This may take a few seconds the first time.',async () => {
-  clearTarget(); const data = await api('session/cad',{alias:$('clips').value,enable_occlusion:$('occ').checked,async_mode:$('asyncReloc').checked});
+  clearTarget(); const data = await api('session/cad',{alias:$('clips').value,enable_occlusion:$('occ').checked,compare_split:$('split').checked,async_mode:$('asyncReloc').checked});
   await display(data,epoch); active = 'cad'; playing = true; notice('Playing cached clip.');
 });
 function capture() {
@@ -423,6 +514,8 @@ function capture() {
   // Lock and all later observations must have identical dimensions, even across a split-mode switch.
   const scale = Math.min(1,(stillImage?960:480)/w,720/h), width = Math.max(1,Math.round(w*scale)), height = Math.max(1,Math.round(h*scale));
   if (source.width !== width || source.height !== height) { source.width = width; source.height = height; }
+  if (cameraClock) { cameraClock.pending=false; cameraClock.sourceAt=cameraClock.at; }
+  capturedAt=Math.max(performance.now(),capturedAt+0.001);
   src.drawImage(img,0,0,width,height);
 }
 function paintSelection() {
@@ -430,7 +523,9 @@ function paintSelection() {
   if (box) { const [x,y,r,b] = box; ctx.fillStyle = '#bbeb9b24'; ctx.fillRect(x,y,r-x,b-y); ctx.strokeStyle = '#bbeb9b'; ctx.lineWidth = 3; ctx.strokeRect(x,y,r-x,b-y); }
 }
 function beginSelection() {
-  capture(); selecting=true; frozen=!!stillImage; box=anchor=null; active=null;
+  capture(); epoch++; frameRendered=false;
+  playing=refreshFrame=false; clearMeter();
+  selecting=true; frozen=!!stillImage; box=anchor=null; active=null;
   view.classList.add('selecting'); $('frameNo').textContent='Target selection';
   $('boxInfo').textContent='Minimum 32 × 32 px'; paintSelection(); sync(); notice('Choose a textured part of the object. The frame freezes as you draw.');
 }
@@ -438,8 +533,8 @@ async function openCamera(constraints) {
   clearTarget();
   if (!navigator.mediaDevices?.getUserMedia) throw Error('Camera access requires localhost or HTTPS. You can upload a frame instead.');
   stream = await navigator.mediaDevices.getUserMedia({video:{width:{ideal:960},height:{ideal:540},frameRate:{ideal:60},...constraints},audio:false});
-  otherOcc=$('occ').checked; $('occ').checked=cameraOcc; // Live defaults to native video; mask opts back into server rendering.
-  try { video.srcObject=stream; await video.play(); beginSelection(); } catch (e) { clearTarget(); throw e; }
+  otherOcc=$('occ').checked; $('occ').checked=true;
+  try { video.srcObject=stream; watchCamera(); await video.play(); beginSelection(); } catch (e) { clearTarget(); throw e; }
 }
 $('startCam').onclick = () => action('Waiting for camera permission…', () => openCamera({facingMode:{ideal:facingMode}}));
 $('stopCam').onclick = () => { clearTarget(); notice('Camera stopped.'); };
@@ -466,7 +561,7 @@ function endSlide() { slide=null; screenEl.classList.remove('dragging'); }
 function moveSlide(e) {
   const u=$('offset_u_mm'), v=$('offset_v_mm'), oldU=u.value, oldV=v.value;
   u.value=clampRange(u,slide.u+(e.clientX-slide.x)*slide.mmPerPx);
-  v.value=clampRange(v,slide.v+(e.clientY-slide.y)*slide.mmPerPx);
+  v.value=clampRange(v,slide.v-(e.clientY-slide.y)*slide.mmPerPx);
   if (u.value!==oldU || v.value!==oldV) queuePlacement();
 }
 screenEl.onpointerdown = e => {
@@ -509,16 +604,25 @@ screenEl.addEventListener('wheel', e => {
 $('redraw').onclick = () => beginSelection();
 const jpeg = () => source.toDataURL('image/jpeg',.9).split(',')[1];
 $('quickLock').onclick = $('lock').onclick = () => action('Building instant target…',async () => {
-  const data=await api('session/instant',{image_b64:jpeg(),bbox_xyxy:box,shape:$('shape').value,physical_width_m:+$('physical').value/100,fov_deg:60});
+  const data=await api('session/instant',{image_b64:jpeg(),bbox_xyxy:box,shape:$('shape').value,physical_width_m:+$('physical').value/100,fov_deg:60,
+    timestamp_s:stream?capturedAt/1000:undefined,enable_occlusion:$('occ').checked,compare_split:$('split').checked});
+  if (stream && video.paused) await video.play();
   selecting=false; view.classList.remove('selecting'); frameId=0;
   active='instant'; await display(data,epoch); playing=!!stream; notice(playing ? 'Tracking camera frames.' : 'Tracking the uploaded frame.');
 });
-$('play').onclick = () => { if (!active) { startDemo(); return; } if (playing) pause(); else { if(stream)void video.play(); playing=true; lastDisplay=0; displayIntervals.length=0; sync(); } notice(playing ? 'Playing.' : 'Paused.'); };
-$('occ').onchange=$('split').onchange=()=>{if(active==='instant' && stream){epoch++; refreshFrame=true; sync();}};
+$('play').onclick = () => { if (!active) { startDemo(); return; } if (playing) { pause(true); if(native)refreshFrame=true; } else { if(stream)void video.play(); playing=true; lastDisplay=0; displayIntervals.length=0; sync(); } notice(playing ? 'Playing.' : 'Paused.'); };
+$('occ').onchange=$('split').onchange=()=>{if(active==='instant'){epoch++; refreshFrame=true;} sync();};
 $('reset').onclick = () => action('Resetting tracker…',async () => {
-  const resume=playing; pause(); await api('session/reset',{}); clearMeter(); frameId=0;
-  if (active==='instant' && stillImage) await displayLiveFrame(epoch);
-  sample=filtered=null; if(resume && stream)await video.play(); playing=resume; refreshFrame=!!stream; notice('Tracker reset.');
+  const resume=playing;
+  if (!native) { frameRendered=false; ctx.clearRect(0,0,view.width,view.height); $('frameNo').textContent='—'; }
+  pause(); clearMeter(); const token=epoch;
+  await api('session/reset',{}); frameId=0;
+  if (active==='cad') await stepCad(token);
+  else if (active==='instant' && stillImage) {
+    refreshFrame=false;
+    await displayLiveFrame(epoch);
+  }
+  sample=null; if(resume && stream)await video.play(); playing=resume; refreshFrame ||= !!stream; notice('Tracker reset.');
 });
 const shortcutControls = {' ':'play', r:'reset', o:'occ', s:'split'};
 const nudges = {ArrowLeft:['offset_u_mm',-1], ArrowRight:['offset_u_mm',1], ArrowUp:['offset_v_mm',1], ArrowDown:['offset_v_mm',-1]};
@@ -536,41 +640,65 @@ document.addEventListener('keydown', e => {
   e.preventDefault();
   if (!e.repeat) control.click();
 });
-function flags() { return {enable_occlusion:$('occ').checked,compare_split:$('split').checked,draw_hud:false}; }
+function flags() { return {enable_occlusion:$('occ').checked || $('split').checked,compare_split:$('split').checked,draw_hud:false}; }
+// Keep the request and its decode together: Generate must wait for both.
+async function trackComposite(token, promise) {
+  const pending=pendingComposite={token,promise};
+  if (!native && !playing) { frameRendered=false; syncLayers(); }
+  try { await promise; }
+  catch (e) { if (token===epoch && !native) frameRendered=false; throw e; }
+  finally { if (pendingComposite===pending) pendingComposite=null; }
+}
+function stepComposite(token, path, type, body) {
+  return trackComposite(token,fetchJpeg(path,type,body).then(data=>display(data,token)));
+}
+async function applyPlacement(token) {
+  const result=await api('session/placement',placementValues());
+  if (token!==epoch) return;
+  if (native) void ensureMesh(result.revision);
+  else if (active && result.frame) await display(result.frame,token,false);
+}
+function stepCad(token) {
+  return stepComposite(token,'step_clip_bin','application/json',JSON.stringify(flags()));
+}
 async function displayLiveFrame(token) {
-  const poseOnly=native;
+  const poseOnly=native, captureTime=capturedAt, presentedAt=cameraClock?.at ?? capturedAt;
+  const pausedAt=poseOnly && !playing && video.paused ? video.currentTime : null;
   const blob = await new Promise((resolve,reject) => source.toBlob(
     b => b ? resolve(b) : reject(Error('Could not encode camera frame')), 'image/jpeg', poseOnly ? 0.72 : 0.84));
   if (token !== epoch) return; // target may have changed during asynchronous encoding
   const id=++frameId, query = new URLSearchParams({frame_id:id, fov_deg:60});
+  if(stream)query.set('timestamp_s',captureTime/1000);
   if(poseOnly){
     const res=await fetch('/api/session/track_pose_bin?'+query,{method:'POST',headers:{'Content-Type':'image/jpeg'},body:blob});
     const data=await res.json(); if(token!==epoch || !native)return;
     if(!res.ok)throw Error(data.error || `HTTP ${res.status}`);
-    if(!sample)firstPoseRevision=data.revision;
-    sample=data; updateMeter({...data,frame_index:id}); void ensureMesh(data.revision);
+    if(pausedAt!==null){
+      if(playing || !video.paused || video.currentTime!==pausedAt)return;
+    } else if(!playing || performance.now()-presentedAt>maxPoseAgeMs)return expirePose();
+    sample={...data,capturedAt:presentedAt,pausedAt,pose:data.pose?new Float32Array(data.pose):null};
+    updateMeter({...data,frame_index:id}); void ensureMesh(data.revision);
   } else {
     for (const [k,v] of Object.entries(flags())) query.set(k,v);
-    await display(await fetchJpeg('step_frame_bin?' + query, 'image/jpeg', blob), token);
+    await stepComposite(token,'step_frame_bin?' + query,'image/jpeg',blob);
   }
 }
 async function tick() {
   // Capture on demand, after the previous decode & paint. Never enqueue stale video frames.
   const token=epoch;
   try {
-    if (selecting && !frozen && !busy) { capture(); paintSelection(); }
+    const fresh=!stream || cameraClock.pending;
+    if (selecting && !frozen && !busy && fresh) { capture(); paintSelection(); }
     if (!busy && placementDue!==null && performance.now()>=placementDue) {
       placementDue=null;
-      const result=await api('session/placement',placementValues());
-      if (native) void ensureMesh(result.revision);
-      else if (active && !playing && !busy && result.frame) await display(result.frame,token);
+      await trackComposite(token,applyPlacement(token));
     }
-    if (token===epoch && active && (playing || refreshFrame) && !busy && !inFlight && !document.hidden) {
+    if (token===epoch && active && ((playing && fresh) || refreshFrame) && !busy && !inFlight && !document.hidden) {
       inFlight=true; refreshFrame=false;
-      if (active==='cad') await display(await fetchJpeg('step_clip_bin', 'application/json', JSON.stringify(flags())),token);
+      if (active==='cad') await stepCad(token);
       else { capture(); await displayLiveFrame(token); }
     }
-  } catch (e) { if (token===epoch) { pause(); notice(e.message,true); } }
+  } catch (e) { if (token===epoch) { if(native)expirePose(); pause(); notice(e.message,true); } }
   finally { inFlight=false; requestAnimationFrame(tick); }
 }
 window.addEventListener('pagehide',() => { pause(); stopCamera(); });

@@ -25,6 +25,7 @@ from .design_generator import GeneratedAsset, asset_from_image, asset_from_mesh_
 from .gpu_model_overlay import (GpuModelOverlayCompositor, SurfaceMount, _apply_mount_geometry,
                                 _arc_triangles, _mount_transform, _shadow_patch)
 from .live_pipeline import LiveARSession, PlacementConfig, _quad_asset, estimate_pinhole_K
+from .occlusion_mask import OcclusionResult
 
 
 DEFAULT_CACHE = Path('.cache/hd-showcase')
@@ -251,6 +252,10 @@ def _index_corners(corners):
 
 
 def _mounted_mesh(asset, mounts, revision, texture_png):
+    mounts = [mount for mount in mounts if mount.supported]
+    if not mounts:
+        return dict(mode=asset.mode, revision=revision, positions=[], normals=[], indices=[],
+                    textured=False, texture_png_b64=None, uvs=None, colors=None, shadow_quad=None)
     model = asset.mode == 'model_3d'
     if model:
         verts, faces, normals, uv, colors = asset._mesh_attributes()
@@ -303,42 +308,48 @@ def _mounted_mesh(asset, mounts, revision, texture_png):
                                  indices=np.concatenate(shadow_indices).tolist()) if model else None)
 
 
-class _CaptureMask:
-    """Keep the observed visibility mask; repainting must not step the temporal occluder."""
-
-    def __init__(self, compositor):
-        self.compositor = compositor
-        self.visibility = None
-
-    def composite(self, *args, visibility_alpha=None, **kwargs):
-        if visibility_alpha is not None:  # Split compare also makes an unmasked pass.
-            self.visibility = visibility_alpha
-        return self.compositor.composite(*args, visibility_alpha=visibility_alpha, **kwargs)
-
-
 @dataclass
 class _StillFrame:
     rgb: np.ndarray
     K: np.ndarray
     pose: np.ndarray | None
     alpha: float
-    visibility: np.ndarray | None
+    occlusion_result: OcclusionResult | None
     split: bool
     hud: bool
 
-    def repaint(self, compositor):
+    def repaint(self, compositor, *, raised):
+        # Reuse the observation, not the previous asset's mask. A rejected pose
+        # suppresses both sides of a split, including its otherwise unmasked side.
+        estimate = self.occlusion_result
+        renderable = (self.pose is not None and self.alpha > 1e-3
+                      and (estimate is None or estimate.valid))
+        visibility = estimate.overlay_visibility(raised=raised) if renderable and estimate is not None else None
+
         def layer(mask):
-            if self.pose is None or self.alpha <= 1e-3:
+            if not renderable:
                 return self.rgb.copy(), 0
             return compositor.composite(self.rgb, self.K, self.pose, alpha_mult=self.alpha, visibility_alpha=mask)
 
-        rgb, painted = layer(self.visibility)
+        rgb, painted = layer(visibility)
         if self.split:
             mid = rgb.shape[1] // 2
-            if self.visibility is not None:
+            if visibility is not None:
                 rgb[:, :mid] = layer(None)[0][:, :mid]
             rgb[:, max(0, mid - 1):mid + 2] = (247, 241, 224)
         return rgb, painted
+
+
+def _validate_capture_time(timestamp_s, previous=None):
+    if timestamp_s is None:
+        return
+    if (type(timestamp_s) not in (int, float) or not 0 <= timestamp_s < math.inf
+            or (previous is not None and timestamp_s <= previous)):
+        raise ValueError('timestamp_s must be a finite, nonnegative, increasing capture time')
+    try:
+        float(timestamp_s)
+    except OverflowError as exc:
+        raise ValueError('timestamp_s is out of range') from exc
 
 
 class StudioEngine:
@@ -357,6 +368,7 @@ class StudioEngine:
         self._prefetcher = _FramePrefetcher()
         self._index = -1
         self._reference = None
+        self._capture_time = None
         self._latest_frame = None
         self._tasks = queue.Queue()
         self._gate = threading.Lock()
@@ -474,15 +486,12 @@ class StudioEngine:
         return self._asset_response()
 
     def _render(self, rgb, K, frame_id, index, **options):
-        # Capture the actual mask used by step (including when occlusion is off).
-        # Only the GL worker can see this adapter; leave the owned compositor intact.
-        capture = _CaptureMask(self._session.compositor)
-        self._session.compositor = capture
-        try:
-            result = self._session.step(rgb, K, frame_id, **options)
-        finally:
-            self._session.compositor = capture.compositor
-        self._still = _StillFrame(rgb, K, result.render_pose, result.alpha, capture.visibility,
+        if options.get('compare_split'):
+            options['enable_occlusion'] = True
+        result = self._session.step(rgb, K, frame_id, **options)
+        if self._mode == 'instant' and options.get('timestamp_s') is not None:
+            self._capture_time = options['timestamp_s']
+        self._still = _StillFrame(rgb, K, result.render_pose, result.alpha, getattr(result, 'occlusion_result', None),
                                   options.get('compare_split', False), options.get('draw_hud', False))
         t = {k: getattr(result, k) for k in ('display_state', 'measured_state', 'total_ms', 'track_ms',
                                              'occlusion_ms', 'composite_ms', 'occluded_fraction', 'painted_pixels')}
@@ -522,7 +531,8 @@ class StudioEngine:
         reply['revision'] = self._revision
         if self._still is not None:
             start = perf_counter()
-            rgb, painted = self._still.repaint(self._session.compositor)
+            rgb, painted = self._still.repaint(
+                self._session.compositor, raised=getattr(self._session, 'allow_model_overhang', False))
             ms = (perf_counter() - start) * 1000
             t = dict(self._latest_frame.metrics, painted_pixels=painted, track_ms=0., occlusion_ms=0., composite_ms=ms)
             if self._still.hud:
@@ -533,7 +543,8 @@ class StudioEngine:
         return reply
 
     @_on_gl_thread
-    def start_cad_clip(self, alias: str, *, enable_occlusion=True, async_mode=False, work_height=720) -> dict:
+    def start_cad_clip(self, alias: str, *, enable_occlusion=True, async_mode=False, work_height=720,
+                       compare_split=False) -> dict:
         if alias not in self._clips:
             raise ValueError('Unknown or unavailable CAD clip')
         if type(work_height) is not int or work_height < 1:
@@ -549,14 +560,16 @@ class StudioEngine:
                                                   placement=self._placement, fps_hint=fps, async_mode=async_mode,
                                                   enable_occlusion=enable_occlusion)
             self._clip, self._work_height, self._mode, self._fps = clip, work_height, 'cad', fps
-            return self._next_clip(enable_occlusion, False, False).as_json()
+            return self._next_clip(enable_occlusion, compare_split, False).as_json()
         except Exception:
             self._drop_session()
             raise
 
     @_on_gl_thread
     def start_instant_target(self, image_bytes: bytes, bbox_xyxy: list[int], *, shape='planar',
-                             physical_width_m=.14, fov_deg=60.) -> dict:
+                             physical_width_m=.14, fov_deg=60., timestamp_s=None,
+                             enable_occlusion=True, compare_split=False) -> dict:
+        _validate_capture_time(timestamp_s)
         rgb = _decode(image_bytes)
         K = estimate_pinhole_K(rgb.shape[1], rgb.shape[0], fov_deg)
         self._drop_session()
@@ -564,8 +577,10 @@ class StudioEngine:
                                                           physical_width_m=physical_width_m, asset=self.current_asset,
                                                           placement=self._placement)
         self._mode, self._reference = 'instant', (rgb, K)
+        self._capture_time = None
         try:
-            return self._render(rgb, K, 0, 0).as_json()
+            return self._render(rgb, K, 0, 0, timestamp_s=timestamp_s,
+                                enable_occlusion=enable_occlusion, compare_split=compare_split).as_json()
         except Exception:
             self._drop_session()
             raise
@@ -592,16 +607,17 @@ class StudioEngine:
 
     @_on_gl_thread
     def step_live_frame_bin(self, image_bytes: bytes, frame_id: int, *, enable_occlusion=True,
-                            compare_split=False, draw_hud=False, fov_deg=60.) -> _RenderedFrame:
-        rgb, K = self._live_input(image_bytes, frame_id, fov_deg)
-        return self._render(rgb, K, frame_id, frame_id, enable_occlusion=enable_occlusion,
+                            compare_split=False, draw_hud=False, fov_deg=60., timestamp_s=None) -> _RenderedFrame:
+        rgb, K = self._live_input(image_bytes, frame_id, fov_deg, timestamp_s)
+        return self._render(rgb, K, frame_id, frame_id, timestamp_s=timestamp_s, enable_occlusion=enable_occlusion,
                             compare_split=compare_split, draw_hud=draw_hud)
 
-    def _live_input(self, image_bytes, frame_id, fov_deg):
+    def _live_input(self, image_bytes, frame_id, fov_deg, timestamp_s):
         if self._mode != 'instant':
             raise ValueError('Lock an instant target first')
         if type(frame_id) is not int or frame_id <= self._index:
             raise ValueError('frame_id must be an increasing integer')
+        _validate_capture_time(timestamp_s, self._capture_time)
         rgb = _decode(image_bytes)
         if rgb.shape != self._reference[0].shape:
             raise ValueError('Frame dimensions changed; lock a new instant target')
@@ -609,13 +625,16 @@ class StudioEngine:
         return rgb, K
 
     @_on_gl_thread
-    def track_pose_bin(self, image_bytes, frame_id, *, fov_deg=60.):
+    def track_pose_bin(self, image_bytes, frame_id, *, fov_deg=60., timestamp_s=None):
         start = perf_counter()
-        rgb, K = self._live_input(image_bytes, frame_id, fov_deg)
+        rgb, K = self._live_input(image_bytes, frame_id, fov_deg, timestamp_s)
         track_start = perf_counter()
         # LiveARSession's instant tracker owns and steps its overlay state machine.
         # Calling overlay.step again would advance coasting/fading twice per observation.
-        _, state = self._session.tracker.update(rgb, K, frame_id, timestamp_s=None)
+        _, state = self._session.tracker.update(rgb, K, frame_id, timestamp_s=timestamp_s)
+        self._session.break_occlusion_history()
+        if timestamp_s is not None:
+            self._capture_time = timestamp_s
         track_ms = (perf_counter() - track_start) * 1000
         observation = self._observation(state, frame_id)
         reply = dict(display_state=state.display_state, measured_state=state.measured_state,
@@ -639,6 +658,7 @@ class StudioEngine:
                 # the next observation; an uploaded still need not supply two steps.
                 self._session.step(*self._reference, -1, enable_occlusion=False)
         self._index, self._still = -1, None
+        self._capture_time = self._pose_telemetry = self._latest_frame = None
         return dict(ok=True, target_mode=self._mode)
 
     @_on_gl_thread
@@ -678,7 +698,7 @@ def _frame_query(query):
         value = values[0]
         if key == 'frame_id':
             options[key] = int(value)
-        elif key == 'fov_deg':
+        elif key in ('fov_deg', 'timestamp_s'):
             options[key] = float(value)
         elif key in ('enable_occlusion', 'compare_split', 'draw_hud') and value.lower() in ('true', 'false', '1', '0'):
             options[key] = value.lower() in ('true', '1')

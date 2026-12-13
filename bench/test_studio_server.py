@@ -351,6 +351,50 @@ class TestStudioServer(unittest.TestCase):
         self.assertGreater(restarted['telemetry']['painted_pixels'], 0)
         self.assertEqual(list(self.root.rglob('*.ply')), [])
 
+    def test_paused_repaint_honors_rejection_and_current_asset_visibility(self):
+        from .occlusion_mask import OcclusionResult
+
+        self.serve()
+        rgb = np.random.default_rng(907).integers(30, 230, (240, 300, 3), np.uint8)
+        encoded = image_b64(rgb)
+        self.api('session/instant', dict(image_b64=encoded, bbox_xyxy=[40, 35, 260, 205]))
+        cad = np.zeros(rgb.shape[:2], bool)
+        cad[35:205, 40:260] = True
+        foreground = np.zeros_like(cad)
+        foreground[:5] = True
+        estimate = OcclusionResult(cad.astype(np.float32), foreground, cad, 1., 0., False, 0.)
+        rejected = OcclusionResult(np.zeros_like(estimate.visibility_alpha), foreground,
+                                   cad, 0., 1., True, 0.)
+
+        def swap(mode):
+            return self.api('generate/prompt', dict(prompt='gold royal crown', mode=mode))['frame']
+
+        with patch.object(self.engine._session.occluder, 'estimate', side_effect=[rejected, estimate]) as detect:
+            first = self.api('session/step_frame', dict(image_b64=encoded, frame_id=1, compare_split=True))
+            for repaint in (self.api('session/placement', dict(offset_u_mm=5))['frame'], swap('decal_2d')):
+                self.assertEqual(repaint['telemetry']['painted_pixels'], 0)
+                self.assertEqual(repaint['frame_jpeg_b64'], first['frame_jpeg_b64'])
+            self.api('session/step_frame', dict(image_b64=encoded, frame_id=2))
+            original = GpuModelOverlayCompositor.composite
+            masks = []
+
+            def observe(compositor, *args, **kwargs):
+                if compositor is self.engine._session.compositor:
+                    masks.append(kwargs['visibility_alpha'])
+                return original(compositor, *args, **kwargs)
+
+            with patch.object(GpuModelOverlayCompositor, 'composite', observe):
+                swap('model_3d')
+                # Reuse the lock fixture to simulate the multiple mounts of an auto-mounted CAD asset.
+                session = self.engine._session
+                with patch.object(session, '_asset_mounts', session._asset_mounts * 2):
+                    swap('model_3d')
+                swap('decal_2d')
+            self.assertEqual(detect.call_count, 2)
+            self.assertEqual(len(masks), 3)
+            for mask, raised in zip(masks, (True, False, False)):
+                np.testing.assert_array_equal(mask, estimate.overlay_visibility(raised=raised))
+
     def test_placement_endpoint_updates_live_render_and_validates_bounds(self):
         self.serve()
         rgb = np.full((300, 360, 3), 40, dtype=np.uint8)
@@ -571,6 +615,94 @@ class TestStudioServer(unittest.TestCase):
                 self.assertIn('12 MiB', json.load(res)['error'])
         finally:
             conn.close()
+
+    def test_pose_only_transition_forgets_foreground_after_success_only(self):
+        self.serve()
+        jpeg = image_b64(np.random.default_rng(9).integers(0, 255, (240, 300, 3), np.uint8), 'JPEG')
+        self.api('session/instant', dict(image_b64=jpeg, bbox_xyxy=[40, 35, 260, 205]))
+        image = base64.b64decode(jpeg)
+        session = self.engine._session
+        self.engine.step_live_frame_bin(image, 1, compare_split=True, enable_occlusion=False)
+        with patch.object(session.occluder, 'reset', wraps=session.occluder.reset) as reset:
+            with self.assertRaises(ValueError):
+                self.engine.track_pose_bin(image, 1)
+            with patch.object(session.tracker, 'update', side_effect=ValueError('invalid frame')):
+                with self.assertRaises(ValueError):
+                    self.engine.track_pose_bin(image, 2)
+            reset.assert_not_called()
+            self.engine.track_pose_bin(image, 2)
+            self.engine.track_pose_bin(image, 3)
+            reset.assert_called_once_with()
+            self.assertIsNone(session.occluder._prev_pose)
+
+    def test_live_capture_clock_shared_across_endpoints_and_reset(self):
+        self.serve()
+        jpeg = image_b64(np.random.default_rng(9).integers(0, 255, (240, 300, 3), np.uint8), 'JPEG')
+        lock = dict(image_b64=jpeg, bbox_xyxy=[40, 35, 260, 205], timestamp_s=11.5)
+        self.api('session/instant', lock)
+        session = self.engine._session
+        tracker = session.tracker
+        self.assertEqual(tracker._last_timestamp, 11.5)
+
+        def send(route, query):
+            req = Request(self.url + '/api/session/' + route + '?' + query,
+                          base64.b64decode(jpeg), {'Content-Type': 'image/jpeg'})
+            with urlopen(req, timeout=10) as res:
+                self.assertEqual(res.status, 200)
+
+        with patch.object(tracker, 'update', wraps=tracker.update) as update:
+            for route in ('track_pose_bin', 'step_frame_bin'):
+                for value in ('11.5', '11', '-1', 'nan', 'inf', '1e999'):
+                    with self.assertRaises(HTTPError) as error:
+                        send(route, f'frame_id=1&timestamp_s={value}')
+                    self.assertEqual(error.exception.code, 400)
+            update.assert_not_called()
+            send('track_pose_bin', 'frame_id=1&timestamp_s=12')
+            self.assertEqual(update.call_args.kwargs['timestamp_s'], 12.)
+            with self.assertRaises(HTTPError):
+                send('step_frame_bin', 'frame_id=2&timestamp_s=11.9')
+            with patch.object(session.occluder, 'estimate', wraps=session.occluder.estimate) as estimate:
+                send('step_frame_bin', 'frame_id=2&timestamp_s=12.1&enable_occlusion=false&compare_split=true')
+                self.assertTrue(estimate.called)
+            self.assertEqual(update.call_args.kwargs['timestamp_s'], 12.1)
+            send('track_pose_bin', 'frame_id=3')
+            with self.assertRaises(HTTPError):
+                send('track_pose_bin', 'frame_id=4&timestamp_s=12.05')
+            self.api('session/reset', {})
+            send('step_frame_bin', 'frame_id=1&timestamp_s=0')
+            self.assertEqual(tracker._last_timestamp, 0.)
+            for value in (-1, True, '10'):
+                with self.assertRaises(HTTPError):
+                    self.api('session/instant', dict(lock, timestamp_s=value))
+                self.assertIs(self.engine._session, session)
+
+    def test_mesh_data_skips_unsupported_mounts_and_recovers_after_swap(self):
+        from dataclasses import replace
+
+        self.serve()
+        rgb = np.random.default_rng(907).integers(30, 230, (240, 300, 3), np.uint8)
+        self.api('session/instant', dict(image_b64=image_b64(rgb), bbox_xyxy=[40, 35, 260, 205]))
+        session = self.engine._session
+        mount, = session._asset_mounts
+        missing = replace(mount, supported=False)
+        initial = self.api('asset/mesh_data')
+        with patch.object(session, '_asset_mounts', (missing, mount, missing)):
+            self.assertEqual(self.api('asset/mesh_data'), initial)
+        with patch.object(session, '_asset_mounts', (missing,)):
+            for mode in ('decal_2d', 'model_3d'):
+                swapped = self.api('generate/prompt', dict(mode=mode, prompt='gold royal crown'))
+                empty = self.api('asset/mesh_data')
+                self.assertEqual(empty['revision'], swapped['revision'])
+                self.assertEqual(empty['mode'], mode)
+                for key in ('positions', 'indices', 'normals'):
+                    self.assertEqual(empty[key], [])
+                for key in ('shadow_quad', 'texture_png_b64', 'colors', 'uvs', 'textured'):
+                    self.assertFalse(empty[key])
+        self.api('session/placement', dict(offset_u_mm=5))
+        restored = self.api('asset/mesh_data')
+        self.assertGreater(restored['revision'], empty['revision'])
+        self.assertTrue(restored['indices'])
+        self.assertTrue(restored['shadow_quad'])
 
     def test_pose_only_tracking_and_mesh_data_endpoints_for_60fps_webgl(self):
         self.serve()
