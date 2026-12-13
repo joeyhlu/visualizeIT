@@ -228,7 +228,13 @@ function syncLayers() {
     // Pose-only requests discard the server snapshot. Never expose an older
     // composite while the first new server frame is still in flight.
     frameRendered=false;
-    if(!selecting)ctx.clearRect(0,0,view.width,view.height);
+    if(!selecting && playing && active==='instant' && cameraClock){
+      // No presentation may follow the switch. Keep the video, not its pose.
+      const stale=!lastTelemetry || cameraStalled();
+      clearMeter(); $('frameNo').textContent='—';
+      if(stale)showState('STALE');
+      previewCamera();
+    } else if(!selecting)ctx.clearRect(0,0,view.width,view.height);
   }
   $('snapshot').disabled=next ? !nativeSnapshotReady() :
     busy || !frameRendered || !lastTelemetry?.snapshot_id || cameraStalled() || refreshFrame || (!playing && placementDue!==null);
@@ -270,7 +276,18 @@ async function ensureMesh(revision) {
 function expirePose() {
   sample=null; clearMeter(); showState('STALE');
   $('snapshot').disabled=true;
+  $('frameNo').textContent='—';
   if(native)renderer.draw(null,null);
+  else if(cameraClock && active==='instant' && playing && !selecting){
+    frameRendered=false;
+    previewCamera();
+  }
+}
+// Preview only: don't consume pending presentations or modify the tracking source.
+function previewCamera() {
+  cameraClock.previewAt=cameraClock.at;
+  if(video.readyState>=2)ctx.drawImage(video,0,0,view.width,view.height);
+  else ctx.clearRect(0,0,view.width,view.height);
 }
 function drawOverlay(now) {
   if(overlayCanvas.width!==video.videoWidth || overlayCanvas.height!==video.videoHeight){overlayCanvas.width=video.videoWidth; overlayCanvas.height=video.videoHeight;}
@@ -395,6 +412,7 @@ $('generate').onclick = () => action('Generating design…',async () => {
   notice(active ? 'Design applied to the active target.' : selecting ? 'Design ready. Lock your selection to see it.' : 'Design ready. Try a demo, webcam or photo in the viewport.');
 });
 function pause(finishComposite=false) {
+  if (finishComposite && !native && cameraStalled()) expirePose();
   if (active==='instant' && stream) video.pause();
   if(native){sample=null; renderer.draw(null,null);}
   // The server snapshot may already have advanced. Wait for its matching paint.
@@ -422,6 +440,10 @@ function watchCamera() {
       }
     }
     if (lastTelemetry && cameraStalled()) expirePose();
+    if (playing && !native && active==='instant' && !selecting && clock.previewAt!=null) {
+      if (clock.previewAt!==clock.at) previewCamera();
+      if ($('state').dataset.state==='WAITING' && performance.now()-clock.at>maxPoseAgeMs) showState('STALE');
+    }
     clock.raf=requestAnimationFrame(monitor);
   }
   monitor();
@@ -471,13 +493,21 @@ async function display(data, token, advance=true) {
   try {
     img.src = url || 'data:image/jpeg;base64,' + data.frame_jpeg_b64; await img.decode();
     if (token !== epoch || native) return;
+    if (cameraClock) {
+      // A placement cannot restore a discarded frame, even after Pause.
+      if (!advance && cameraClock.previewAt!=null) return;
+      const at=advance ? cameraClock.sourceAt : cameraClock.pairedAt;
+      if (playing && performance.now()-at>maxPoseAgeMs) return expirePose();
+      cameraClock.previewAt=null;
+    }
     showCanvas(img.width,img.height); ctx.drawImage(img,0,0);
   } finally { if (url) URL.revokeObjectURL(url); } // canvas owns its painted pixels
   // Repainting a design or placement does not change the source frame's age.
   if (advance && cameraClock) cameraClock.pairedAt=cameraClock.sourceAt;
   if (advance) displayRate(performance.now());
+  frameRendered = true;
   updateMeter(data.telemetry,advance);
-  frameRendered = true; sync();
+  sync();
 }
 function displayRate(now) {
   if (playing) {
@@ -616,7 +646,7 @@ $('quickLock').onclick = $('lock').onclick = () => action('Building instant targ
   selecting=false; view.classList.remove('selecting'); frameId=0;
   active='instant'; await display(data,epoch); playing=!!stream; notice(playing ? 'Tracking camera frames.' : 'Tracking the uploaded frame.');
 });
-$('play').onclick = () => { if (!active) { startDemo(); return; } if (playing) { pause(true); if(native)refreshFrame=true; } else { if(stream)void video.play(); playing=true; lastDisplay=0; displayIntervals.length=0; sync(); } notice(playing ? 'Playing.' : 'Paused.'); };
+$('play').onclick = () => { if (!active) { startDemo(); return; } if (playing) { pause(true); if(native)refreshFrame=true; } else { if(stream)void video.play(); playing=true; if(!native && cameraStalled())expirePose(); lastDisplay=0; displayIntervals.length=0; sync(); } notice(playing ? 'Playing.' : 'Paused.'); };
 $('occ').onchange=$('split').onchange=()=>{if(active==='instant'){epoch++; frameRendered=false; refreshFrame=true;} sync();};
 $('reset').onclick = () => action('Resetting tracker…',async () => {
   const resume=playing;
