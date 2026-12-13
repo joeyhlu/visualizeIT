@@ -351,6 +351,99 @@ class TestStudioServer(unittest.TestCase):
         self.assertGreater(restarted['telemetry']['painted_pixels'], 0)
         self.assertEqual(list(self.root.rglob('*.ply')), [])
 
+    def test_planar_reset_requires_current_print_before_display(self):
+        from .studio_server import _encode_jpeg
+        from .test_instant_target import _texture
+
+        self.serve()
+        lock = np.full((240, 400, 3), 35, np.uint8)
+        lock[40:200, 60:180] = _texture(160, 120)
+        replacement = lock.copy()
+        replacement[40:80, 60:180] = 255 - lock[40:80, 60:180]  # Three quarters still match.
+        for timed in (False, True):
+            self.engine.start_instant_target(_encode_jpeg(lock, quality=90), [60, 40, 180, 200],
+                                             timestamp_s=5. if timed else None)
+            for native in (False, True):
+                send = self.engine.track_pose_bin if native else self.engine.step_live_frame
+
+                def observe(rgb, i):
+                    result = send(_encode_jpeg(rgb, quality=72 if native else 84), i,
+                                  timestamp_s=i / 30 if timed else None)
+                    data = result if native else result['telemetry']
+                    drawn = result['pose'] is not None if native else data['painted_pixels'] > 0
+                    return data['measured_state'], data['tracking_source'], drawn
+
+                with self.subTest(timed=timed, native=native):
+                    self.engine.reset_session()
+                    self.assertIsNone(self.engine.snapshot_png())
+                    for i in range(3):
+                        self.assertEqual(observe(replacement, i), ('lost', 'none', False))
+                    # Ordinary recovery still needs two consistent observations.
+                    self.assertEqual(observe(lock, 3), ('tracking', 'none', False))
+                    self.assertEqual(observe(lock, 4), ('tracking', 'measured', True))
+                    for genuine in (lock, np.roll(lock, 30, axis=1)):
+                        self.engine.reset_session()
+                        self.assertEqual(observe(genuine, 0), ('tracking', 'measured', True))
+
+    def test_weak_first_planar_print_needs_two_observations(self):
+        from .studio_server import _encode_jpeg
+        from .test_instant_target import _texture
+
+        self.serve()
+        lock = np.full((240, 400, 3), 35, np.uint8)
+        lock[40:200, 60:180] = _texture(160, 120)
+        weak = lock.copy()
+        # Straddle a region boundary: a majority still matches on each side,
+        # but the altered strip breaks strict distributed print agreement.
+        weak[114:126, 60:180] = 255 - lock[114:126, 60:180]
+        self.engine.start_instant_target(_encode_jpeg(lock, quality=90), [60, 40, 180, 200])
+        for native in (False, True):
+            with self.subTest(native=native):
+                self.engine.reset_session()
+                overlay = self.engine._session.overlay
+                policy = overlay.policy
+                send = self.engine.track_pose_bin if native else self.engine.step_live_frame
+                image = _encode_jpeg(weak, quality=72 if native else 84)
+                with patch.object(overlay, 'step', wraps=overlay.step) as step:
+                    for i in range(2):
+                        result = send(image, i, timestamp_s=i / 30)
+                        data = result if native else result['telemetry']
+                        drawn = result['pose'] is not None if native else data['painted_pixels'] > 0
+                        self.assertEqual(data['measured_state'], 'tracking')
+                        self.assertEqual(data['tracking_source'], 'measured' if i else 'none')
+                        self.assertEqual(drawn, bool(i))
+                        self.assertEqual(step.call_count, i + 1)
+                        self.assertIs(overlay.policy, policy)
+                        if not i:
+                            self.assertEqual(data['display_state'], 'RECOVERING')
+
+    def test_failed_first_planar_render_preserves_cold_reset(self):
+        from .studio_server import _encode_jpeg
+        from .test_instant_target import _texture
+
+        self.serve()
+        lock = np.full((240, 400, 3), 35, np.uint8)
+        lock[40:200, 60:180] = _texture(160, 120)
+        replacement = lock.copy()
+        replacement[40:80, 60:180] = 255 - lock[40:80, 60:180]
+        self.engine.start_instant_target(_encode_jpeg(lock, quality=90), [60, 40, 180, 200])
+        for native in (False, True):
+            send = self.engine.track_pose_bin if native else self.engine.step_live_frame
+            for i, image in enumerate((lock, replacement)):
+                with self.subTest(native=native, frame_id=i):
+                    self.engine.reset_session()
+                    failure = RuntimeError('composite failed')
+                    with patch.object(self.engine._session.compositor, 'composite', side_effect=failure):
+                        with self.assertRaises(RuntimeError) as caught:
+                            self.engine.step_live_frame(_encode_jpeg(lock, quality=84), 0, timestamp_s=0.)
+                    self.assertIs(caught.exception, failure)
+                    self.assertIsNone(self.engine.snapshot_png())
+                    result = send(_encode_jpeg(image, quality=72 if native else 84), i, timestamp_s=i / 30)
+                    data = result if native else result['telemetry']
+                    drawn = result['pose'] is not None if native else data['painted_pixels'] > 0
+                    expected = ('tracking', 'measured', True) if i == 0 else ('lost', 'none', False)
+                    self.assertEqual((data['measured_state'], data['tracking_source'], drawn), expected)
+
     def test_paused_repaint_honors_rejection_and_current_asset_visibility(self):
         from .occlusion_mask import OcclusionResult
 

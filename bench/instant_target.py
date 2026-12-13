@@ -305,6 +305,7 @@ class InstantSurfaceTarget:
         obj._last_timestamp_frame_id = None
         obj._closed = False
         obj.overlay = OverlayStateMachine(OverlayPolicy())
+        obj.first_planar_policy = None
         gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
         mask = np.zeros((h, w), np.uint8)
         mask[y0+4:y1-4, x0+4:x1-4] = 255
@@ -1157,6 +1158,12 @@ class InstantSurfaceTarget:
             if (interrupted and result.state == 'tracking' and not self._snapshot_agrees(
                     gray, K, result.rotation, result.translation, exclude_mask, after_gap=False)):
                 self.overlay.reset()
+            # Studio can opt into single-observation display after Reset.
+            # Keep weaker gap matches as measurements for normal recovery.
+            if (self.first_planar_policy is not None and self._last_frame_id is None
+                    and result.state == 'tracking' and self._snapshot_agrees(
+                        gray, K, result.rotation, result.translation, exclude_mask, after_gap=False)):
+                self.overlay.policy = self.first_planar_policy
         else:
             options = {} if exclude_mask is None else {'exclude_mask': exclude_mask}
             # An exact lock replay supplies no motion evidence. Bootstrap

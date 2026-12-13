@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import base64
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from functools import partial, wraps
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
@@ -608,10 +609,11 @@ class StudioEngine:
     @_on_gl_thread
     def step_live_frame_bin(self, image_bytes: bytes, frame_id: int, *, enable_occlusion=True,
                             compare_split=False, draw_hud=False, fov_deg=60., timestamp_s=None) -> _RenderedFrame:
-        rgb, K = self._live_input(image_bytes, frame_id, fov_deg, timestamp_s)
-        return self._render(rgb, K, frame_id, frame_id, timestamp_s=timestamp_s, enable_occlusion=enable_occlusion,
-                            compare_split=compare_split, draw_hud=draw_hud)
+        with self._live_input(image_bytes, frame_id, fov_deg, timestamp_s) as (rgb, K):
+            return self._render(rgb, K, frame_id, frame_id, timestamp_s=timestamp_s, enable_occlusion=enable_occlusion,
+                                compare_split=compare_split, draw_hud=draw_hud)
 
+    @contextmanager
     def _live_input(self, image_bytes, frame_id, fov_deg, timestamp_s):
         if self._mode != 'instant':
             raise ValueError('Lock an instant target first')
@@ -622,16 +624,34 @@ class StudioEngine:
         if rgb.shape != self._reference[0].shape:
             raise ValueError('Frame dimensions changed; lock a new instant target')
         K = estimate_pinhole_K(rgb.shape[1], rgb.shape[0], fov_deg)
-        return rgb, K
+        if self._index == -1 and self._session.tracker.shape == 'planar':
+            # A still may supply only one observation. Offer the tracker a
+            # shorter confirmation policy only for a strong cold print match.
+            tracker = self._session.tracker
+            overlay = self._session.overlay
+            policy = overlay.policy
+            tracker.first_planar_policy = replace(policy, reacq_confirm_frames=1)
+            try:
+                yield rgb, K
+            except Exception:
+                # Tracking can advance before compositing fails. A retry must
+                # verify the print cold, not follow flow from an unseen frame.
+                self._reset_session()
+                raise
+            finally:
+                tracker.first_planar_policy = None
+                overlay.policy = policy
+        else:
+            yield rgb, K
 
     @_on_gl_thread
     def track_pose_bin(self, image_bytes, frame_id, *, fov_deg=60., timestamp_s=None):
         start = perf_counter()
-        rgb, K = self._live_input(image_bytes, frame_id, fov_deg, timestamp_s)
-        track_start = perf_counter()
-        # LiveARSession's instant tracker owns and steps its overlay state machine.
-        # Calling overlay.step again would advance coasting/fading twice per observation.
-        _, state = self._session.tracker.update(rgb, K, frame_id, timestamp_s=timestamp_s)
+        with self._live_input(image_bytes, frame_id, fov_deg, timestamp_s) as (rgb, K):
+            track_start = perf_counter()
+            # LiveARSession's instant tracker owns and steps its overlay state machine.
+            # Calling overlay.step again would advance coasting/fading twice per observation.
+            _, state = self._session.tracker.update(rgb, K, frame_id, timestamp_s=timestamp_s)
         self._session.break_occlusion_history()
         if timestamp_s is not None:
             self._capture_time = timestamp_s
@@ -650,12 +670,15 @@ class StudioEngine:
 
     @_on_gl_thread
     def reset_session(self) -> dict:
+        return self._reset_session()
+
+    def _reset_session(self) -> dict:
         self._prefetcher.clear()
         if self._session is not None:
             self._session.reset()
-            if self._reference is not None:
-                # Restart from the user's lock frame. The tracker must still confirm
-                # the next observation; an uploaded still need not supply two steps.
+            if self._reference is not None and self._session.tracker.shape == 'cylinder':
+                # Keep cylinder bootstrap. Replaying LOCK for planar targets would
+                # seed flow across the reset and bypass print verification.
                 self._session.step(*self._reference, -1, enable_occlusion=False)
         self._index, self._still = -1, None
         self._capture_time = self._pose_telemetry = self._latest_frame = None
