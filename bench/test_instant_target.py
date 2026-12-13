@@ -1514,6 +1514,41 @@ class TestInstantSurfaceTarget(unittest.TestCase):
             self.assertLess(np.median(scores), 5., name)
             self.assertLess(max(scores), 15., name)
 
+    def test_initial_gpu_photo_and_decal_are_upright(self):
+        from .design_generator import GeneratedAsset
+        from .live_pipeline import LiveARSession
+
+        colors = np.array([[[245, 30, 30], [30, 245, 30]],
+                           [[30, 30, 245], [245, 245, 30]]], np.uint8)
+        photo = colors.repeat(120, 0).repeat(120, 1)
+        photo = cv2.addWeighted(photo, .75, _texture(240, 240), .25, 0)
+        rgb = np.full((320, 400, 3), 80, np.uint8)
+        rgb[40:280, 80:320] = photo
+        K = np.array([[420., 0, 200], [0, 420., 160], [0, 0, 1]])
+        art = cv2.cvtColor(colors[::-1].repeat(64, 0).repeat(64, 1), cv2.COLOR_RGB2RGBA)
+        asset = GeneratedAsset('decal_2d', 'image', None, art, size_m=.06)
+        for shape in ('planar', 'cylinder'):
+            with self.subTest(shape=shape), LiveARSession.from_instant_target(
+                    rgb, K, (80, 40, 320, 280), shape=shape, asset=asset) as session:
+                target = session.tracker
+                with _TexturedRenderer(target.verts, target.uvs, target.faces, photo) as gpu:
+                    ref = gpu._render(K, np.eye(3), target.initial_pose[:3, 3], (400, 320), (400, 320))
+                frame = session.step(rgb, K, 0, enable_occlusion=True)
+                self.assertEqual(frame.display_state, 'TRACKING')
+                self.assertLess(frame.occluded_fraction, .08)
+                # A 60 mm decal spans 120 px at lock; allow cylinder foreshortening.
+                self.assertGreater(frame.painted_pixels, 10000)
+                for image, expected in ((ref, colors), (frame.composited_rgb, colors[::-1])):
+                    for i, y in enumerate((132, 188)):
+                        for j, x in enumerate((172, 228)):
+                            actual = image[y-5:y+5, x-5:x+5, :3].mean((0, 1))
+                            # Adaptive lighting changes exposure, not quadrant identity.
+                            self.assertGreater(actual.max(), 120)
+                            dominant = expected[i, j] > 128
+                            chroma = actual / actual.max()
+                            self.assertGreater(chroma[dominant].min(), .8)
+                            self.assertLess(chroma[~dominant].max(), .35)
+
     def test_planar_masked_motion_needs_visible_print_inside_target(self):
         K = np.array([[400., 0, 200.], [0, 400., 120.], [0, 0, 1.]])
         source = _texture(240, 400)  # Textured surroundings are not evidence.

@@ -23,8 +23,8 @@ from .fast_tracker import PredictiveRigidTracker
 from .gpu_model_overlay import GpuModelOverlayCompositor, SurfaceMount, make_surface_mount
 from .gpu_overlay import DecalSpec, GpuDecalCompositor, make_cad_decal
 from .instant_target import InstantSurfaceTarget
-from .motion_model import OverlayPolicy, OverlayStateMachine
-from .occlusion_mask import ForegroundOccluderEstimator
+from .motion_model import OverlayFrame, OverlayPolicy, OverlayStateMachine
+from .occlusion_mask import ForegroundOccluderEstimator, OcclusionResult
 from .relocalizer import HybridRelocalizingTracker
 
 
@@ -65,6 +65,7 @@ class LiveFrameResult:
     track_ms: float
     occlusion_ms: float
     composite_ms: float
+    occlusion_result: OcclusionResult | None = None
 
 
 def estimate_pinhole_K(width: int, height: int, fov_deg: float = 60.0) -> np.ndarray:
@@ -150,14 +151,37 @@ def _asset_mounts(
     faces: np.ndarray,
     directions: Sequence[Sequence[float]] | None = None,
 ) -> tuple[SurfaceMount, ...]:
-    if directions is None:
-        spans = np.ptp(np.asarray(verts, dtype=np.float64), axis=0)
-        order = np.argsort(spans)
-        axes = order[:2] if spans[order[1]] <= spans[order[0]] * 1.15 else order[:1]
-        directions = [sign * np.eye(3)[axis] for axis in axes for sign in (1, -1)]
-    mounts = (make_surface_mount(verts, faces, direction) for direction in directions)
-    return tuple(replace(m, cylinder_radius_m=_estimate_cad_mount_cylinder_radius(verts, m))
-                 for m in mounts)
+    def fit(direction):
+        mount = make_surface_mount(verts, faces, direction)
+        return replace(mount, cylinder_radius_m=_estimate_cad_mount_cylinder_radius(verts, mount))
+
+    if directions is not None:
+        return tuple(fit(direction) for direction in directions)
+
+    spans = np.ptp(np.asarray(verts, dtype=np.float64), axis=0)
+    order = np.argsort(spans)
+    axes = order[:2] if spans[order[1]] <= spans[order[0]] * 1.15 else order[:1]
+    basis = np.eye(3)
+    pairs = {}
+
+    def pair(axis):
+        if axis not in pairs:
+            pairs[axis] = (fit(basis[axis]), fit(-basis[axis]))
+        return pairs[axis]
+
+    # A squat upright can has a shorter cap-to-cap span than its diameter.
+    # Override the span heuristic only for a near-round footprint and three
+    # independent, consistent wall fits. A noisy fourth side inherits the radius.
+    if 2 in axes and max(spans[:2]) <= 1.15 * min(spans[:2]):
+        walls = pair(0) + pair(1)
+        radii = [m.cylinder_radius_m for m in walls if m.cylinder_radius_m is not None]
+        if len(radii) >= 3:
+            radius = float(np.median(radii))
+            if (np.allclose(radii, radius, rtol=.1)
+                    and np.allclose(spans[:2], 2 * radius, rtol=.15)):
+                return tuple(m if m.cylinder_radius_m is not None else
+                             replace(m, cylinder_radius_m=radius) for m in walls)
+    return tuple(m for axis in axes for m in pair(axis))
 
 
 class _MountRaycast:
@@ -204,7 +228,7 @@ class _MountRaycast:
 
 def _apply_placement(
     mounts: Sequence[SurfaceMount], placement: PlacementConfig, *, verts=None, faces=None,
-    _raycasts=None,
+    _raycasts=None, analytic_cylinder: bool = False,
 ) -> tuple[SurfaceMount, ...]:
     if not isinstance(placement, PlacementConfig):
         raise TypeError("placement must be a PlacementConfig")
@@ -215,6 +239,7 @@ def _apply_placement(
                    (mount.tangent, mount.bitangent, mount.normal))
         origin = np.asarray(mount.origin, dtype=np.float64) + v * b
         radius = mount.cylinder_radius_m
+        supported = mount.supported
         if radius is not None:
             if u:
                 theta = max(-math.pi, min(math.pi, u / radius))
@@ -222,6 +247,20 @@ def _apply_placement(
                 center = origin - radius * n
                 n, t = cs * n + sn * t, cs * t - sn * n
                 origin = center + radius * n
+            if (u or v) and verts is not None and faces is not None:
+                # The fitted circle describes the slide, not the existence of
+                # material at that azimuth/height. Test the actual outward wall.
+                rotated = replace(mount, origin=origin, tangent=t, normal=n)
+                ray = _MountRaycast(verts, faces, rotated)
+                hit = ray.hit(0., 0., origin, n)
+                if hit is None:
+                    supported = False
+                elif not analytic_cylinder:
+                    # Snap scans radially, retaining the smooth frame and fitted
+                    # radius. The decal chart center (origin - radius*n) moves
+                    # with the contact, so the hit remains at UV (.5, .5).
+                    # Instant triangles only bound their analytic cylinder.
+                    origin = hit[0]
         else:
             origin = origin + u * t
             if u or v:
@@ -229,6 +268,8 @@ def _apply_placement(
                 if ray is None and verts is not None and faces is not None:
                     ray = _MountRaycast(verts, faces, mount)
                 hit = ray.hit(u, v, origin, n) if ray is not None else None
+                if ray is not None and hit is None:
+                    supported = False
                 if hit is not None:
                     origin, n = hit
                     b -= np.dot(b, n) * n
@@ -236,6 +277,7 @@ def _apply_placement(
                     tangent = np.cross(b, n)
                     t = tangent if np.dot(tangent, t) >= 0 else -tangent
         placed.append(replace(mount, origin=origin, tangent=t, bitangent=b, normal=n,
+                              supported=supported,
                               scale=mount.scale * placement.scale,
                               rotation_deg=mount.rotation_deg + placement.rotation_deg,
                               lift_m=mount.lift_m + placement.lift_m))
@@ -284,30 +326,13 @@ def _asset_compositor(verts, faces, mounts, asset: GeneratedAsset,
     if (artwork.dtype != np.uint8 or artwork.ndim != 3 or artwork.shape[2] != 4
             or not min(artwork.shape[:2])):
         raise ValueError("decal_2d artwork_rgba must be a non-empty uint8 RGBA image")
-    if int(artwork[..., 3].min()) >= 245 and all(m.cylinder_radius_m is None for m in mounts):
-        specs = []
-        for mount in mounts:
-            angle = math.radians(mount.rotation_deg)
-            tangent = (math.cos(angle) * mount.tangent
-                       + math.sin(angle) * mount.bitangent)
-            bitangent = (-math.sin(angle) * mount.tangent
-                         + math.cos(angle) * mount.bitangent)
-            specs.append(DecalSpec(
-                origin=mount.origin + mount.lift_m * mount.normal,
-                normal=mount.normal.copy(), tangent=tangent,
-                bitangent=bitangent,
-                size_m=float(asset.size_m) * float(mount.scale),
-                artwork_rgb=artwork[..., :3],
-            ))
-        return GpuDecalCompositor(verts, faces, specs)
-
     quad_v, quad_f, quad_n, quad_uv = _quad_asset()
     scaled_mounts = tuple(replace(mount, scale=float(asset.size_m) * float(mount.scale))
                           for mount in mounts)
     return GpuModelOverlayCompositor(
         quad_v, quad_f, model_normals=quad_n, model_uvs=quad_uv,
         model_texture_rgba=artwork, mount=scaled_mounts,
-        target_verts=target_verts, target_faces=target_faces,
+        target_verts=verts, target_faces=faces, surface_decal=True,
     )
 
 
@@ -332,6 +357,14 @@ class LiveARSession:
         self.overlay = overlay
         self.appearance_scorer = scorer
         self.occluder = occluder
+        self._occlusion_gap_frames: int | None = None  # None: no history to expire
+        self._last_occlusion_s: float | None = None
+        self._first_timed_loss_s: float | None = None
+        policy = getattr(overlay, "policy", None)
+        if not isinstance(policy, OverlayPolicy):
+            policy = OverlayPolicy()
+        self._occlusion_hold_s = max(policy.max_coast_s, policy.max_static_coast_s)
+        self._occlusion_hold_frames = max(policy.max_coast_frames, policy.max_static_coast_frames)
         self.compositor = compositor
         self.model_points = np.asarray(model_points, dtype=np.float64)
         self.fps_hint = float(fps_hint)
@@ -345,13 +378,13 @@ class LiveARSession:
             raise TypeError("placement must be a PlacementConfig or None")
         self._placement_raycasts = tuple(
             _MountRaycast(self.verts, self.faces, m)
-            if instant_target is None and m.cylinder_radius_m is None else None
+            if m.cylinder_radius_m is None else None
             for m in self._base_mounts)
-        self._asset_mounts = _apply_placement(self._base_mounts, self._placement,
-                                             _raycasts=self._placement_raycasts)
+        self._asset_mounts = self._placed_mounts(self._placement)
         self._target_self_occlusion = bool(target_self_occlusion)
         self._closed = False
         self._last_timestamp_s: float | None = None
+        self._untimed_motion_s = 0.
         self._last_step_mono: float | None = None
         self._fps = float(fps_hint)
 
@@ -466,7 +499,9 @@ class LiveARSession:
             occluder = ForegroundOccluderEstimator(
                 target.verts, target.uvs, target.faces, target.texture_rgb,
             )
-            placed_mounts = _apply_placement((target.default_mount,), placement)
+            placed_mounts = _apply_placement((target.default_mount,), placement,
+                                             verts=target.verts, faces=target.faces,
+                                             analytic_cylinder=True)
             compositor = _asset_compositor(
                 target.verts, target.faces, placed_mounts, asset,
                 target_self_occlusion=(shape == "cylinder"),
@@ -492,6 +527,22 @@ class LiveARSession:
             target_self_occlusion=(shape == "cylinder"), placement=placement,
         )
 
+    @property
+    def allow_model_overhang(self) -> bool:
+        """Only a single supported anchor can own geometry beyond the silhouette.
+
+        Automatic opposing CAD copies share a depth pass; outside the target
+        nothing would hide the copies on its far side.
+        """
+        return (self.asset is not None and self.asset.mode == "model_3d"
+                and len(self._asset_mounts) == 1 and self._asset_mounts[0].supported)
+
+    def _placed_mounts(self, placement):
+        return _apply_placement(self._base_mounts, placement,
+                                verts=self.verts,
+                                faces=self.faces, _raycasts=self._placement_raycasts,
+                                analytic_cylinder=self._instant_target is not None)
+
     def set_asset(self, asset: GeneratedAsset) -> None:
         """Hot-swap generated artwork on the calling (main) thread."""
         self._ensure_open()
@@ -511,7 +562,7 @@ class LiveARSession:
             raise TypeError("placement must be a PlacementConfig")
         if self.asset is None:
             raise RuntimeError("placement requires a generated asset")
-        placed_mounts = _apply_placement(self._base_mounts, placement, _raycasts=self._placement_raycasts)
+        placed_mounts = self._placed_mounts(placement)
         replacement = _asset_compositor(
             self.verts, self.faces, placed_mounts, self.asset,
             target_self_occlusion=self._target_self_occlusion,
@@ -526,16 +577,24 @@ class LiveARSession:
         if self._closed:
             raise RuntimeError("LiveARSession is closed")
 
-    def _dt(self, timestamp_s: float | None) -> float:
+    def _dt(self, timestamp_s: float | None, now: float) -> float:
         if timestamp_s is not None and self._last_timestamp_s is not None:
-            dt = float(timestamp_s) - self._last_timestamp_s
+            # The capture interval spans any intervening untimed steps. Charge
+            # only the remainder, not a second fallback when it is exhausted.
+            return float(timestamp_s) - self._last_timestamp_s - self._untimed_motion_s
         elif self._last_step_mono is not None:
-            dt = time.monotonic() - self._last_step_mono
+            dt = now - self._last_step_mono
         else:
             dt = 1.0 / self.fps_hint
-        self._last_timestamp_s = None if timestamp_s is None else float(timestamp_s)
-        self._last_step_mono = time.monotonic()
         return max(1e-4, dt if math.isfinite(dt) and dt > 0.0 else 1.0 / self.fps_hint)
+
+    def break_occlusion_history(self) -> None:
+        """Forget foreground once when a successful observation bypasses masking."""
+        if self._occlusion_gap_frames is not None:
+            self.occluder.reset()
+            self._occlusion_gap_frames = None
+            self._last_occlusion_s = None
+            self._first_timed_loss_s = None
 
     def step(
         self,
@@ -547,7 +606,12 @@ class LiveARSession:
         enable_occlusion: bool | None = None,
         compare_split: bool = False,
         draw_hud: bool = False,
+        foreground_mask: np.ndarray | None = None,
     ) -> LiveFrameResult:
+        """Process one frame. Optional foreground_mask is high-confidence, measured
+        foreground aligned to this RGB frame (HxW bool), never a prediction or
+        a previous frame's mask. No mask is carried forward by this session.
+        """
         self._ensure_open()
         rgb = np.asarray(rgb)
         if rgb.dtype != np.uint8 or rgb.ndim != 3 or rgb.shape[2] != 3:
@@ -556,41 +620,108 @@ class LiveARSession:
         if K.shape != (3, 3) or not np.isfinite(K).all():
             raise ValueError("K must be a finite 3x3 matrix")
         start = time.perf_counter()
+        occ_enabled = compare_split or (
+            self.enable_occlusion if enable_occlusion is None else bool(enable_occlusion)
+        )
+        tracking_kwargs = {}
+        if foreground_mask is not None:
+            foreground_mask = np.asarray(foreground_mask)
+            if foreground_mask.dtype != bool or foreground_mask.shape != rgb.shape[:2]:
+                raise ValueError("foreground_mask must be a current-frame HxW boolean mask")
+            if occ_enabled:
+                tracking_kwargs["exclude_mask"] = foreground_mask
         gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-        dt = self._dt(timestamp_s)
-
+        arrival = time.monotonic()
         track_start = time.perf_counter()
         if self._instant_target is not None:
             tracked, overlay = self._instant_target.update(
-                rgb, K, int(frame_id), timestamp_s=timestamp_s,
+                rgb, K, int(frame_id), timestamp_s=timestamp_s, **tracking_kwargs,
             )
         else:
-            tracked = self.tracker.update(rgb, K, int(frame_id), timestamp_s=timestamp_s)
+            tracked = self.tracker.update(rgb, K, int(frame_id), timestamp_s=timestamp_s,
+                                          **tracking_kwargs)
+        rejected = tracked.reason == "out_of_order_frame"
+        if self._instant_target is None:
+            # Fatal ordering failures still reach the overlay's no-coast path.
+            dt = 0. if rejected else self._dt(timestamp_s, arrival)
+            # A timed loss can consume the mixed interval before remeasurement.
+            # Let the overlay retain the velocity floor without extending coast.
+            mixed = (not rejected and timestamp_s is not None and self._untimed_motion_s
+                     and not self.overlay.coast_elapsed_s)
             overlay = self.overlay.step(
                 tracked, k=K, image_shape=rgb.shape[:2], model_points=self.model_points,
-                dt=dt, gray=gray,
+                dt=dt, gray=gray, mixed_velocity_floor_s=1. / self.fps_hint if mixed else 0.,
+                **tracking_kwargs,
             )
+            if timestamp_s is None and self._last_timestamp_s is not None:
+                self._untimed_motion_s += dt
+        if not rejected:
+            if timestamp_s is not None:
+                self._last_timestamp_s = float(timestamp_s)
+                self._untimed_motion_s = 0.
+            self._last_step_mono = arrival
         track_ms = 1000.0 * (time.perf_counter() - track_start)
 
         occ_start = time.perf_counter()
+        estimated = None
         visibility = None
         occluded_fraction = 0.0
-        occ_enabled = self.enable_occlusion if enable_occlusion is None else bool(enable_occlusion)
+        renderable = overlay.render_pose is not None and overlay.alpha > 1e-3
+        # A rejected input is neither a dropout nor a change of masking mode.
+        if rejected:
+            occ_enabled = False
+        elif not occ_enabled:
+            self.break_occlusion_history()
+        elif self._occlusion_gap_frames is not None:
+            # Retain the reference through a brief dropout, but never beyond
+            # the longest supported coast. Check capture time before recovery
+            # so even a gap with few delivered frames cannot revive stale masks.
+            # Without capture timestamps, processing latency is not scene time.
+            if timestamp_s is not None:
+                anchor = self._last_occlusion_s
+                if anchor is None:
+                    anchor = self._first_timed_loss_s
+                if anchor is not None and self._last_timestamp_s - anchor > self._occlusion_hold_s:
+                    self.break_occlusion_history()
         if occ_enabled and self.occluder is None:
             # Construct lazily on the caller thread. On Windows each WGL context is
             # thread-affine, so this must never move into the relocalizer worker.
             self.occluder = ForegroundOccluderEstimator(
                 self.verts, self.uvs, self.faces, self.texture_rgb
             )
-        if (occ_enabled and self.occluder is not None and overlay.render_pose is not None
-                and overlay.alpha > 1e-3):
+        if occ_enabled and self.occluder is not None and renderable:
             estimated = self.occluder.estimate(rgb, K, overlay.render_pose)
-            visibility = estimated.visibility_alpha
+            renderable = estimated.valid
+            if estimated.pose_suspect and overlay.measured_pose is None:
+                # Contradicted predictions are not a source for another coast.
+                # Invalidate the shared overlay (also used by pose-only updates)
+                # and the current repaint transform, but leave tracking intact.
+                self.overlay.reset()
+                overlay = OverlayFrame("LOST", overlay.measured_state, None, None,
+                                       0., 0, False, estimated.reason)
+            if renderable:
+                self._occlusion_gap_frames = 0
+                # An untimed estimate keeps the last known capture anchor;
+                # processing latency cannot extend its validity.
+                self._last_occlusion_s = self._last_timestamp_s
+                self._first_timed_loss_s = None
+                visibility = estimated.overlay_visibility(raised=self.allow_model_overhang)
+                if foreground_mask is not None:
+                    visibility[foreground_mask] = 0.
             occluded_fraction = float(estimated.occluded_fraction)
+        if not rejected and not renderable and self._occlusion_gap_frames is not None:
+            self._occlusion_gap_frames += 1
+            # A timed loss bounds the age of an untimed reference from below.
+            # Keep the missed-frame limit too: the true capture time is unknown.
+            if self._last_occlusion_s is None and self._first_timed_loss_s is None:
+                self._first_timed_loss_s = self._last_timestamp_s
+            if (self._last_occlusion_s is None or timestamp_s is None) and (
+                    self._occlusion_gap_frames > self._occlusion_hold_frames):
+                self.break_occlusion_history()
         occlusion_ms = 1000.0 * (time.perf_counter() - occ_start)
 
         composite_start = time.perf_counter()
-        if overlay.render_pose is None or overlay.alpha <= 1e-3:
+        if not renderable:
             with_occlusion = rgb.copy()
             painted_pixels = 0
         else:
@@ -599,7 +730,7 @@ class LiveARSession:
                 visibility_alpha=visibility,
             )
         if compare_split:
-            if overlay.render_pose is not None and overlay.alpha > 1e-3:
+            if renderable:
                 without_occlusion, _ = self.compositor.composite(
                     rgb, K, overlay.render_pose, alpha_mult=overlay.alpha,
                     visibility_alpha=None,
@@ -619,7 +750,8 @@ class LiveARSession:
         composite_ms = 1000.0 * (time.perf_counter() - composite_start)
 
         total_before_hud = 1000.0 * (time.perf_counter() - start)
-        self._fps = 0.82 * self._fps + 0.18 * max(0.1, 1000.0 / max(total_before_hud, 1e-6))
+        if not rejected:
+            self._fps = 0.82 * self._fps + 0.18 * max(0.1, 1000.0 / max(total_before_hud, 1e-6))
         if draw_hud:
             self._draw_hud(composited, track_ms, occlusion_ms, composite_ms, overlay.display_state,
                            occluded_fraction)
@@ -634,7 +766,7 @@ class LiveARSession:
             alpha=float(overlay.alpha), occluded_fraction=occluded_fraction,
             painted_pixels=int(painted_pixels), pose_source=statistics.get("poseSource"),
             total_ms=total_ms, track_ms=track_ms, occlusion_ms=occlusion_ms,
-            composite_ms=composite_ms,
+            composite_ms=composite_ms, occlusion_result=estimated,
         )
 
     def _draw_hud(self, image, track_ms, occlusion_ms, composite_ms, state, occluded):
@@ -661,43 +793,19 @@ class LiveARSession:
 
     def reset(self) -> None:
         self._ensure_open()
+        self._occlusion_gap_frames = None
+        self._last_occlusion_s = None
+        self._first_timed_loss_s = None
         if self._instant_target is not None:
             self._instant_target.reset()
-            if self.occluder is not None:
-                self.occluder.reset()
-            self._last_timestamp_s = None
-            self._last_step_mono = None
-            self._fps = self.fps_hint
-            return
-        runner = getattr(self.tracker, "_async_runner", None)
-        if runner is not None:
-            runner.invalidate()
-        self.fast_tracker = self.tracker.fast
-        self.fast_tracker.reset_temporal()
-        self.tracker._last_pose = None
-        self.tracker._last_frame_id = None
-        self.tracker._last_pose_step = 0
-        self.tracker._last_pose_frame_id = None
-        self.tracker._last_pose_time_s = None
-        self.tracker._last_async_blackout = None
-        self.tracker._step_count = 0
-        self.fast_tracker._last_frame_id = None
-        self.fast_tracker._last_timestamp_s = None
-        self.fast_tracker._last_timestamp_frame_id = None
-        self.tracker._lock_support = 0
-        self.tracker._replenish_without_anchor = 0
-        self.tracker._had_symmetry_competitor = False
-        self.tracker._last_reloc_iter = -999
-        self.tracker._last_submit = None
-        self.tracker._async_input = None
-        self.tracker._twin_tracks.clear()
-        self.tracker._challenger = None
-        self.tracker._frame_ring.clear()
-        self.tracker._timestamps.clear()
-        self.overlay.reset()
+        else:
+            self.tracker.reset()
+            self.fast_tracker = self.tracker.fast
+            self.overlay.reset()
         if self.occluder is not None:
             self.occluder.reset()
         self._last_timestamp_s = None
+        self._untimed_motion_s = 0.
         self._last_step_mono = None
         self._fps = self.fps_hint
 

@@ -14,7 +14,8 @@ import numpy as np
 from PIL import Image
 
 from bench.cad_onboarding import _TexturedRenderer
-from bench.design_generator import asset_from_image, asset_from_prompt
+from bench.design_generator import GeneratedAsset, asset_from_image, asset_from_prompt
+from bench.occlusion_mask import OcclusionResult
 from bench.gpu_model_overlay import GpuModelOverlayCompositor, SurfaceMount
 from bench.live_pipeline import (
     DropOldestCamera, LiveARSession, PlacementConfig, estimate_pinhole_K,
@@ -93,6 +94,511 @@ def _model_compositors(compositor):
 
 
 class LivePipelineTests(unittest.TestCase):
+    def test_exhausted_cad_interval_restarts_only_unobservable_velocity(self):
+        from bench.motion_model import OverlayStateMachine
+
+        rgb = np.full((120, 160, 3), 80, np.uint8)
+        K = estimate_pinhole_K(160, 120)
+        points = np.array([[-.1, -.1, 0], [.1, -.1, 0], [.1, .1, 0], [-.1, .1, 0]])
+        still = mock.Mock(state="tracking", rotation=np.eye(3), translation=np.array([0., 0., .5]),
+                          reason=None, statistics={})
+        jitter = mock.Mock(state="tracking", rotation=np.eye(3), translation=np.array([.0002, 0., .5]),
+                           reason=None, statistics={})
+        lost = mock.Mock(state="lost", rotation=None, translation=None, reason=None, statistics={})
+        for intervening, residual in (
+            (still, -.06), (lost, -.06), (lost, .001),
+            (still, .0002), (still, .0005), (still, .001), (still, .002),
+        ):
+            tracker, compositor = mock.Mock(), mock.Mock()
+            tracker.update.side_effect = [still, still, intervening, jitter] + [lost] * 4
+            compositor.composite.return_value = (rgb, 10)
+            overlay = OverlayStateMachine()
+            with self.subTest(intervening=intervening.state, residual=residual), LiveARSession(
+                verts=points, uvs=[], faces=[], texture_rgb=[], tracker=tracker, relocalizer=None,
+                fast_tracker=tracker.fast, overlay=overlay, scorer=None, occluder=None,
+                compositor=compositor, model_points=points, fps_hint=30, async_mode=False,
+                enable_occlusion=False,
+            ) as session, mock.patch("bench.live_pipeline.time.monotonic",
+                                     side_effect=[10., 10.03, 10.09 - residual, 10.18,
+                                                  10.21, 10.24, 10.27, 10.30]):
+                for i, stamp in enumerate((1., 1.03, None, 1.09)):
+                    frame = session.step(rgb, K, i, timestamp_s=stamp)
+                self.assertEqual(frame.display_state, "TRACKING")
+                if intervening is lost:
+                    self.assertGreater(overlay.filter.vel[0], 0.)
+                    self.assertLess(overlay.filter.vel[0], .002)
+                    if residual > 0:
+                        self.assertAlmostEqual(overlay.filter.vel[0], overlay.filter.vel_beta * .0002 / .06)
+                else:
+                    if residual < 0:
+                        np.testing.assert_array_equal(overlay.filter.vel, np.zeros(3))
+                    else:
+                        self.assertAlmostEqual(overlay.filter.vel[0], overlay.filter.vel_beta * .0002 * 30)
+                    for i in range(4, 8):
+                        coast = session.step(rgb, K, i, timestamp_s=1. + .03*i)
+                        self.assertEqual(coast.display_state, "COASTING")
+                        self.assertAlmostEqual(overlay.coast_elapsed_s, .03 * (i - 3))
+                        if residual < 0:
+                            self.assertAlmostEqual(coast.render_pose[0, 3], .0002)
+                        else:
+                            self.assertLess(abs(coast.render_pose[0, 3] - .0002), .0002)
+
+    def test_cad_mixed_velocity_floor_survives_timed_loss_for_one_measurement(self):
+        from bench.motion_model import OverlayStateMachine
+
+        rgb = np.full((120, 160, 3), 80, np.uint8)
+        K = estimate_pinhole_K(160, 120)
+        points = np.array([[-.1, -.1, 0], [.1, -.1, 0], [.1, .1, 0], [-.1, .1, 0]])
+        still = mock.Mock(state="tracking", rotation=np.eye(3), translation=np.array([0., 0., .5]),
+                          reason=None, statistics={})
+        jitter = mock.Mock(state="tracking", rotation=np.eye(3), translation=np.array([.0002, 0., .5]),
+                           reason=None, statistics={})
+        lost = mock.Mock(state="lost", rotation=None, translation=None, reason=None, statistics={})
+        for third_stamp in (None, 1.0898):
+            tracker, compositor = mock.Mock(), mock.Mock()
+            tracker.update.side_effect = [still, still, still, lost, jitter, lost, still]
+            compositor.composite.return_value = (rgb, 10)
+            overlay = OverlayStateMachine()
+            with self.subTest(third_stamp=third_stamp), LiveARSession(
+                verts=points, uvs=[], faces=[], texture_rgb=[], tracker=tracker, relocalizer=None,
+                fast_tracker=tracker.fast, overlay=overlay, scorer=None, occluder=None,
+                compositor=compositor, model_points=points, fps_hint=30, async_mode=False,
+                enable_occlusion=False,
+            ) as session, mock.patch("bench.live_pipeline.time.monotonic",
+                                     side_effect=[10., 10.03, 10.0898, 10.09, 10.0902, 10.1002, 10.1102]):
+                for i, stamp in enumerate((1., 1.03, third_stamp, 1.09)):
+                    frame = session.step(rgb, K, i, timestamp_s=stamp)
+                self.assertEqual(frame.display_state, "COASTING")
+                self.assertAlmostEqual(overlay.coast_elapsed_s, .0002)
+                session.step(rgb, K, 4, timestamp_s=1.0902)
+                interval = 1. / 30 if third_stamp is None else .0004
+                beta = overlay.filter.vel_beta
+                self.assertAlmostEqual(overlay.filter.vel[0], beta * .0002 / interval)
+                coast = session.step(rgb, K, 5, timestamp_s=1.1002)
+                self.assertEqual(coast.display_state, "COASTING")
+                self.assertAlmostEqual(overlay.coast_elapsed_s, .01)
+                if third_stamp is None:
+                    self.assertLess(abs(coast.render_pose[0, 3] - .0002), .0002)
+                # The next fully timed measurement uses its own 20 ms gap.
+                prior = overlay.filter.vel[0]
+                session.step(rgb, K, 6, timestamp_s=1.1102)
+                self.assertAlmostEqual(overlay.filter.vel[0], (1 - beta) * prior - beta * .0002 / .02)
+
+    def test_first_timed_loss_bounds_untimed_mask_without_extending_frame_budget(self):
+        rgb = np.zeros((12, 16, 3), np.uint8)
+        mask = np.ones(rgb.shape[:2], bool)
+        for losses, recovery, expired in ((1, 5., True), (1, 1.05, False), (7, 1.08, True)):
+            tracker, overlay, occluder, compositor = (mock.Mock() for _ in range(4))
+            occluder.estimate.return_value = OcclusionResult(
+                mask.astype(np.float32), ~mask, mask, 1., 0., False, 0.)
+            compositor.composite.return_value = (rgb, 10)
+            with self.subTest(losses=losses, recovery=recovery), LiveARSession(
+                verts=[], uvs=[], faces=[], texture_rgb=[], tracker=tracker, relocalizer=None,
+                fast_tracker=tracker.fast, overlay=overlay, scorer=None, occluder=occluder,
+                compositor=compositor, model_points=[], fps_hint=30, async_mode=False,
+                enable_occlusion=True,
+            ) as session, mock.patch("bench.live_pipeline.time.monotonic", side_effect=range(100)):
+                state = overlay.step.return_value
+                state.render_pose, state.alpha = np.eye(4), 1.
+                session.step(rgb, np.eye(3), 0)
+                state.render_pose = None
+                for i in range(losses):
+                    session.step(rgb, np.eye(3), i + 1, timestamp_s=1. + .01*i)
+                state.render_pose = np.eye(4)
+                session.step(rgb, np.eye(3), losses + 1, timestamp_s=recovery)
+                self.assertEqual(occluder.reset.call_count, int(expired))
+
+    def test_cad_mixed_capture_clock_preserves_coast_and_mask_budgets(self):
+        from bench.motion_model import OverlayStateMachine
+
+        rgb = np.full((120, 160, 3), 80, np.uint8)
+        K = estimate_pinhole_K(160, 120)
+        points = np.array([[-.1, -.1, 0], [.1, -.1, 0], [.1, .1, 0], [-.1, .1, 0]])
+        mask = np.ones(rgb.shape[:2], bool)
+        measured = mock.Mock(state="tracking", rotation=np.eye(3),
+                             translation=np.array([0., 0., .5]), reason=None, statistics={})
+        missing = mock.Mock(state="lost", rotation=None, translation=None, reason=None, statistics={})
+        for stamps, coast_s in (
+            ((1., 1.03, None, 2.), None),
+            ((1., 1.03, 1.06, 2.), None),
+            ((1., 1.03, None, 1.17), .14),
+            ((1., 1.03, 1.06, 1.17), .14),
+            ((None, None, None, None), .06),
+        ):
+            tracker, occluder, compositor = mock.Mock(), mock.Mock(), mock.Mock()
+            tracker.update.side_effect = [measured, measured, missing, missing]
+            occluder.estimate.return_value = OcclusionResult(
+                mask.astype(np.float32), ~mask, mask, 1., 0., False, 0.)
+            compositor.composite.return_value = (rgb, 10)
+            overlay = OverlayStateMachine()
+            with self.subTest(stamps=stamps), LiveARSession(
+                verts=points, uvs=[], faces=[], texture_rgb=[], tracker=tracker, relocalizer=None,
+                fast_tracker=tracker.fast, overlay=overlay, scorer=None, occluder=occluder,
+                compositor=compositor, model_points=points, fps_hint=30, async_mode=False,
+                enable_occlusion=True,
+            ) as session, mock.patch("bench.live_pipeline.time.monotonic",
+                                     side_effect=[10., 10.03, 10.06, 10.09]):
+                frames = [session.step(rgb, K, i, timestamp_s=ts) for i, ts in enumerate(stamps)]
+                self.assertEqual(frames[2].display_state, "COASTING")
+                self.assertIsNotNone(frames[2].occlusion_result)
+                if coast_s is None:
+                    self.assertEqual(frames[3].display_state, "LOST")
+                    self.assertEqual(frames[3].painted_pixels, 0)
+                    occluder.reset.assert_called_once_with()
+                else:
+                    self.assertEqual(frames[3].display_state, "COASTING")
+                    self.assertAlmostEqual(overlay.coast_elapsed_s, coast_s)
+                    occluder.reset.assert_not_called()
+
+    def test_rejected_observations_preserve_session_clock_and_occlusion_budget(self):
+        from bench.motion_model import OverlayFrame
+
+        rgb = np.full((12, 16, 3), 35, np.uint8)
+        mask = np.ones(rgb.shape[:2], bool)
+        estimate = OcclusionResult(mask.astype(np.float32), ~mask, mask, 1., 0., False, 0.)
+        pose = np.eye(4)
+        good = OverlayFrame("TRACKING", "tracking", pose, pose, 1., 0, False)
+        lost = OverlayFrame("LOST", "lost", None, None, 0., 0, False)
+        for instant in (False, True):
+            tracker, overlay, occluder, compositor = (mock.Mock() for _ in range(4))
+            occluder.estimate.return_value = estimate
+            compositor.composite.return_value = (rgb, 10)
+            with self.subTest(instant=instant), LiveARSession(
+                verts=[], uvs=[], faces=[], texture_rgb=[], tracker=tracker, relocalizer=None,
+                fast_tracker=tracker.fast, overlay=overlay, scorer=None, occluder=occluder,
+                compositor=compositor, model_points=[], fps_hint=30, async_mode=False,
+                enable_occlusion=True, instant_target=tracker if instant else None,
+            ) as session:
+                def respond(frame, reason=None):
+                    result = mock.Mock(reason=reason, statistics={})
+                    tracker.update.return_value = (result, frame) if instant else result
+                    overlay.step.return_value = frame
+
+                def clocks():
+                    return (session._last_timestamp_s, session._last_step_mono, session._fps,
+                            session._last_occlusion_s, session._occlusion_gap_frames)
+
+                respond(good)
+                session.step(rgb, np.eye(3), 1, timestamp_s=1.)
+                respond(lost)
+                session.step(rgb, np.eye(3), 2, timestamp_s=1.03)
+                saved = clocks()
+                self.assertEqual(saved[-1], 1)
+                tracker.update.side_effect = ValueError("invalid capture")
+                with self.assertRaises(ValueError):
+                    session.step(rgb, np.eye(3), 3, timestamp_s=2.)
+                tracker.update.side_effect = None
+                self.assertEqual(clocks(), saved)
+
+                respond(lost, "out_of_order_frame")
+                for ts, enabled in ((None, True), (3., True), (1., False), (float("nan"), False)):
+                    rejected = session.step(rgb, np.eye(3), 3, timestamp_s=ts, enable_occlusion=enabled)
+                    self.assertEqual(rejected.display_state, "LOST")
+                    self.assertIsNone(rejected.render_pose)
+                    self.assertEqual(rejected.painted_pixels, 0)
+                    self.assertIsNone(rejected.occlusion_result)
+                    np.testing.assert_array_equal(rejected.composited_rgb, rgb)
+                    self.assertEqual(clocks(), saved)
+                occluder.reset.assert_not_called()
+                occluder.estimate.assert_called_once()
+                respond(good)
+                retry = session.step(rgb, np.eye(3), 3, timestamp_s=1.07)
+                self.assertIs(retry.occlusion_result, estimate)
+                if not instant:
+                    self.assertAlmostEqual(overlay.step.call_args.kwargs["dt"], .04)
+                    tracker.fast = mock.Mock()  # asynchronous catch-up may replace the fast tracker
+                session.reset()
+                tracker.reset.assert_called_once_with()
+                if not instant:
+                    self.assertIs(session.fast_tracker, tracker.fast)
+                    overlay.reset.assert_called_once_with()
+                self.assertEqual(clocks(), (None, None, 30., None, None))
+                self.assertEqual(session.step(rgb, np.eye(3), 0, timestamp_s=0.).painted_pixels, 10)
+
+    def test_suspect_coast_cannot_revive_before_measured_recovery(self):
+        from bench.test_instant_target import _texture
+
+        K = np.array([[400., 0, 200], [0, 400., 120], [0, 0, 1.]])
+        image = np.full((240, 400, 3), 35, np.uint8)
+        image[40:200, 80:200] = _texture(160, 120)
+        black, gray = np.zeros_like(image), np.full_like(image, 85)
+        for shape in ("planar", "cylinder"):
+            with self.subTest(shape=shape), LiveARSession.from_instant_target(
+                image, K, (80, 40, 200, 200), shape=shape,
+            ) as session:
+                for i in range(2):
+                    tracked = session.step(image, K, i, timestamp_s=i/30)
+                self.assertGreater(tracked.painted_pixels, 0)
+                rejected = session.step(black, K, 2, timestamp_s=2/30, compare_split=True)
+                self.assertTrue(rejected.occlusion_result.pose_suspect)
+                self.assertEqual(rejected.painted_pixels, 0)
+                self.assertIsNone(rejected.measured_pose)
+                # A paused repaint must not inherit a drawable transform.
+                self.assertIsNone(rejected.render_pose)
+                self.assertEqual(rejected.alpha, 0.)
+                for i, frame in enumerate((black, black, gray, gray), 3):
+                    if shape == "cylinder":
+                        # Pose-only updates bypass LiveARSession.step.
+                        _, state = session.tracker.update(frame, K, i, timestamp_s=i/30)
+                    else:
+                        state = session.step(frame, K, i, timestamp_s=i/30, compare_split=i == 6)
+                        self.assertEqual(state.painted_pixels, 0)
+                    self.assertIsNone(state.measured_pose)
+                    self.assertIsNone(state.render_pose)
+                    self.assertEqual(state.alpha, 0.)
+                for i in (7, 8):
+                    recovered = session.step(image, K, i, timestamp_s=i/30)
+                self.assertIsNotNone(recovered.measured_pose)
+                self.assertGreater(recovered.painted_pixels, 0)
+
+    def test_occlusion_expires_after_pose_loss_not_slow_processing(self):
+        from bench.occlusion_mask import ForegroundOccluderEstimator
+        from bench.test_occlusion_mask import ForegroundOcclusionTests, textured_box
+
+        scene = ForegroundOcclusionTests()
+        args = textured_box()
+        pose = scene.pose()
+        with _TexturedRenderer(*args) as scene.camera:
+            blocked, _, bar = scene.scene(pose, bar_start=.30)
+            clean, _, _ = scene.scene(pose)
+        state = mock.Mock(alpha=1.)
+        target, compositor = mock.Mock(), mock.Mock()
+        target.update.return_value = (mock.Mock(), state)
+        compositor.composite.side_effect = lambda rgb, *args, **kwargs: (rgb, 0)
+        estimator = ForegroundOccluderEstimator(*args)
+        with LiveARSession(
+            verts=args[0], uvs=args[1], faces=args[2], texture_rgb=args[3], tracker=target,
+            instant_target=target, relocalizer=None, fast_tracker=None, overlay=None,
+            scorer=None, occluder=estimator, compositor=compositor, model_points=args[0],
+            fps_hint=30, async_mode=False, enable_occlusion=True,
+        ) as session, mock.patch.object(estimator, "reset", wraps=estimator.reset) as reset:
+            for timed, missing, delay, expired in (
+                (True, 60, 0., True), (True, 1, .5, True), (True, 1, 0., False),
+                (False, 8, 0., True), (False, 1, 0., False), (False, 0, 0., False),
+            ):
+                with self.subTest(timed=timed, missing=missing, delay=delay):
+                    session.reset()
+                    reset.reset_mock()
+                    with mock.patch("bench.live_pipeline.time.monotonic", side_effect=range(1000)):
+                        for i in range(8 + missing):
+                            lost = 7 <= i < 7 + missing
+                            state.render_pose = state.measured_pose = None if lost else pose
+                            ts = i / 30 + (delay if i == 7 + missing else 0.) if timed else None
+                            result = session.step(blocked if i < 7 else clean, scene.K, i, timestamp_s=ts)
+                    self.assertEqual(reset.call_count, int(expired))
+                    self.assertEqual(result.occlusion_result.occluder_mask[bar].any(), not expired)
+                    if expired:
+                        self.assertEqual(result.occluded_fraction, 0.)
+
+    def test_disabled_frames_break_occlusion_history_once(self):
+        from bench.occlusion_mask import ForegroundOccluderEstimator
+        from bench.test_occlusion_mask import ForegroundOcclusionTests, textured_box
+
+        args = textured_box()
+        scene = ForegroundOcclusionTests()
+        pose = scene.pose()
+        with _TexturedRenderer(*args) as scene.camera:
+            blocked, _, bar = scene.scene(pose, bar_start=.30)
+            clean, _, _ = scene.scene(pose)
+        overlay, tracker, compositor = mock.Mock(), mock.Mock(), mock.Mock()
+        state = mock.Mock(render_pose=pose, measured_pose=pose, alpha=1.)
+        overlay.step.return_value = state
+        compositor.composite.side_effect = lambda rgb, *args, **kwargs: (rgb, 0)
+        estimator = ForegroundOccluderEstimator(*args)
+        with LiveARSession(
+            verts=args[0], uvs=args[1], faces=args[2], texture_rgb=args[3], tracker=tracker,
+            relocalizer=None, fast_tracker=None, overlay=overlay, scorer=None, occluder=estimator,
+            compositor=compositor, model_points=args[0], fps_hint=30, async_mode=False,
+            enable_occlusion=True,
+        ) as session, mock.patch.object(estimator, 'reset', wraps=estimator.reset) as reset:
+            for i in range(7):
+                result = session.step(blocked, scene.K, i, timestamp_s=i/30,
+                                      compare_split=i == 6, enable_occlusion=i != 6)
+            self.assertGreater(result.occluded_fraction, .25)
+            with self.assertRaises(ValueError):
+                session.step(clean, scene.K, 7, enable_occlusion=False, foreground_mask=bar[:-1])
+            state.render_pose = None
+            session.step(clean, scene.K, 7, timestamp_s=7/30)
+            state.render_pose = pose
+            reset.assert_not_called()
+            for i in range(8, 68):
+                session.step(clean, scene.K, i, timestamp_s=i/30, enable_occlusion=False)
+            resumed = session.step(clean, scene.K, 68, timestamp_s=68/30)
+            self.assertEqual(resumed.occluded_fraction, 0.)
+            self.assertFalse(resumed.occlusion_result.occluder_mask[bar].any())
+            reset.assert_called_once_with()
+            tracker.reset.assert_not_called()
+
+    def test_scanned_cylinder_snaps_radially_without_tilting_or_changing_arc(self):
+        from bench.live_pipeline import _apply_placement
+
+        # A tapered wall is 4 mm beyond the fitted cylinder at y=20 mm.
+        # Its sloping face normals must not tilt the upright artwork.
+        angles = np.array([-.6, 0., .3, .6])
+        verts = np.array([[-r*np.sin(a), y, .04-r*np.cos(a)]
+                          for y, r in ((-.03, .034), (.03, .046)) for a in angles])
+        n = len(angles)
+        faces = np.array([tri for i in range(n-1)
+                          for tri in ((i, i+1, i+n), (i+1, i+n+1, i+n))])
+        base = SurfaceMount(np.zeros(3), *np.diag([-1., 1., -1.]), cylinder_radius_m=.04)
+        for angle, y in ((0., .02), (.3, .02), (.3, -.02)):
+            cfg = PlacementConfig(offset_u_m=.04*angle, offset_v_m=y, lift_m=.003)
+            placed, = _apply_placement((base,), cfg, verts=verts, faces=faces)
+            radial = np.array([-np.sin(angle), 0., -np.cos(angle)])
+            expected = np.array([0., y, .04]) + (.04 + .2*y)*radial
+            self.assertTrue(placed.supported)
+            np.testing.assert_allclose(placed.origin, expected, atol=1e-9)
+            np.testing.assert_allclose(placed.normal, radial, atol=1e-9)
+            np.testing.assert_allclose(placed.bitangent, base.bitangent, atol=1e-9)
+            np.testing.assert_allclose(placed.tangent, np.cross(base.bitangent, radial), atol=1e-9)
+            self.assertEqual(placed.cylinder_radius_m, base.cylinder_radius_m)
+            self.assertEqual(placed.lift_m, base.lift_m + cfg.lift_m)
+
+    def test_cylinder_support_and_decal_rim_without_occlusion(self):
+        from bench.live_pipeline import _apply_placement, _asset_compositor
+
+        angles = np.linspace(-.65, .65, 17)
+        radius = .04
+        verts = np.array([[-radius*np.sin(a), y, radius*(1-np.cos(a))]
+                          for y in (-.06, .06) for a in angles])
+        n = len(angles)
+        faces = np.array([tri for i in range(n-1)
+                          for tri in ((i, i+1, i+n), (i+1, i+n+1, i+n))])
+        mount = SurfaceMount(np.zeros(3), *np.diag([-1., 1., -1.]), cylinder_radius_m=radius)
+        for move in (PlacementConfig(offset_v_m=.14), PlacementConfig(offset_u_m=.06)):
+            placed, = _apply_placement((mount,), move, verts=verts, faces=faces)
+            self.assertFalse(placed.supported)
+
+        art = np.full((8, 8, 4), 255, np.uint8)
+        asset = GeneratedAsset("decal_2d", "image", None, art, size_m=.105)
+        pose = np.eye(4)
+        pose[2, 3] = .4
+        K = np.array([[400., 0, 100], [0, 400., 100], [0, 0, 1.]])
+        rgb = np.zeros((201, 201, 3), np.uint8)
+        moved = _apply_placement((mount,), PlacementConfig(offset_v_m=.04))
+        with _asset_compositor(verts, faces, moved, asset, target_self_occlusion=True) as comp:
+            out, count = comp.composite(rgb, K, pose)
+            self.assertGreater(count, 1000)
+            self.assertFalse(out[161:].any())  # axial rim
+            self.assertFalse(out[:, :76].any() or out[:, 125:].any())  # partial arc
+            self.assertFalse(comp._texture.repeat_x or comp._texture.repeat_y)
+
+        # Opposite wall straddles the chart seam. A direct interpolation
+        # between +pi and -pi would cross the artwork at u=0.
+        opposite = verts.copy()
+        opposite[:, (0, 2)] *= -1
+        opposite[:, 2] += 2 * radius
+        with _asset_compositor(opposite, faces, (mount,), asset, target_self_occlusion=True) as comp:
+            pose[:3, :3] = np.diag([-1., 1., -1.])
+            self.assertEqual(comp.composite(rgb, K, pose)[1], 0)
+
+    def test_multiple_mounts_keep_unknown_exterior_masked(self):
+        rgb = np.zeros((48, 64, 3), np.uint8)
+        cad = np.zeros(rgb.shape[:2], bool)
+        cad[12:36, 16:48] = True
+        estimate = OcclusionResult(cad.astype(np.float32), np.zeros_like(cad),
+                                   cad, 1., 0., False, 0.)
+        overlay, occluder, compositor = mock.Mock(), mock.Mock(), mock.Mock()
+        overlay.step.return_value = mock.Mock(render_pose=np.eye(4), alpha=1., measured_pose=None)
+        occluder.estimate.return_value = estimate
+        compositor.composite.return_value = (rgb, 0)
+        mounts = (SurfaceMount(np.zeros(3), *np.eye(3)),
+                  SurfaceMount(np.zeros(3), *np.diag([-1., 1., -1.])))
+        with LiveARSession(
+            verts=np.eye(3), uvs=[], faces=[[0, 1, 2]], texture_rgb=[], tracker=mock.Mock(),
+            relocalizer=None, fast_tracker=None, overlay=overlay, scorer=None, occluder=occluder,
+            compositor=compositor, model_points=[], fps_hint=30, async_mode=False,
+            enable_occlusion=True, asset_mounts=mounts, asset=asset_from_prompt('gem', resolution=64),
+        ) as session:
+            frame = session.step(rgb, np.eye(3), 0)
+            live = compositor.composite.call_args.kwargs['visibility_alpha']
+            np.testing.assert_array_equal(live, cad)
+            self.assertFalse(session.allow_model_overhang)
+            repaint = frame.occlusion_result.overlay_visibility(raised=session.allow_model_overhang)
+            np.testing.assert_array_equal(repaint, live)
+
+    def test_occlusion_result_split_and_input_validation(self):
+        tracker, overlay, occluder = mock.Mock(), mock.Mock(), mock.Mock()
+        overlay.step.return_value = mock.Mock(render_pose=np.eye(4), alpha=1., measured_pose=None)
+        rgb = np.zeros((8, 8, 3), np.uint8)
+        mask = np.zeros((8, 8), bool)
+        estimate = OcclusionResult(mask.astype(np.float32), mask, ~mask, 0., 1., True, 0.)
+        occluder.estimate.return_value = estimate
+        compositor = mock.Mock()
+        compositor.composite.return_value = (rgb, 0)
+        with LiveARSession(
+            verts=[], uvs=[], faces=[], texture_rgb=[], tracker=tracker, relocalizer=None,
+            fast_tracker=None, overlay=overlay, scorer=None, occluder=occluder,
+            compositor=compositor, model_points=[], fps_hint=30, async_mode=False,
+            enable_occlusion=False,
+        ) as session:
+            with self.assertRaises(ValueError):
+                session.step(rgb, np.eye(3), 0, timestamp_s=1., foreground_mask=mask[:-1])
+            self.assertIsNone(session._last_timestamp_s)
+            self.assertIsNone(session._last_step_mono)
+            tracker.update.assert_not_called()
+            split = session.step(rgb, np.eye(3), 1, enable_occlusion=False, compare_split=True)
+            self.assertIs(split.occlusion_result, estimate)
+            compositor.composite.assert_not_called()
+            self.assertIsNone(session.step(rgb, np.eye(3), 2).occlusion_result)
+            occluder.estimate.assert_called_once()
+
+    def test_overhang_foreground_invalid_and_projected_hot_swap(self):
+        verts = np.array([[-.1, -.1, 0], [.1, -.1, 0], [.1, .1, 0], [-.1, .1, 0]])
+        faces = np.array([[0, 2, 1], [0, 3, 2]])
+        mount = SurfaceMount(np.zeros(3), *np.diag([-1., 1., -1.]))
+        pose = np.eye(4)
+        pose[2, 3] = 1.
+        K = np.array([[200., 0, 80], [0, 200., 80], [0, 0, 1.]])
+        rgb = np.zeros((161, 161, 3), np.uint8)
+        coverage = np.zeros(rgb.shape[:2], bool)
+        coverage[60:100, 60:100] = True
+        foreground = np.zeros_like(coverage)
+        foreground[:, 48:53] = True
+        foreground[:, 68:73] = True
+        estimate = OcclusionResult(coverage.astype(np.float32), foreground,
+                                   coverage, .875, .125, False, 0.)
+        tracker, overlay, occluder = mock.Mock(), mock.Mock(), mock.Mock()
+        overlay.step.return_value = mock.Mock(render_pose=pose, alpha=1., measured_pose=pose)
+        occluder.estimate.return_value = estimate
+        art = np.full((32, 32, 4), 255, np.uint8)
+        model = GeneratedAsset("model_3d", "prompt", None, art,
+                               vertices=verts * 2 + [0, 0, .01], faces=faces)
+        with LiveARSession(
+            verts=verts, uvs=[], faces=faces, texture_rgb=[], tracker=tracker,
+            relocalizer=None, fast_tracker=None, overlay=overlay, scorer=None,
+            occluder=occluder, compositor=mock.Mock(), model_points=verts,
+            fps_hint=30, async_mode=False, enable_occlusion=True, asset_mounts=(mount,),
+        ) as session:
+            session.set_asset(model)
+            current = np.zeros_like(coverage)
+            current[:, 106:110] = True
+            out = session.step(rgb, K, 0, foreground_mask=current).composited_rgb
+            self.assertTrue(out[80, 55].any())  # outside target, no foreground evidence
+            self.assertFalse(out[foreground | current].any())
+            np.testing.assert_array_equal(tracker.update.call_args.kwargs["exclude_mask"], current)
+            self.assertTrue(session.step(rgb, K, 1).composited_rgb[80, 108].any())
+            self.assertNotIn("exclude_mask", tracker.update.call_args.kwargs)
+            estimate.pose_suspect = True
+            self.assertEqual(session.step(rgb, K, 2).painted_pixels, 0)
+            estimate.pose_suspect = False
+            estimate.reason = "silhouette_too_small"
+            self.assertEqual(session.step(rgb, K, 3).painted_pixels, 0)
+            estimate.reason = None
+            session.set_placement(PlacementConfig(offset_u_m=.2))
+            self.assertEqual(session.step(rgb, K, 4, enable_occlusion=False).painted_pixels, 0)
+            session.set_placement(PlacementConfig(offset_u_m=.08))
+            for opacity in (255, 128, 0):
+                art[..., 3] = opacity
+                session.set_asset(GeneratedAsset("decal_2d", "image", None, art, size_m=.12))
+                out = session.step(rgb, K, 5, enable_occlusion=False).composited_rgb
+                self.assertFalse(out[~coverage].any())
+                if opacity == 255:
+                    opaque = out[80, 65].astype(float)
+                    self.assertGreater(opaque.min(), 30)
+                else:
+                    np.testing.assert_allclose(out[80, 65], opaque * opacity / 255., atol=2)
+
     def test_live_session_synthetic_sync_async(self):
         with tempfile.TemporaryDirectory() as directory:
             ply, tex, verts, uvs, faces, texture = _write_box(Path(directory))
@@ -356,6 +862,27 @@ class LivePipelineTests(unittest.TestCase):
             np.testing.assert_allclose(np.linalg.norm(delta - along_axis, axis=1),
                                        .04 + placed.lift_m, atol=1e-7)
 
+    def test_instant_model_roots_require_proxy_support_on_init_and_slide(self):
+        rgb = np.random.default_rng(29).integers(0, 256, (480, 640, 3), dtype=np.uint8)
+        K = estimate_pinhole_K(640, 480)
+        asset = asset_from_prompt("emerald gem", size_m=.018, resolution=64)
+        for shape in ("planar", "cylinder"):
+            with self.subTest(shape=shape), LiveARSession.from_instant_target(
+                rgb, K, (245, 190, 395, 290), shape=shape, physical_width_m=.06,
+                asset=asset, placement=PlacementConfig(offset_v_m=.05),
+            ) as session:
+                pose = session._instant_target.initial_pose
+                for move, supported in ((None, False), (PlacementConfig(offset_u_m=.025), True),
+                                        (PlacementConfig(offset_u_m=.04), False),
+                                        (PlacementConfig(offset_v_m=-.05), False),
+                                        (PlacementConfig(), True)):
+                    if move is not None:
+                        session.set_placement(move)
+                    self.assertEqual(session._asset_mounts[0].supported, supported)
+                    self.assertEqual(session.allow_model_overhang, supported)
+                    _, count = session.compositor.composite(rgb, K, pose)
+                    self.assertEqual(count > 0, supported)
+
     def test_cad_cylinder_auto_detection_and_flat_box_rejection(self):
         from bench.live_pipeline import _asset_mounts
 
@@ -377,6 +904,36 @@ class LivePipelineTests(unittest.TestCase):
                     self.assertAlmostEqual(mount.cylinder_radius_m, .04, delta=.002)
                 else:
                     self.assertIsNone(mount.cylinder_radius_m)
+
+    def test_short_round_can_prefers_walls_but_flat_box_keeps_caps(self):
+        from bench.live_pipeline import _asset_mounts
+
+        n = 64
+        theta = 2 * math.pi * np.arange(n) / n
+        circle = np.column_stack((np.cos(theta), np.sin(theta)))
+        a = np.arange(4 * n)
+        b = a - a % n + (a + 1) % n
+        rim = np.arange(n)
+        nxt = (rim + 1) % n
+        faces = np.vstack((np.column_stack((a, b, b+n)), np.column_stack((a, b+n, a+n)),
+                           np.column_stack((rim, np.full(n, 5*n), nxt)),
+                           np.column_stack((rim+4*n, nxt+4*n, np.full(n, 5*n+1)))))
+        for rounded in (True, False):
+            xy = circle if rounded else circle / np.max(np.abs(circle), axis=1)[:, None]
+            verts = np.column_stack((.032 * np.tile(xy, (5, 1)),
+                                     np.repeat(np.linspace(-.029, .029, 5), n)))
+            verts = np.vstack((verts, [[0., 0., -.029], [0., 0., .029]]))
+            mounts = _asset_mounts(verts, faces)
+            self.assertEqual(len(mounts), 4)
+            axes = [np.argmax(np.abs(m.normal)) for m in mounts]
+            if rounded:
+                self.assertCountEqual(axes, [0, 0, 1, 1])
+                self.assertTrue(all(m.cylinder_radius_m is not None for m in mounts))
+            else:
+                self.assertEqual(axes.count(2), 2)
+                self.assertTrue(all(m.cylinder_radius_m is None for m in mounts))
+            cap, = _asset_mounts(verts, faces, [[0, 0, 1]])
+            self.assertGreater(cap.normal[2], .99)
 
     def test_cad_surface_snapping_hugs_curved_ridge_when_sliding(self):
         u = np.linspace(-.06, .06, 61)
