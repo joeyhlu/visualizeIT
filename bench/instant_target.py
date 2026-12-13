@@ -41,6 +41,72 @@ def _visible_patch_support(reference, live, valid):
             ((a*b).sum(axis=1) > floor*np.sqrt(aa*bb)))
 
 
+def _anchor_scores(template, live, support, hidden):
+    """Return normalized correlations and, when masked, fully observed placements."""
+    if hidden is None:
+        scores = cv2.matchTemplate(live, template, cv2.TM_CCOEFF_NORMED, mask=support)
+        scores[~np.isfinite(scores)] = -1
+        return scores, None
+
+    # Six sliding sums on the intersection of lock and live support. Use
+    # double precision so subtracting the means is stable on flat backgrounds.
+    h, w = template.shape
+    rows, cols = live.shape[0] - h + 1, live.shape[1] - w + 1
+
+    def correlate(image, kernel):
+        result = cv2.filter2D(image, -1, kernel)
+        return result[h//2:h//2+rows, w//2:w//2+cols]
+
+    valid = (~hidden).astype(float)
+    weight = support.astype(float)
+    a, b = template * weight, live * valid
+    count = np.rint(correlate(valid, weight))
+    n = np.maximum(count, 1.)
+    sum_a, sum_b = correlate(valid, a), correlate(b, weight)
+    cov = correlate(b, a) - sum_a * sum_b / n
+    var_a = correlate(valid, a * a) - sum_a * sum_a / n
+    var_b = correlate(b * b, weight) - sum_b * sum_b / n
+    # Require at least as much observed as missing for a remote rival.
+    # Flat intersections have no correlation (allow for roundoff in sums).
+    total = weight.sum()
+    usable = (2 * count >= total) & (var_a > n * 1e-8) & (var_b > n * 1e-8)
+    scores = np.full_like(cov, -1.)
+    scores[usable] = cov[usable] / np.sqrt(var_a[usable] * var_b[usable])
+    return scores, count == total
+
+
+def _anchor_near_bound(template, live, support, hidden, search):
+    """Bound positive correlation at partially hidden positions in the 3x3 reference."""
+    support = support != 0
+    values = template[support].astype(float)
+    energy = np.sum((values - values.mean()) ** 2)
+    if not energy > 0:
+        return 1.
+    height, width = template.shape
+    bound = 0.
+    for v in range(search - 1, search + 2):
+        for u in range(search - 1, search + 2):
+            region = np.s_[v:v+height, u:u+width]
+            if not np.any(hidden[region] & support):
+                continue
+            visible = support & ~hidden[region]
+            a = template[visible].astype(float)
+            b = live[region][visible].astype(float)
+            if a.size < 2:
+                return 1.
+            # For positive correlation r, fitting template ~ gain*live + bias
+            # on the full support costs energy*(1-r²). Even arbitrary hidden
+            # values cannot lower that cost below the best visible-only fit.
+            a -= a.mean()
+            b -= b.mean()
+            variance = b @ b
+            if not variance > 0:
+                return 1.
+            residual = a - max(0., (a @ b) / variance) * b
+            bound = max(bound, math.sqrt(max(0., 1. - (residual @ residual) / energy)))
+    return bound
+
+
 def _spatial_quota_indices(ranked, bbox_xyxy, max_features, grid):
     x0, y0, x1, y1 = bbox_xyxy
     grid_h, grid_w = grid
@@ -257,6 +323,18 @@ class InstantSurfaceTarget:
         obj._last_pose = pose.copy()
         obj._identity_disputed = False
         obj._flow_gap = False
+        if shape == 'cylinder':
+            # Small, fixed lock-frame patch around the mount. Approximate only
+            # this central region by its tangent plane, never the full cylinder.
+            radius = min(32, (x1 - x0) // 6, (y1 - y0) // 5)
+            center = ((x0 + x1) / 2, (y0 + y1) / 2)
+            outer = round(1.6 * radius)
+            obj._anchor_patch = cv2.getRectSubPix(gray, (2 * outer + 1,) * 2, center)
+            obj._anchor_radius = radius
+            obj._anchor_conflicts = 0
+            obj._anchor_plane = np.linalg.inv(K @ np.column_stack((pose[:3, :2], t))) @ np.array(
+                [[1., 0., center[0]], [0., 1., center[1]], [0., 0., 1.]])
+            obj._prepare_cylinder_artwork()
         views = _synthesize_views(obj.verts, obj.uvs, obj.faces, obj.texture_rgb,
                                   rgb, obj._bbox, K, pose)
         # In resampled views a dense texture can saturate a small raw ORB cap
@@ -708,6 +786,334 @@ class InstantSurfaceTarget:
                               {'inliers': len(pts), 'medianReprojectionErrorPixels': median,
                                'poseSource': 'planar_ippe'})
 
+    def _grazing_flow_extrapolates(self, result, K):
+        """Only an observed, one-sided flow fit can contradict the anchor."""
+        stats = result.statistics
+        n = stats.get('inliers')
+        residual = stats.get('medianReprojectionErrorPixels')
+        if (stats.get('poseSource') != 'tracked' or stats.get('freshInliers') != 0 or
+                not n or n < 3 or stats.get('flowInliers') != n or
+                residual is None or not math.isfinite(residual) or residual < 0):
+            return False
+        # Hybrid may have replaced its fast tracker after async catch-up.
+        # Only the verified prefix predates this frame's surface replenishment.
+        fast = self.hybrid.fast
+        pixels = fast.previous_pixels
+        if (getattr(fast, '_verified_frame_id', None) != result.frame_id or pixels is None or
+                len(pixels) != n + stats.get('replenishedTracks', 0) or
+                not np.isfinite(pixels[:n]).all()):
+            return False
+        hull = cv2.convexHull(np.asarray(pixels[:n], np.float32))
+        if len(hull) < 3:
+            return False
+        H = K @ np.column_stack((result.rotation[:, :2], result.translation)) @ self._anchor_plane
+        center = H[:2, 2] / H[2, 2]
+        outside = -cv2.pointPolygonTest(hull, tuple(center), True)
+        # Allow a generous residual margin plus the foreshortened radius
+        # of the lock patch, in current image pixels (local projection Jacobian).
+        margin = 3 * max(1., residual)
+        if outside <= margin:
+            return False
+        jacobian = (H[:2, :2] - center[:, None] * H[2, :2]) / H[2, 2]
+        radius = self._anchor_radius * np.linalg.svd(jacobian, compute_uv=False)[-1]
+        return outside > margin + radius
+
+    def _mark_cylinder_gap(self):
+        # A miss breaks a single correction streak, but cannot resolve an
+        # established conflict. Require a non-grazing pose or explicit reset.
+        if self._anchor_conflicts < 2:
+            self._anchor_conflicts = 0
+        self._flow_gap = True
+
+    def _reject_cylinder_lock(self):
+        """Purge rejected evidence without restarting the stream's descriptor cadence."""
+        self.overlay.reset()
+        iteration = self.hybrid.fast.iteration
+        self.hybrid.reset()  # Discard flow, pose prior and pending async generation.
+        self.hybrid.fast.iteration = iteration
+        self._mark_cylinder_gap()
+
+    def _verify_cylinder_anchor(self, result, gray, K, exclude_mask):
+        """Refine image-plane translation only, using the original lock, not accumulated flow."""
+        R, t = result.rotation, result.translation
+        facing = float(R[:, 2] @ t / np.linalg.norm(t))
+        # A thin, foreshortened patch cannot override geometric evidence.
+        # Grazing incidence alone does not imply a bad measurement.
+        if facing < .4:
+            if self._grazing_flow_extrapolates(result, K):
+                self._reject_cylinder_lock()
+                return TrackingResult(result.frame_id, 'lost', 'cylinder_anchor_extrapolated',
+                                      None, None, dict(result.statistics, anchorFacing=facing))
+            if self._anchor_conflicts < 2:
+                return result
+            self._reject_cylinder_lock()
+            return TrackingResult(result.frame_id, 'lost', 'cylinder_anchor_grazing', None, None,
+                                  dict(result.statistics, anchorFacing=facing))
+        prior_conflicts = self._anchor_conflicts
+        self._anchor_conflicts = 0
+        radius = self._anchor_radius
+        scale = self.initial_pose[2, 3] / t[2] * K[0, 0] / self._snapshot_K[0, 0]
+        half = min(40, round(radius * scale))
+        if half < 5:
+            return result
+        xy = (K @ t)[:2] / t[2]
+        x, y = np.rint(xy).astype(int)
+        search = min(48, 2 * half)
+        outer = self._anchor_patch.shape[0] // 2
+        border = min(64, round(outer * scale)) + search
+        h, w = gray.shape
+        if x < border or y < border or x + border >= w or y + border >= h:
+            return result
+        plane = K @ np.column_stack((R[:, :2], t)) @ self._anchor_plane
+
+        def match(rad, extent, *, ring=False):
+            patch = self._anchor_patch[outer-rad:outer+rad+1, outer-rad:outer+rad+1]
+            mask = np.ones_like(patch)
+            if ring:
+                mask[rad-radius:rad+radius+1, rad-radius:rad+radius+1] = 0
+            H = plane.copy()
+            H[:, 2] -= rad * (H[:, 0] + H[:, 1])
+            H[:2] += (extent - xy)[:, None] * H[2]
+            size = (2 * extent + 1,) * 2
+            template = cv2.warpPerspective(patch, H, size, borderMode=cv2.BORDER_REPLICATE)
+            support = cv2.warpPerspective(mask, H, size, flags=cv2.INTER_NEAREST)
+            if cv2.countNonZero(support) < max(49, template.size // 5):
+                return None
+            if cv2.meanStdDev(template, mask=support)[1][0, 0] < 8:
+                return None
+            b = extent + search
+            window = np.s_[y-b:y+b+1, x-b:x+b+1]
+            roi = gray[window]
+            hidden = None
+            if exclude_mask is not None and np.any(exclude_mask[window]):
+                hidden = exclude_mask[window].astype(bool, copy=False)
+            scores, complete = _anchor_scores(template, roi, support, hidden)
+            # Partial matches can challenge a peak, never nominate one.
+            eligible = scores if complete is None else np.where(complete, scores, -1.)
+            _, peak, _, (u, v) = cv2.minMaxLoc(eligible)
+            if peak < (.55 if ring else .75) or min(u, v, 2 * search - u, 2 * search - v) == 0:
+                return None
+            if max(abs(u - search), abs(v - search)) < 2:
+                return None
+            region = np.s_[v:v+size[1], u:u+size[0]]
+            if hidden is not None and np.any(hidden[region] & support):
+                return None
+            candidate = roi[region]
+            if cv2.meanStdDev(candidate, mask=support)[1][0, 0] < 8:
+                return None
+
+            def distinct(response, reference, observed, valid, missing):
+                best = response[v, u]
+                near = response[search-1:search+2, search-1:search+2].max()
+                if missing is not None:
+                    near = max(near, _anchor_near_bound(reference, observed, valid, missing, search))
+                cv2.circle(response, (u, v), max(2, half // 3), -1., -1)
+                return best - near >= .15 and best - response.max() >= .08
+
+            if not distinct(scores, template, roi, support, hidden):
+                # A stripe can obscure the displacement along its length.
+                # Fine print must independently confirm the SAME raw peak.
+                axis = 1 if template.mean(axis=1).var() >= template.mean(axis=0).var() else 0
+                # Both blurred endpoints must lie entirely inside support,
+                # including at the inner edge of the independent ring.
+                m = cv2.erode(support, np.ones((3, 3), np.uint8),
+                              borderType=cv2.BORDER_CONSTANT, borderValue=0)
+                active = (m[:, 1:] & m[:, :-1]) if axis else (m[1:] & m[:-1])
+                if cv2.countNonZero(active) < 49:
+                    return None
+
+                def gradients(image):
+                    smooth = cv2.GaussianBlur(image.astype(np.float32), (3, 3), .8)
+                    return np.diff(smooth, axis=axis)
+
+                lock, live = gradients(template), gradients(roi)
+                edges = None
+                if hidden is not None:
+                    # Neither blurred endpoint may introduce a mask edge.
+                    invalid = cv2.dilate(hidden.astype(np.uint8), None).astype(bool)
+                    edges = (invalid[:, 1:] | invalid[:, :-1]) if axis else (invalid[1:] | invalid[:-1])
+                aligned = live[v:v+lock.shape[0], u:u+lock.shape[1]]
+                if min(cv2.meanStdDev(q, mask=active)[1][0, 0] for q in (lock, aligned)) < 2:
+                    return None
+                detail, _ = _anchor_scores(lock, live, active, edges)
+                if detail[v, u] < .60 or not distinct(detail, lock, live, active, edges):
+                    return None
+            return np.array([x + u - search, y + v - search]) - xy, peak
+
+        center_match = match(radius, half)
+        if center_match is None:
+            return result
+        delta, peak = center_match
+        # The surrounding label must independently identify the displacement.
+        # A repeated central emblem alone is not sufficient to move the model.
+        ring_match = match(outer, border - search, ring=True)
+        if ring_match is None or np.linalg.norm(ring_match[0] - delta) > max(2., half * .2):
+            return result
+        if np.linalg.norm(delta) > max(3., half / 3):
+            self._anchor_conflicts = prior_conflicts + 1
+        refined = t.copy()
+        refined[:2] += np.linalg.solve(K[:2, :2], delta * t[2])
+        return TrackingResult(result.frame_id, result.state, result.reason, R, refined,
+                              dict(result.statistics, anchorCorrelation=peak, anchorOffsetPixels=delta.tolist()))
+
+    def _prepare_cylinder_artwork(self):
+        """Lift the inset lock grid once onto the estimated convex cylinder."""
+        x0, y0, x1, y1 = self._bbox
+        y, x = np.mgrid[:40, :40]
+        offsets = (np.stack((x, y), axis=-1) - 19.5) * (.75 / 40)
+        xy = offsets * [x1-x0, y1-y0] + [(x0+x1)/2, (y0+y1)/2]
+        h, w = self._snapshot_rgb.shape[:2]
+        valid, points = rasterize_surface_points(
+            self.verts, self.faces, self._snapshot_K, self.initial_pose, w, h, xy.reshape(-1, 2))
+        # Each vertical strip has a single outward normal. On this convex
+        # surface the supporting plane closest to a hit owns that point.
+        strip = self.verts[self.verts[:, 1] == self.verts[:, 1].min()]
+        normals = np.cross([0., 1., 0.], np.diff(strip, axis=0))
+        normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+        distances = points @ normals.T - (strip[:-1] * normals).sum(axis=1)
+        self._artwork_normals = normals[distances.argmax(axis=1)]
+        self._artwork_points = points
+        self._artwork_valid = valid
+        self._artwork_lock = cv2.remap(self._snapshot_rgb, xy.astype(np.float32), None, cv2.INTER_LINEAR)
+
+    def _confined_cylinder_band(self, result):
+        """Find one-sided lock support concentrated toward an outer strip."""
+        stats = result.statistics
+        fast = self.hybrid.fast
+        points = fast.previous_points
+        n = stats.get('inliers', 0)
+        if (fast._verified_frame_id != result.frame_id or points is None or n < 12 or
+                n != stats.get('flowInliers', 0) + stats.get('freshInliers', 0) or
+                len(points) != n + stats.get('replenishedTracks', 0)):
+            return None
+        # Newly lifted tracks can span the image but did not verify the fit.
+        cam = points[:n] + self.initial_pose[:3, 3]
+        if not np.isfinite(cam).all() or (cam[:, 2] <= 0).any():
+            return None
+        xy = (cam @ self._snapshot_K[:2].T) / cam[:, 2:3]
+        lo, hi = np.reshape(self._bbox, (2, 2))
+        # A few corner matches can escape a repeated band. Only audit if
+        # the center still lies outside the verified hull and the median
+        # support lies beyond an inner tile center.
+        offset = (xy - (lo + hi) / 2) / (hi - lo)
+        median = np.median(offset, axis=0)
+        axis = np.argmax(np.abs(median))
+        if abs(median[axis]) <= .75 / 8:
+            return None
+        hull = cv2.convexHull(offset.astype(np.float32))
+        if len(hull) < 3 or cv2.pointPolygonTest(hull, (0., 0.), False) >= 0:
+            return None
+        return np.indices((4, 4))[1-axis].ravel() == (3 if median[axis] > 0 else 0)
+
+    def _cylinder_artwork_conflicts(self, rgb, K, result, exclude_mask, *, band=None):
+        """Veto a partial logo match only when the surrounding print contradicts it."""
+        R, t = result.rotation, result.translation
+        # Avoid an identity veto on strongly foreshortened views.
+        if R[:, 2] @ t < .7 * np.linalg.norm(t):
+            return False
+        cam = self._artwork_points @ R.T + t
+        # Convexity makes front-facing facets self-occlusion free.
+        facing = (cam * (self._artwork_normals @ R.T)).sum(axis=1) < 0
+        valid = self._artwork_valid & facing & (cam[:, 2] > .03)
+        xy = np.zeros((len(cam), 2), np.float32)
+        xy[valid] = (cam[valid] @ K[:2].T) / cam[valid, 2:3]
+        live_xy = xy.reshape(40, 40, 2)
+        u, v = live_xy[..., 0], live_xy[..., 1]
+        valid = valid.reshape(40, 40)
+        valid &= (u >= 0) & (u < rgb.shape[1]-1) & (v >= 0) & (v < rgb.shape[0]-1)
+        if exclude_mask is not None:
+            ix, iy = u[valid].astype(int), v[valid].astype(int)
+            valid[valid] = ~(exclude_mask[iy, ix] | exclude_mask[iy+1, ix] |
+                             exclude_mask[iy, ix+1] | exclude_mask[iy+1, ix+1])
+        visible = valid.reshape(4, 10, 4, 10).all(axis=(1, 3)).ravel()
+
+        def features(patch):
+            tiles = patch.reshape(4, 10, 4, 10, 3).transpose(0, 2, 1, 3, 4).reshape(16, 100, 3)
+            color = tiles.mean(axis=1)
+            # Chromaticity discounts changes in illumination intensity.
+            color /= np.maximum(color.sum(axis=1, keepdims=True), 1.)
+            gray = cv2.cvtColor(tiles, cv2.COLOR_RGB2GRAY).astype(np.float32)
+            return color, gray - gray.mean(axis=1, keepdims=True)
+
+        original, a = features(self._artwork_lock)
+        current, b = features(cv2.remap(rgb, live_xy, None, cv2.INTER_LINEAR))
+        contrast = np.minimum(a.std(axis=1), b.std(axis=1))
+        usable = visible & (contrast >= 8)
+        difference = np.linalg.norm(original - current, axis=1)
+        correlation = (a*b).mean(axis=1) / np.maximum(a.std(axis=1)*b.std(axis=1), 1.)
+        # Flat tiles don't vote for identity. Discount them only with full
+        # visibility and broad texture support: a mask or crop must never
+        # make it easier to veto a descriptor acquisition.
+        area = usable.sum() if visible.all() and usable.mean() >= .75 else visible.size
+        shared = usable & (difference < .1) & (correlation > .5)
+        changed = usable & (difference > .1) & (correlation < .5)
+        if band is not None:
+            # A sharp repeated strip must agree, while the rest of a fully
+            # visible label both changes color and loses structural agreement.
+            # Flat replacements can corroborate color, not structural loss.
+            rest = ~band
+            if not visible.all() or usable[rest].mean() <= .5:
+                return False
+            if shared[band].all():
+                return (not shared[rest].any() and (correlation[rest & usable] < .5).mean() >= .75
+                        and ((a.std(axis=1) >= 8) & (difference > .1))[rest].mean() > .5
+                        and changed[rest].any())
+            # Partial repeats still need the full acquisition contradiction.
+        if shared.sum() < 2:
+            return False
+        if 2 * changed.sum() >= area:
+            return True
+        # A different print can replace detail with solid ink. Count that as
+        # color evidence only, never as a structural mismatch. Require broad
+        # disagreement within the same region, not just global blur or tint.
+        if not visible.all() or usable.mean() < .75:
+            return False
+        recolored = (a.std(axis=1) >= 8) & (difference > .1)
+        comparable = recolored & usable
+        return (recolored.mean() >= .5 and comparable.sum() >= .75 * recolored.sum()
+                and changed.sum() >= .75 * comparable.sum()
+                and correlation[comparable].mean() < .5)
+
+    def _cylinder_recovery_agrees(self, gray, K, result, exclude_mask):
+        # Flow can resume from an old frame after support collapse. A large
+        # inlier count then only proves consistency with that same flow.
+        r = self._anchor_radius
+        outer = self._anchor_patch.shape[0] // 2
+        lock = self._anchor_patch[outer-r:outer+r+1, outer-r:outer+r+1]
+        if lock.std() < 8:
+            return False
+        H = K @ np.column_stack((result.rotation[:, :2], result.translation)) @ self._anchor_plane
+        y, x = np.mgrid[-r:r+1, -r:r+1]
+        projected = np.stack((x, y, np.ones_like(x)), axis=-1) @ H.T
+        if not np.isfinite(projected).all() or (projected[..., 2] <= 0).any():
+            return False
+        coords = (projected[..., :2] / projected[..., 2:]).astype(np.float32)
+        u, v = coords[..., 0], coords[..., 1]
+        if not ((u >= 0) & (u <= gray.shape[1]-1) & (v >= 0) & (v <= gray.shape[0]-1)).all():
+            return False
+        if exclude_mask is not None:
+            # Interpolating a 0/1 mask rounds fractional contributions away.
+            x0, y0 = u.astype(np.int32), v.astype(np.int32)
+            x1, y1 = np.ceil(u).astype(np.int32), np.ceil(v).astype(np.int32)
+            if (exclude_mask[y0, x0] | exclude_mask[y0, x1] |
+                    exclude_mask[y1, x0] | exclude_mask[y1, x1]).any():
+                return False
+        patch = cv2.remap(gray, coords, None, cv2.INTER_LINEAR)
+        if patch.std() < 8 or cv2.matchTemplate(patch, lock, cv2.TM_CCOEFF_NORMED)[0, 0] < .5:
+            return False
+        # An aligned label stripe can dominate correlation even when the
+        # lettering has slipped. Remove the stronger row/column profile of
+        # the lock from consideration, then compare the remaining markings.
+        axis = 1 if lock.mean(axis=1).var() >= lock.mean(axis=0).var() else 0
+
+        def detail(image):
+            smooth = cv2.GaussianBlur(image.astype(np.float32), (3, 3), .8)
+            return smooth - smooth.mean(axis=axis, keepdims=True)
+
+        a, b = detail(lock), detail(patch)
+        # A uniform stripe alone provides no independent identity evidence.
+        return min(a.std(), b.std()) >= 2 and cv2.matchTemplate(b, a, cv2.TM_CCOEFF_NORMED)[0, 0] >= .5
+
     def update(self, rgb, K, frame_id, *, timestamp_s=None, exclude_mask=None):
         if self._closed:
             raise RuntimeError('instant target is closed')
@@ -759,6 +1165,40 @@ class InstantSurfaceTarget:
                     and np.array_equal(rgb, self._snapshot_rgb)):
                 self.hybrid.fast.reset_temporal()
             result = self.hybrid.update(rgb, K, frame_id, timestamp_s=timestamp_s, **options)
+            if result.state == 'tracking':
+                prior_conflicts = self._anchor_conflicts
+                result = self._verify_cylinder_anchor(result, gray, K, exclude_mask)
+                if result.state == 'tracking':
+                    stats = result.statistics
+                    source = stats.get('poseSource')
+                    # A relock can replace a track without reporting loss.
+                    # Hybrid also labels pure fast-descriptor fits 'tracked'.
+                    # Fresh matches cannot establish temporal continuity
+                    # when flow alone falls short of the 12-point solve.
+                    flow, fresh = stats.get('flowInliers'), stats.get('freshInliers', 0)
+                    acquired = (self._last_frame_id is None or
+                                source in ('relocalized', 'async_relocalized', 'orb_reacquired') or
+                                (source == 'tracked' and fresh > 0 and flow is not None and flow < 12))
+                    band = (self._confined_cylinder_band(result)
+                            if source == 'tracked' and flow is not None and flow >= 12 else None)
+                    reason = None
+                    if ((acquired and self._cylinder_artwork_conflicts(rgb, K, result, exclude_mask)) or
+                            (band is not None and self._cylinder_artwork_conflicts(
+                                rgb, K, result, exclude_mask, band=band))):
+                        reason = 'cylinder_artwork_conflict'
+                    elif (self._flow_gap and source == 'tracked' and stats.get('freshInliers', 0) < 12
+                          and not self._cylinder_recovery_agrees(gray, K, result, exclude_mask)):
+                        reason = 'cylinder_flow_unverified'
+                    if reason:
+                        # A rejected pose cannot establish or resolve a conflict.
+                        # Apply the gap rule to the last accepted evidence.
+                        self._anchor_conflicts = prior_conflicts
+                        self._reject_cylinder_lock()
+                        result = TrackingResult(frame_id, 'lost', reason, None, None, result.statistics)
+                    else:
+                        self._flow_gap = False
+            else:
+                self._mark_cylinder_gap()
         if result.reason == 'out_of_order_frame':
             dt = frame_gap / self._fps_hint
             mixed_velocity_floor_s = 0.
@@ -779,6 +1219,7 @@ class InstantSurfaceTarget:
         self.overlay.reset()
         self.hybrid.reset()
         self._last_frame_id = self._last_timestamp = self._last_timestamp_frame_id = None
+        self._anchor_conflicts = 0
         self._identity_disputed = self._flow_gap = False
         self._prev_gray = cv2.cvtColor(self._snapshot_rgb, cv2.COLOR_RGB2GRAY)
         self._prev_px = np.empty((0, 2), np.float64)

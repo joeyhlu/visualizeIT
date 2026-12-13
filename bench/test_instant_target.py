@@ -367,6 +367,38 @@ class TestInstantSurfaceTarget(unittest.TestCase):
                     self.assertEqual(result.statistics['poseSource'],
                                      'relocalized' if mode == 'sync' else 'tracked')
 
+    def test_first_observation_uses_snapshot_appearance(self):
+        K = np.array([[320., 0, 120.], [0, 320., 100.], [0, 0, 1.]])
+        source = _texture(200, 240)
+        blank = np.zeros_like(source)
+        for shape in ('planar', 'cylinder'):
+            for first in ('inverted', 'blank'):
+                with self.subTest(shape=shape, first=first), InstantSurfaceTarget.from_snapshot(
+                        source, K, (72, 52, 168, 148), shape=shape) as target:
+                    result, frame = target.update(blank if first == 'blank' else 255 - source,
+                                                  K, 0, timestamp_s=5.)
+                    self.assertNotEqual(result.reason, 'out_of_order_frame')
+                    self.assertIsNone(frame.measured_pose)
+                    if first == 'blank':
+                        # Missing evidence alone still permits a brief prediction.
+                        self.assertTrue(frame.is_predicted)
+                        self.assertIsNotNone(frame.render_pose)
+                        for fid, timestamp in ((1, 4.), (0, 6.)):
+                            rejected, _ = target.update(source, K, fid, timestamp_s=timestamp)
+                            self.assertEqual(rejected.reason, 'out_of_order_frame')
+                        accepted, _ = target.update(source, K, 1, timestamp_s=5.03)
+                        self.assertNotEqual(accepted.reason, 'out_of_order_frame')
+                        continue
+                    self.assertEqual(frame.display_state, 'LOST')
+                    self.assertIsNone(frame.render_pose)
+                    self.assertEqual(frame.alpha, 0.)
+                    self.assertIsNone(target.update(blank, K, 2)[1].render_pose)
+                    for i in (3, 4):
+                        _, frame = target.update(source, K, i)
+                    self.assertIsNotNone(frame.measured_pose)
+                    self.assertIsNotNone(frame.render_pose)
+                    self.assertFalse(frame.is_predicted)
+
     def test_planar_small_reentry_with_sparse_visible_tiles(self):
         K = np.array([[400., 0, 200.], [0, 400., 120.], [0, 0, 1.]])
         image = np.full((240, 400, 3), 35, np.uint8)
@@ -778,6 +810,709 @@ class TestInstantSurfaceTarget(unittest.TestCase):
             self.assertTrue(target._snapshot_agrees(gray, np.eye(3), np.eye(3),
                                                     np.array([0., 0., 1.]), None))
             self.assertLessEqual(sample.call_args.args[1].size, 32 * 32 * 144 * 2)
+
+    def test_cylinder_descriptor_recovery_rejects_repeated_artwork(self):
+        K = np.array([[400., 0, 200.], [0, 400., 120.], [0, 0, 1.]])
+        source = np.full((240, 400, 3), 35, np.uint8)
+        source[40:200, 80:200] = _texture(160, 120)
+        source[40:200, 80:200, 2] //= 4
+        other = source.copy()
+        # Half of the original label is identical, with enough genuine
+        # descriptor matches to relocalize. The adjacent print is different.
+        other[40:200, 140:200] = _texture(160, 60)
+        other[40:200, 140:200, 0] //= 4
+        with InstantSurfaceTarget.from_snapshot(source, K, (80, 40, 200, 200),
+                                                 shape='cylinder') as fresh:
+            result, frame = fresh.update(other, K, 0)
+            self.assertEqual(result.reason, 'cylinder_artwork_conflict')
+            self.assertIsNone(frame.render_pose)
+        with InstantSurfaceTarget.from_snapshot(source, K, (80, 40, 200, 200),
+                                                 shape='cylinder') as target:
+            target.update(source, K, 0)
+            for i in range(1, 4):
+                target.update(np.zeros_like(source), K, i)
+            reasons = []
+            for i in range(4, 7):
+                result, frame = target.update(other, K, i)
+                reasons.append(result.reason)
+                self.assertEqual(result.state, 'lost')
+                self.assertIsNone(frame.render_pose)
+            self.assertIn('cylinder_artwork_conflict', reasons)
+            self.assertIsNone(target.hybrid.fast.previous_pixels)
+            translated = np.roll(source, 160, axis=1)
+            result, _ = target.update(translated, K, 7)
+            self.assertEqual(result.state, 'tracking')
+            p = K @ result.translation
+            np.testing.assert_allclose(p[:2]/p[2], [300., 120.], atol=3.)
+
+    def test_cylinder_yawed_artwork_uses_visible_mesh(self):
+        from .tracker import TrackingResult
+
+        K = np.array([[480., 0, 200.], [0, 480., 160.], [0, 0, 1.]])
+        source = _texture(320, 400)
+        source[:, :, 2] //= 4
+        with InstantSurfaceTarget.from_snapshot(source, K, (80, 40, 320, 280),
+                                                 shape='cylinder') as target:
+            pose = _pose(yaw=22., depth=target.initial_pose[2, 3])
+            R, t = pose[:3, :3], pose[:3, 3]
+            candidate = TrackingResult(1, 'tracking', None, R, t, {})
+            other = target.texture_rgb.copy()
+            other[:, 120:] = _texture(240, 120)
+            other[:, 120:, 0] //= 4
+            for texture, expected in ((target.texture_rgb, False), (other, True)):
+                with _TexturedRenderer(target.verts, target.uvs, target.faces, texture) as gpu:
+                    live = gpu._render(K, R, t, (400, 320), (400, 320))[:, :, :3]
+                self.assertEqual(target._cylinder_artwork_conflicts(live, K, candidate, None), expected)
+            # A single bilinear neighbor of a contradicted sample is masked.
+            uv = _project(target._artwork_points, K, pose).reshape(40, 40, 2)
+            x, y = np.floor(uv[4, 25]).astype(int)
+            mask = np.zeros(source.shape[:2], bool)
+            mask[y+1, x+1] = True
+            self.assertFalse(target._cylinder_artwork_conflicts(live, K, candidate, mask))
+
+    def test_cylinder_artwork_distinguishes_flat_from_unknown_tiles(self):
+        from .tracker import TrackingResult
+
+        K = np.array([[400., 0, 120.], [0, 400., 100.], [0, 0, 1.]])
+        source = _texture(200, 240)
+        source[:, :, 2] //= 4
+        with InstantSurfaceTarget.from_snapshot(source, K, (40, 20, 200, 180),
+                                                 shape='cylinder') as target:
+            T = target.initial_pose
+            candidate = TrackingResult(1, 'tracking', None, T[:3, :3], T[:3, 3].copy(), {})
+            check = target._cylinder_artwork_conflicts
+            # The central 120x120 sample contains four rows of four tiles.
+            # Six tiles repeat, six show different print, four are blank.
+            other = source.copy()
+            other[40:130, 120:180] = _texture(90, 60)
+            other[40:130, 120:180, 0] //= 4
+            other[130:160, 60:180] = 128
+            self.assertTrue(check(other, K, candidate, None))
+            mask = np.zeros(source.shape[:2], bool)
+            mask[130:160, 60:180] = True
+            self.assertFalse(check(other, K, candidate, mask))
+            sparse = other.copy()
+            sparse[100:130, 60:180] = 128
+            self.assertFalse(check(sparse, K, candidate, None))
+            candidate.translation[1] += 70 * candidate.translation[2] / K[1, 1]
+            self.assertFalse(check(np.roll(other, 70, axis=0), K, candidate, None))
+
+    def test_cylinder_reset_restarts_active_clock(self):
+        from copy import copy
+
+        K = np.array([[320., 0, 120.], [0, 320., 100.], [0, 0, 1.]])
+        image = _texture(200, 240)
+        with InstantSurfaceTarget.from_snapshot(image, K, (72, 52, 168, 148), shape='cylinder') as target:
+            target.update(image, K, 100, timestamp_s=8.)
+            self.assertEqual(target.update(image, K, 101, timestamp_s=1.)[0].reason,
+                             'out_of_order_frame')
+            active = target.hybrid.fast = copy(target.fast)
+            target.reset()
+            self.assertIsNone(active._last_timestamp_s)
+            self.assertIs(target.hybrid.fast, active)
+            target.update(image, K, -1)
+            result, _ = target.update(image, K, 0, timestamp_s=1/30)
+            self.assertEqual(result.statistics.get('poseSource'), 'tracked')
+            self.assertEqual(active._last_timestamp_s, 1/30)
+
+    def test_cylinder_confined_verified_band_requires_contradiction(self):
+        from unittest.mock import patch
+        from .tracker import TrackingResult
+
+        K = np.array([[400., 0, 120.], [0, 400., 100.], [0, 0, 1.]])
+        image = _texture(200, 240)
+        image[:, :, 2] //= 4
+        other = image.copy()
+        other[:130] = np.random.default_rng(812).integers(30, 230, (130, 240, 3), dtype=np.uint8)
+        other[:130, :, 0] //= 4
+        other[40:100, 120:180] = [30, 90, 160]
+        partial = other.copy()
+        partial[100:130] = image[100:130]
+        mask = np.zeros(image.shape[:2], bool)
+        mask[40:100, 120:180] = True
+        with InstantSurfaceTarget.from_snapshot(image, K, (40, 20, 200, 180), shape='cylinder') as target:
+            bootstrap, _ = target.update(image, K, 0)
+            self.assertEqual(bootstrap.statistics['poseSource'], 'relocalized')
+            T = target.initial_pose
+            fast = target.hybrid.fast
+            band = np.array([(x, y) for x in np.linspace(80, 160, 8) for y in (135, 145, 155)])
+            pixels = np.vstack((band, [120, 55]))
+            points = (np.column_stack((pixels, np.ones(len(pixels)))) @ np.linalg.inv(K).T
+                      * T[2, 3] - T[:3, 3])
+            for i, (live, excluded, expected) in enumerate([
+                    (image, None, 'tracking'), (other, mask, 'tracking'),
+                    (other, None, 'tracking'), (partial, None, 'tracking'),
+                    (other, None, 'lost'), (other, None, 'lost')], 1):
+                target._flow_gap = False
+                fast._verified_frame_id = i
+                fast.previous_points = points.copy()
+                fast.previous_pixels = pixels.copy()
+                if i == 3:  # Verified support spans the label, not just the band.
+                    fast.previous_points[0] = points[-1]
+                    fast.previous_pixels[0] = pixels[-1]
+                if i == 6:  # A corner match escapes the band, not around the mount.
+                    fast.previous_points[0] = [-.045, -.01, 0.]
+                    fast.previous_pixels[0] = [75, 90]
+                candidate = TrackingResult(i, 'tracking', None, T[:3, :3], T[:3, 3],
+                                           dict(poseSource='tracked', inliers=24, flowInliers=18,
+                                                freshInliers=6, replenishedTracks=1))
+                with patch.object(target.hybrid, 'update', return_value=candidate):
+                    result, frame = target.update(live, K, i, exclude_mask=excluded)
+                self.assertEqual(result.state, expected, i)
+                if expected == 'lost':
+                    self.assertEqual(result.reason, 'cylinder_artwork_conflict')
+                    self.assertIsNone(frame.render_pose)
+                    self.assertIsNone(fast.previous_points)
+
+    def test_cylinder_weak_mixed_fit_checks_recolored_region(self):
+        from unittest.mock import patch
+        from .tracker import TrackingResult
+
+        K = np.array([[400., 0, 120.], [0, 400., 100.], [0, 0, 1.]])
+        source = _texture(200, 240)
+        source[:, :, 2] //= 4
+        with InstantSurfaceTarget.from_snapshot(source, K, (40, 20, 200, 180),
+                                                 shape='cylinder') as target:
+            T = target.initial_pose
+            other = source.copy()
+            other[40:160, 120:180] = _texture(120, 60)
+            other[40:160, 120:180, 0] //= 4
+            # One recolored tile loses texture, another keeps its structure.
+            other[40:70, 120:150] = [30, 90, 160]
+            other[70:100, 120:150] = source[70:100, 120:150, ::-1]
+            mask = np.zeros(source.shape[:2], bool)
+            mask[40:70, 120:150] = True
+            recolored = source.copy()
+            recolored[:, 120:] = source[:, 120:, ::-1]
+            for i, (image, excluded, expected) in enumerate([
+                    (recolored, None, 'tracking'), (other, mask, 'tracking'),
+                    (other, None, 'lost'), (source, None, 'tracking')], 1):
+                candidate = TrackingResult(i, 'tracking', None, T[:3, :3], T[:3, 3],
+                                           dict(poseSource='tracked', inliers=12,
+                                                flowInliers=8, freshInliers=4))
+                with patch.object(target.hybrid, 'update', return_value=candidate):
+                    result, frame = target.update(image, K, i, exclude_mask=excluded)
+                self.assertEqual(result.state, expected, i)
+                if expected == 'lost':
+                    self.assertEqual(result.reason, 'cylinder_artwork_conflict')
+                    self.assertIsNone(frame.render_pose)
+
+            candidate = TrackingResult(5, 'tracking', None, T[:3, :3], T[:3, 3],
+                                       dict(poseSource='tracked', inliers=20,
+                                            flowInliers=4, freshInliers=16))
+            with patch.object(target.hybrid, 'update', return_value=candidate):
+                result, _ = target.update(other, K, 5)
+            self.assertEqual(result.reason, 'cylinder_artwork_conflict')
+
+    def test_cylinder_async_recovery_needs_positive_contradiction(self):
+        from unittest.mock import patch
+        from .tracker import TrackingResult
+
+        K = np.array([[320., 0, 120.], [0, 320., 100.], [0, 0, 1.]])
+        source = _texture(200, 240)
+        source[:, :, 2] //= 4
+        with InstantSurfaceTarget.from_snapshot(source, K, (72, 52, 168, 148),
+                                                 shape='cylinder', async_mode=True) as target:
+            T = target.initial_pose
+            moved = _pose(yaw=21., pitch=-12., tx=.015, depth=T[2, 3])
+            H = K @ moved[:3, [0, 1, 3]] @ np.linalg.inv(K @ T[:3, [0, 1, 3]])
+            genuine = cv2.warpPerspective(source, H, (240, 200))
+            other = source.copy()
+            other[:, 120:] = _texture(200, 120)
+            other[:, 120:, 0] //= 4
+            mask = np.zeros(source.shape[:2], bool)
+            mask[:, 120:] = True
+            weak = source.copy()
+            weak[mask] = 128
+            for i, (image, pose, excluded, expected) in enumerate([
+                    (other, T, None, 'lost'), (other, T, mask, 'tracking'),
+                    (weak, T, None, 'tracking'), (genuine, moved, None, 'tracking')], 1):
+                target._flow_gap = True
+                candidate = TrackingResult(i, 'tracking', None, pose[:3, :3], pose[:3, 3],
+                                           {'poseSource': 'async_relocalized', 'inliers': 40})
+                with patch.object(target.hybrid, 'update', return_value=candidate):
+                    result, _ = target.update(image, K, i, exclude_mask=excluded)
+                self.assertEqual(result.state, expected, i)
+
+            # A descriptor can replace an active pose in a single update,
+            # without an intervening lost frame. No stale pose may coast.
+            for i, source_name in enumerate(('relocalized', 'async_relocalized', 'tracked'), 5):
+                target._flow_gap = False
+                candidate = TrackingResult(i, 'tracking', None, T[:3, :3], T[:3, 3],
+                                           {'poseSource': source_name, 'inliers': 40,
+                                            'flowInliers': 0, 'freshInliers': 40})
+                with patch.object(target.hybrid, 'update', return_value=candidate):
+                    result, frame = target.update(other, K, i)
+                self.assertEqual(result.reason, 'cylinder_artwork_conflict')
+                self.assertIsNone(frame.render_pose)
+                self.assertTrue(target._flow_gap)
+
+    def test_grazing_cylinder_requires_current_flow_support(self):
+        from copy import copy
+        from unittest.mock import patch
+        from .tracker import TrackingResult
+
+        K = np.array([[320., 0, 120.], [0, 320., 100.], [0, 0, 1.]])
+        source = _texture(200, 240)
+        gray = cv2.cvtColor(source, cv2.COLOR_RGB2GRAY)
+        with InstantSurfaceTarget.from_snapshot(source, K, (72, 52, 168, 148), shape='cylinder') as target:
+            # Complete the synchronous lock replay before installing frame 1 evidence.
+            bootstrap, locked = target.update(source, K, 0)
+            self.assertEqual(bootstrap.statistics['poseSource'], 'relocalized')
+            self.assertIsNotNone(locked.render_pose)
+            # Async catch-up can replace the active tracker. The original
+            # snapshot tracker must not be mistaken for current evidence.
+            fast = target.hybrid.fast = copy(target.hybrid.fast)
+            fast._verified_frame_id = 1
+            stats = dict(poseSource='tracked', inliers=12, flowInliers=12, freshInliers=0,
+                         medianReprojectionErrorPixels=1., replenishedTracks=2)
+            result = TrackingResult(1, 'tracking', None, _pose(yaw=82)[:3, :3],
+                                    target.initial_pose[:3, 3], stats)
+            grid = np.array([(x, y) for x in (-3, 0, 3) for y in (-20, -8, 8, 20)])
+
+            def check(offset):
+                fast.previous_pixels = np.vstack((grid + [120 + offset, 100], [90, 80], [90, 120]))
+                return target._verify_cylinder_anchor(result, gray, K, None)
+
+            self.assertIs(check(0), result)  # center inside, no nearby individual track
+            self.assertIs(check(5), result)  # just outside, within residual uncertainty
+            stats['poseSource'] = 'async_relocalized'
+            self.assertIs(check(18), result)
+            stats['poseSource'] = 'tracked'
+            fast._verified_frame_id = 0
+            self.assertIs(check(18), result)
+            fast._verified_frame_id = 1
+            # Replenished points straddle the center but did not verify this pose.
+            fast.iteration = 5
+            with patch.object(target.hybrid, 'update', return_value=result):
+                rejected, frame = target.update(source, K, 1, timestamp_s=1.)
+            self.assertEqual(rejected.state, 'lost')
+            self.assertEqual(rejected.reason, 'cylinder_anchor_extrapolated')
+            self.assertIsNone(frame.render_pose)
+            self.assertIsNone(fast.previous_pixels)
+            self.assertTrue(target._flow_gap)
+            self.assertEqual(fast.iteration, 5)
+            for fid, stamp in ((1, 2.), (2, .5)):
+                stale, _ = target.update(source, K, fid, timestamp_s=stamp)
+                self.assertEqual(stale.reason, 'out_of_order_frame')
+            self.assertEqual(fast.iteration, 5)
+            target.reset()
+            self.assertEqual(fast.iteration, 0)
+            self.assertEqual(target.update(source, K, 0, timestamp_s=0.)[0].state, 'tracking')
+
+    def test_cylinder_rejects_poisoned_flow_then_relocalizes(self):
+        K = np.array([[400., 0, 200.], [0, 400., 120.], [0, 0, 1.]])
+        source = np.full((240, 400, 3), 35, np.uint8)
+        source[40:200, 80:200] = _texture(160, 120)
+        with InstantSurfaceTarget.from_snapshot(source, K, (80, 40, 200, 200),
+                                                 shape='cylinder') as target:
+            self.assertEqual(target.update(np.zeros_like(source), K, 1)[0].state, 'lost')
+            # Seed actual LK with the wrong surface, as after a flow slip.
+            wrong = source.copy()
+            wrong[40:200, 80:200] = 255 - source[40:200, 80:200]
+            T = target.initial_pose
+            target.fast.seed_external_pose(cv2.cvtColor(wrong, cv2.COLOR_RGB2GRAY),
+                                           target._prev_px, target._prev_obj, T[:3, :3], T[:3, 3],
+                                           descriptor_inliers=len(target._prev_px), frame_id=1)
+            before = target.hybrid.fast.iteration
+            rejected, frame = target.update(wrong, K, 2)
+            self.assertEqual(rejected.reason, 'cylinder_flow_unverified')
+            self.assertIsNone(frame.render_pose)
+            self.assertIsNone(target.hybrid.fast.previous_pixels)
+            self.assertIsNone(target.hybrid._last_pose)
+            self.assertEqual(target.hybrid.fast.iteration, before + 1)
+            wrong[40:200, 240:360] = source[40:200, 80:200]
+            for i in range(3, 10):
+                result, frame = target.update(wrong, K, i)
+                if result.state == 'tracking':
+                    self.assertEqual(result.statistics['poseSource'], 'relocalized')
+                    p = K @ result.translation
+                    np.testing.assert_allclose(p[:2]/p[2], [300, 120], atol=3)
+                    break
+            else:
+                self.fail('rejected flow prevented independent reacquisition')
+
+    def test_cylinder_recovery_requires_valid_bilinear_support(self):
+        from .tracker import TrackingResult
+
+        K = np.array([[320., 0, 120.], [0, 320., 100.], [0, 0, 1.]])
+        source = _texture(200, 240)
+        gray = cv2.cvtColor(source, cv2.COLOR_RGB2GRAY)
+        with InstantSurfaceTarget.from_snapshot(source, K, (72, 52, 168, 148), shape='cylinder') as target:
+            def agrees(image, dx=0., dy=0., mask=None):
+                t = target.initial_pose[:3, 3].copy()
+                t[:2] += np.array([dx, dy]) * t[2] / 320.
+                result = TrackingResult(1, 'tracking', None, np.eye(3), t, {})
+                return target._cylinder_recovery_agrees(image, K, result, mask)
+
+            self.assertTrue(agrees(gray))
+            with self.subTest('low live contrast'):
+                self.assertFalse(agrees(100 + gray // 32))
+            with self.subTest('fractional mask'):
+                mask = np.zeros_like(gray, bool)
+                mask[100, 120] = True
+                self.assertTrue(agrees(gray, .5, .5))
+                self.assertFalse(agrees(gray, .5, .5, mask))
+            with self.subTest('padding is not a feature'):
+                target._anchor_patch[:] = 200
+                target._anchor_patch[:, :target._anchor_patch.shape[1]//2] = 0
+                self.assertFalse(agrees(np.full_like(gray, 200), -120.))
+
+    def test_cylinder_gap_requires_detail_beyond_shared_band(self):
+        from .tracker import TrackingResult
+
+        K = np.array([[320., 0, 120.], [0, 320., 100.], [0, 0, 1.]])
+        gray = np.full((200, 240), 55, np.uint8)
+        gray[91:109] = 190
+        rng = np.random.default_rng(710)
+        # Independent fine markings on a high-contrast horizontal stripe.
+        for x, y in rng.integers([76, 56], [164, 144], size=(250, 2)):
+            cv2.circle(gray, (x, y), 1, int(255-gray[y, x]), -1)
+        source = cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB)
+        with InstantSurfaceTarget.from_snapshot(source, K, (72, 52, 168, 148), shape='cylinder') as target:
+            T = target.initial_pose
+            front = TrackingResult(1, 'tracking', None, T[:3, :3], T[:3, 3], {})
+            shifted = np.roll(gray, 13, axis=1)
+            roi = np.s_[84:117, 104:137]
+            self.assertGreater(cv2.matchTemplate(gray[roi], shifted[roi], cv2.TM_CCOEFF_NORMED)[0, 0], .5)
+            self.assertFalse(target._cylinder_recovery_agrees(shifted, K, front, None))
+
+            tilted = _pose(yaw=24., pitch=-15., depth=T[2, 3])
+            tilted[:2, 3] += np.array([7.5, -3.25]) * T[2, 3] / 320.
+            H = K @ tilted[:3, [0, 1, 3]] @ np.linalg.inv(K @ T[:3, [0, 1, 3]])
+            live = cv2.warpPerspective(gray, H, (240, 200))
+            live = cv2.GaussianBlur(live, (5, 5), 1.)
+            correct = TrackingResult(2, 'tracking', None, tilted[:3, :3], tilted[:3, 3], {})
+            self.assertTrue(target._cylinder_recovery_agrees(live, K, correct, None))
+
+    def test_cylinder_flow_only_recovery_requires_lock_agreement(self):
+        from unittest.mock import patch
+        from .tracker import TrackingResult
+
+        K = np.array([[320., 0, 120.], [0, 320., 100.], [0, 0, 1.]])
+        source = _texture(200, 240)
+        with InstantSurfaceTarget.from_snapshot(source, K, (72, 52, 168, 148), shape='cylinder') as target:
+            def flow(i):
+                return TrackingResult(i, 'tracking', None, np.eye(3), target.initial_pose[:3, 3],
+                                      {'poseSource': 'tracked', 'freshInliers': 0})
+            lost = TrackingResult(1, 'lost', 'flow_support_collapse', None, None, {})
+            with patch.object(target.hybrid, 'update', side_effect=[lost, flow(2), flow(3), flow(4)]):
+                target.update(source, K, 1)
+                for i in (2, 3):
+                    result, frame = target.update(255 - source, K, i)
+                    self.assertEqual(result.state, 'lost')
+                    self.assertIsNone(frame.render_pose)
+                self.assertEqual(target.update(source, K, 4)[0].state, 'tracking')
+
+    def test_cylinder_anchor_directional_detail_resolves_stripe_ambiguity(self):
+        from .tracker import TrackingResult
+
+        K = np.array([[320., 0, 120.], [0, 320., 100.], [0, 0, 1.]])
+        stripe = np.full((200, 240), 50, np.uint8)
+        stripe[91:110] = 205
+        rng = np.random.default_rng(193)
+        detail = rng.integers(-24, 25, stripe.shape, dtype=np.int16)
+        label = (stripe + detail).astype(np.uint8)
+        image = _texture(200, 240)
+        image[70:131, 90:151] = label[70:131, 90:151, None]
+        with InstantSurfaceTarget.from_snapshot(image, K, (72, 52, 168, 148), shape='cylinder') as target:
+            front = TrackingResult(1, 'tracking', None, np.eye(3), target.initial_pose[:3, 3], {})
+            verify = target._verify_cylinder_anchor
+            shifted = np.roll(label, 12, axis=1)
+            r = target._anchor_radius
+            outer = target._anchor_patch.shape[0] // 2
+            for radius in (r, outer):
+                # Even a perfect raw match cannot beat the unshifted score
+                # by the required margin, in either independent region.
+                roi = np.s_[100-radius:101+radius, 120-radius:121+radius]
+                support = np.ones_like(label[roi])
+                if radius == outer:
+                    support[outer-r:outer+r+1, outer-r:outer+r+1] = 0
+                near = cv2.matchTemplate(shifted[roi], label[roi], cv2.TM_CCOEFF_NORMED, mask=support)
+                self.assertGreater(near[0, 0], .85)
+            corrected = verify(front, shifted, K, None)
+            np.testing.assert_allclose(corrected.statistics['anchorOffsetPixels'], [12., 0.], atol=1e-9)
+            for x in (132, 132 + outer):
+                mask = np.zeros_like(label, bool)
+                mask[100, x] = True
+                self.assertIs(verify(front, shifted, K, mask), front)
+            impostor = stripe.copy()
+            center = np.s_[100-r:101+r, 132-r:133+r]
+            impostor[center] = shifted[center]
+            self.assertIs(verify(front, impostor, K, None), front)
+            repeated = (stripe + np.tile(detail[:, :8], (1, 30))).astype(np.uint8)
+            for ambiguous in (stripe, repeated):
+                target._anchor_patch = ambiguous[100-outer:101+outer, 120-outer:121+outer].copy()
+                self.assertIs(verify(front, np.roll(ambiguous, 12, axis=1), K, None), front)
+
+    def test_cylinder_anchor_excluded_competitors(self):
+        from .tracker import TrackingResult
+
+        K = np.array([[320., 0, 120.], [0, 320., 100.], [0, 0, 1.]])
+        yy, xx = np.indices((200, 240))
+        yy, xx = yy - 100, xx - 120
+        for style in ('texture', 'stripe'):
+            image = _texture(200, 240)
+            if style == 'stripe':
+                noise = np.random.default_rng(193).integers(-24, 25, xx.shape, dtype=np.int16)
+                image[:] = (np.where(abs(yy) <= 9, 205, 50) + noise)[..., None]
+            gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+            with InstantSurfaceTarget.from_snapshot(image, K, (72, 52, 168, 148), shape='cylinder') as target:
+                front = TrackingResult(1, 'tracking', None, np.eye(3), target.initial_pose[:3, 3], {})
+                r, outer = target._anchor_radius, len(target._anchor_patch) // 2
+
+                def check(frame, mask, expected):
+                    target._anchor_conflicts = 1
+                    result = target._verify_cylinder_anchor(front, frame, K, mask)
+                    if expected is None:
+                        self.assertIs(result, front)
+                        self.assertEqual(target._anchor_conflicts, 0)
+                    else:
+                        np.testing.assert_allclose(result.statistics['anchorOffsetPixels'], [expected] * 2)
+                        self.assertEqual(target._anchor_conflicts, 2)
+                    return result.statistics
+
+                for sign in (-1, 1):
+                    delta, rival = sign * outer, -sign * (2 * r - 2)
+                    shifted = np.roll(gray, (delta, delta), axis=(0, 1))
+                    duplicate = np.roll(gray, (rival, rival), axis=(0, 1))
+                    distance = np.maximum(abs(yy - rival), abs(xx - rival))
+                    for ring in (False, True):
+                        with self.subTest(style=style, delta=delta, ring=ring):
+                            part = (distance > r) & (distance <= outer) if ring else distance <= r
+                            hidden = part & (np.maximum(abs(yy), abs(xx)) > outer + 1)
+                            twin = np.where(part, duplicate, shifted)
+                            clear = np.where(hidden, shifted, twin)
+                            self.assertEqual(check(clear, None, delta), check(clear, hidden & False, delta))
+                            self.assertEqual(check(clear, hidden, delta), check(twin, hidden, delta))
+                            check(twin, None, None)
+                            # A tiny gap must not erase an otherwise visible duplicate.
+                            offset = sign * (r + 3) if ring else 0
+                            check(twin, (xx == rival - offset) & (yy == rival), None)
+                            check(clear, hidden | ((xx == delta + offset) & (yy == delta)), None)
+                            # A single missing reference pixel cannot explain
+                            # away the remaining mismatch at the old pose.
+                            gap = hidden | ((xx == -sign - offset) & (yy == 0))
+                            altered = np.where(gap, 255 - clear, clear)
+                            self.assertEqual(check(clear, gap, delta), check(altered, gap, delta))
+
+                    # Leave the winner intact, but hide enough of the old
+                    # pose that a competing match cannot be ruled out.
+                    near = np.maximum(abs(xx), abs(yy)) <= outer
+                    winner = np.maximum(abs(xx - delta), abs(yy - delta)) <= outer
+                    unknown = near & ~winner
+                    check(shifted, unknown, None)
+                    check(np.where(unknown, gray, shifted), unknown, None)
+
+    def test_cylinder_anchor_small_projected_duplicate(self):
+        from .tracker import TrackingResult
+
+        K = np.array([[320., 0, 120.], [0, 320., 100.], [0, 0, 1.]])
+        y, x = np.indices((200, 240))
+        x -= 120
+        y -= 100
+        for style, depth in (('texture', 3.), ('stripe', 2.5)):
+            image = _texture(200, 240)
+            if style == 'stripe':
+                noise = np.random.default_rng(193).integers(-24, 25, x.shape, dtype=np.int16)
+                image[:] = (np.where(abs(y) <= 9, 205, 50) + noise)[..., None]
+            gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+            with InstantSurfaceTarget.from_snapshot(image, K, (72, 52, 168, 148), shape='cylinder') as target:
+                front = TrackingResult(1, 'tracking', None, np.eye(3), depth * target.initial_pose[:3, 3], {})
+                half = round(target._anchor_radius / depth)
+                dx = 2 * half - 1
+                H = np.array([[1/depth, 0, 120*(1-1/depth)+dx],
+                              [0, 1/depth, 100*(1-1/depth)], [0, 0, 1.]])
+                shifted = cv2.warpPerspective(gray, H, (240, 200))
+                verify = target._verify_cylinder_anchor
+                np.testing.assert_allclose(verify(front, shifted, K, None).statistics['anchorOffsetPixels'], [dx, 0])
+                rival = np.maximum(abs(x + dx), abs(y)) <= half
+                duplicate = np.where(rival, np.roll(shifted, -2 * dx, axis=1), shifted)
+                self.assertIs(verify(front, duplicate, K, None), front)
+                # One missing pixel can invalidate twelve directional samples.
+                # All remaining detail still matches the duplicate exactly.
+                for row, col in zip(*np.nonzero(rival)):
+                    mask = np.zeros_like(rival)
+                    mask[row, col] = True
+                    self.assertIs(verify(front, duplicate, K, mask), front, (style, row, col))
+
+    def test_cylinder_anchor_mask_edge_on_flat_background(self):
+        from .tracker import TrackingResult
+
+        K = np.array([[320., 0, 120.], [0, 320., 100.], [0, 0, 1.]])
+        y, x = np.indices((200, 240))
+        noise = np.random.default_rng(193).integers(-24, 25, x.shape, dtype=np.int16)
+        gray = (np.where(y < 100, 200, 40) + noise).astype(np.uint8)
+        image = np.repeat(gray[..., None], 3, axis=2)
+        with InstantSurfaceTarget.from_snapshot(image, K, (72, 52, 168, 148), shape='cylinder') as target:
+            front = TrackingResult(1, 'tracking', None, np.eye(3), target.initial_pose[:3, 3], {})
+            blurred = cv2.GaussianBlur(gray, (13, 13), .8)
+            winner = np.maximum(abs(x - 140), abs(y - 126)) <= 26
+            frame = np.where(winner, np.roll(blurred, (26, 20), axis=(0, 1)), 40)
+            hidden = y <= 72
+            for live, mask in ((frame, None), (frame, hidden), (np.where(hidden, 255, frame), hidden)):
+                result = target._verify_cylinder_anchor(front, live, K, mask)
+                np.testing.assert_allclose(result.statistics['anchorOffsetPixels'], [20, 26])
+
+    def test_cylinder_anchor_needs_independent_texture_and_grazing_evidence(self):
+        from .tracker import TrackingResult
+
+        K = np.array([[320., 0, 120.], [0, 320., 100.], [0, 0, 1.]])
+        source = _texture(200, 240)
+        gray = cv2.cvtColor(source, cv2.COLOR_RGB2GRAY)
+        with InstantSurfaceTarget.from_snapshot(source, K, (72, 52, 168, 148), shape='cylinder') as target:
+            t = target.initial_pose[:3, 3]
+            front = TrackingResult(1, 'tracking', None, np.eye(3), t, {})
+            grazing = TrackingResult(2, 'tracking', None, _pose(yaw=75)[:3, :3], t, {})
+            verify = target._verify_cylinder_anchor
+            # A displaced lookalike of just the central emblem, not the surrounding label.
+            distractor = gray.copy()
+            distractor[84:117, 116:149] = gray[84:117, 104:137]
+            self.assertIs(verify(front, distractor, K, None), front)
+            self.assertIs(verify(grazing, gray, K, None), grazing)
+            shifted = np.roll(gray, 12, axis=1)
+            self.assertIs(verify(front, shifted, K, np.ones_like(gray, bool)), front)
+            # Normalized correlation alone can rate an almost flat patch highly.
+            self.assertIs(verify(front, 100 + shifted // 16, K, None), front)
+            for _ in range(2):
+                corrected = verify(front, shifted, K, None)
+                self.assertAlmostEqual(320 * corrected.translation[0] / t[2], 12., delta=1.)
+            self.assertEqual(verify(grazing, gray, K, None).state, 'lost')
+            target.reset()
+            self.assertIs(verify(grazing, gray, K, None), grazing)
+
+    def test_cylinder_rejected_frontal_proposal_cannot_change_grazing_guard(self):
+        from unittest.mock import patch
+        from .tracker import TrackingResult
+
+        K = np.array([[320., 0, 120.], [0, 320., 100.], [0, 0, 1.]])
+        image = _texture(200, 240)
+        shifted = np.roll(image, 12, axis=1)
+        gray = cv2.cvtColor(shifted, cv2.COLOR_RGB2GRAY)
+        for streak, proposal in ((2, image), (1, shifted)):
+            with self.subTest(streak=streak), InstantSurfaceTarget.from_snapshot(
+                    image, K, (72, 52, 168, 148), shape='cylinder') as target:
+                target.update(image, K, 0)
+                t = target.initial_pose[:3, 3]
+                front = TrackingResult(1, 'tracking', None, np.eye(3), t, dict(poseSource='relocalized'))
+                for _ in range(streak):
+                    target._verify_cylinder_anchor(front, gray, K, None)
+                self.assertEqual(target._anchor_conflicts, streak)
+                grazing = TrackingResult(2, 'tracking', None, _pose(yaw=75)[:3, :3], t,
+                                         dict(poseSource='relocalized'))
+                with patch.object(target.hybrid, 'update', side_effect=[front, grazing]), \
+                        patch.object(target, '_cylinder_artwork_conflicts', side_effect=[True, False]):
+                    rejected, frame = target.update(proposal, K, 1)
+                    self.assertEqual(rejected.reason, 'cylinder_artwork_conflict')
+                    self.assertIsNone(frame.render_pose)
+                    if streak == 1:
+                        self.assertIn('anchorOffsetPixels', rejected.statistics)
+                    after_rejection = target._anchor_conflicts
+                    result, frame = target.update(image, K, 2)
+                if streak == 2:
+                    self.assertEqual(result.reason, 'cylinder_anchor_grazing')
+                    self.assertIsNone(frame.render_pose)
+                    self.assertEqual(after_rejection, 2)
+                else:
+                    self.assertEqual(result.state, 'tracking')
+                    self.assertEqual(after_rejection, 0)
+
+    def test_cylinder_grazing_purges_poisoned_flow_until_independent_return(self):
+        from unittest.mock import patch
+        from .relocalizer import rasterize_surface_points
+        from .tracker import TrackingResult
+
+        K = np.array([[510., 0, 300.], [0, 510., 180.], [0, 0, 1.]])
+        image = np.full((360, 600, 3), 35, np.uint8)
+        image[70:290, 210:390] = _texture(220, 180)
+        shifted = np.roll(cv2.cvtColor(image, cv2.COLOR_RGB2GRAY), 22, axis=1)
+        with InstantSurfaceTarget.from_snapshot(image, K, (210, 70, 390, 290),
+                                                 shape='cylinder') as target:
+            target.update(image, K, 0)
+            t = target.initial_pose[:3, 3]
+            front = TrackingResult(1, 'tracking', None, np.eye(3), t, {})
+            for _ in range(2):
+                corrected = target._verify_cylinder_anchor(front, shifted, K, None)
+                self.assertIn('anchorOffsetPixels', corrected.statistics)
+            self.assertEqual(target._anchor_conflicts, 2)
+            pose = _pose(yaw=69, depth=t[2])
+            with _TexturedRenderer(target.verts, target.uvs, target.faces, 255-target.texture_rgb) as gpu:
+                rgba = gpu._render(K, pose[:3, :3], pose[:3, 3], (600, 360), (600, 360))
+            wrong = np.where(rgba[..., 3:] != 0, rgba[..., :3], 35).astype(np.uint8)
+            gray = cv2.cvtColor(wrong, cv2.COLOR_RGB2GRAY)
+            uv = cv2.goodFeaturesToTrack(gray, 280, .01, 5).reshape(-1, 2)
+            ok, obj = rasterize_surface_points(target.verts, target.faces, K, pose, 600, 360, uv)
+            fast = target.hybrid.fast
+            fast.seed_external_pose(gray, uv[ok], obj[ok], pose[:3, :3], pose[:3, 3],
+                                    descriptor_inliers=int(ok.sum()), frame_id=1)
+            iteration = fast.iteration
+            rejected, frame = target.update(wrong, K, 2)
+            self.assertEqual(rejected.reason, 'cylinder_anchor_grazing')
+            self.assertIsNone(frame.render_pose)
+            self.assertEqual(fast.iteration, iteration + 1)
+            self.assertIsNone(fast.previous_pixels)
+            self.assertIsNone(target.hybrid._last_pose)
+            self.assertTrue(target._flow_gap)
+            self.assertEqual(target.update(wrong, K, 2)[0].reason, 'out_of_order_frame')
+            self.assertIsNone(target.update(np.zeros_like(image), K, 3)[1].render_pose)
+            # A descriptor proposal after a miss still cannot verify the thin anchor.
+            grazing = TrackingResult(4, 'tracking', None, pose[:3, :3], pose[:3, 3],
+                                     dict(poseSource='relocalized', freshInliers=30))
+            with patch.object(target.hybrid, 'update', return_value=grazing):
+                rejected, frame = target.update(wrong, K, 4)
+            self.assertEqual(rejected.reason, 'cylinder_anchor_grazing')
+            self.assertIsNone(frame.render_pose)
+            recovered, _ = target.update(image, K, 5)
+            self.assertEqual(recovered.statistics.get('poseSource'), 'relocalized')
+            _, frame = target.update(image, K, 6)
+            self.assertIsNotNone(frame.measured_pose)
+            self.assertIsNotNone(frame.render_pose)
+
+    def test_recorded_cylinder_anchor_drift(self):
+        """Optional cached replay; the CAD mesh and annotations are scoring-only."""
+        from .cad_onboarding import load_textured_ply
+        from .design_generator import asset_from_prompt
+        from .live_pipeline import LiveARSession, estimate_pinhole_K
+        from .relocalizer import rasterize_surface_points
+        from .studio_server import _discover, DEFAULT_CACHE
+
+        clip = _discover(DEFAULT_CACHE).get('hope-obj07-corn')
+        if clip is None or len(clip.frames) < 120:
+            self.skipTest('recorded cylinder clip not cached')
+        K = estimate_pinhole_K(480, 360, 60.)
+        fps = clip.manifest.get('fps') or clip.manifest['source_fps']
+
+        def observation(i):
+            rgb, actual_K, _ = clip.read_frame(i, 360)
+            jpeg = cv2.imencode('.jpg', rgb[:, :, ::-1], [cv2.IMWRITE_JPEG_QUALITY, 84 if i else 90])[1]
+            decoded = cv2.cvtColor(cv2.imdecode(jpeg, cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
+            gt = clip.frames[i]['gt_pose']
+            pose = np.eye(4)
+            pose[:3, :3] = np.reshape(gt['cam_R_m2c'], (3, 3))
+            pose[:3, 3] = np.asarray(gt['cam_t_m2c']) / 1000
+            return decoded, actual_K, pose
+
+        rgb, actual_K, truth = observation(0)
+        verts, _, faces = load_textured_ply(clip.model)
+        valid, anchor = rasterize_surface_points(verts, faces, actual_K, truth, 480, 360,
+                                                 np.array([[226., 167.5]]))
+        self.assertTrue(valid[0])
+        errors, measured = [], []
+        asset = asset_from_prompt('neon shield', mode='decal_2d', size_m=.033)
+        with LiveARSession.from_instant_target(rgb, K, [186, 137, 266, 198], shape='cylinder',
+                                               physical_width_m=.065, asset=asset, async_mode=False) as session:
+            for i in range(120):
+                rgb, actual_K, truth = observation(i)
+                frame = session.step(rgb, K, i, timestamp_s=i / fps)
+                expected = _project(anchor, actual_K, truth)
+                for pose, scores in ((frame.measured_pose, measured), (frame.render_pose, errors)):
+                    if pose is not None and (scores is measured or frame.painted_pixels):
+                        scores.append(2 * np.linalg.norm(_project(np.zeros((1, 3)), K, pose) - expected))
+        for name, scores in (('painted', errors), ('measured', measured)):
+            self.assertGreaterEqual(len(scores), 24, name)
+            print(f'cylinder replay {name}: {len(scores)} median={np.median(scores):.2f} max={max(scores):.2f}px')
+            self.assertLess(np.median(scores), 5., name)
+            self.assertLess(max(scores), 15., name)
 
     def test_planar_masked_motion_needs_visible_print_inside_target(self):
         K = np.array([[400., 0, 200.], [0, 400., 120.], [0, 0, 1.]])
