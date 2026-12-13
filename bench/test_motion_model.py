@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import pickle
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,6 +15,7 @@ from .motion_model import (
     OverlayPolicy,
     OverlayStateMachine,
     SE3MotionFilter,
+    _nearby_ncc,
     blend_se3,
     make_pose,
     so3_exp,
@@ -88,6 +90,113 @@ class OverlayStateMachineTests(unittest.TestCase):
             sm.step((pose, "tracking"), gray=reference, **view)
         return sm, gray, view
 
+    def test_invalid_exclusion_does_not_advance_measurement_or_drop(self):
+        sm, gray, view = self._prime_coast_appearance()
+        mask = gray > 128
+        invalid = (mask[:-1], np.zeros((200, 200), bool), mask[..., None], mask[0],
+                   mask.astype(np.uint8), mask.astype(np.int32), mask.astype(np.float32),
+                   mask.astype(np.uint8) * 255)
+        cases = [(m, view) for m in invalid]
+        # Matching either gray or image_shape alone is not sufficient.
+        cases.extend((m, dict(view, image_shape=mask[:-1].shape)) for m in (mask, mask[:-1]))
+        for steps in (0, 1, 6):  # tracking, coasting, fading
+            for _ in range(steps):
+                sm.step(None, gray=gray, **view)
+            # Snapshot the entire machine, including filter arrays and ROI history.
+            before = pickle.dumps(sm)
+            for result in (None, self._pose(2)):
+                for bad, args in cases:
+                    with self.assertRaisesRegex(ValueError, 'exclude_mask'):
+                        sm.step(result, gray=gray, exclude_mask=bad, mixed_velocity_floor_s=.2, **args)
+                    self.assertEqual(pickle.dumps(sm), before)
+
+    def test_visual_coast_uses_only_jointly_visible_samples(self):
+        pose = rigid(np.eye(3), [0., 0., .64])
+        y, x = np.indices((128, 128))
+        for when in ("prior", "current", "both"):
+            for changed in (False, True):
+                for inverted in (False, True):
+                    with self.subTest(when=when, changed=changed, inverted=inverted):
+                        sm, gray, view = self._prime_coast_appearance()
+                        old, new = gray.copy(), 255 - gray if changed else gray.copy()
+                        prior = x < 68 if when != "current" else None
+                        now = y < 66 if when != "prior" else None
+                        hidden = 255 - gray if inverted else gray
+                        if prior is not None:
+                            old[prior] = hidden[prior]
+                        if now is not None:
+                            new[now] = hidden[now]
+                        sm.step(pose, gray=old, exclude_mask=prior, **view)
+                        if prior is not None:
+                            prior[:] = False  # caller reuses the buffer after measurement
+                        result = sm.step(None, gray=new, exclude_mask=now, **view)
+                        self.assertIsNone(result.measured_pose)
+                        self.assertEqual(result.display_state, "LOST" if changed else "COASTING")
+                        self.assertEqual(result.is_predicted, not changed)
+
+    def test_partial_views_keep_sharpness_and_distributed_shift_evidence(self):
+        _, gray, view = self._prime_coast_appearance()
+        # Exactly 2x2 image pixels per sample. Crossed occluders leave 256
+        # isolated joint samples but plenty of real edges in either view.
+        view["model_points"] = np.array([[-.16, -.16, 0.], [.155, .155, 0.]])
+        pose = rigid(np.eye(3), [0., 0., .64])
+        y, x = np.indices(gray.shape)
+        detail = np.random.default_rng(8).uniform(-60, 60, (64, 64)).repeat(2, 0).repeat(2, 1)
+        reference = np.clip(2 * x + detail, 0, 255).astype(np.uint8)
+        # A stationary brightness ramp hides a large shift in global ZNCC.
+        # The narrow slits also defeat the central template's overlap test.
+        moved = np.roll(reference, 12, axis=0)
+        isolated = (x % 4 < 2) | (y % 4 < 2)
+        for prior, now in ((x % 4 < 2, y % 4 < 2), (x % 8 < 5, x % 8 < 5),
+                           (isolated, isolated), (isolated, None), (None, isolated)):
+            for label, live, expected in (
+                    ("inverted", 255 - reference, "LOST"), ("shift", moved, "LOST"),
+                    ("same", reference, "COASTING"), ("jitter", np.roll(reference, 1, 0), "COASTING"),
+                    ("blur", cv2.blur(reference, (9, 9)), "COASTING"),
+                    ("flat", np.full_like(reference, 128), "COASTING")):
+                for fill in (0, 255):
+                    with self.subTest(label=label, fill=fill, crossed=not np.array_equal(prior, now)):
+                        sm = OverlayStateMachine()
+                        for _ in range(3):
+                            old = reference if prior is None else np.where(prior, fill, reference)
+                            sm.step(pose, gray=old, exclude_mask=prior, **view)
+                        current = live if now is None else np.where(now, 255 - fill, live)
+                        frame = sm.step(None, gray=current, exclude_mask=now, **view)
+                        self.assertIsNone(frame.measured_pose)
+                        self.assertEqual(frame.display_state, expected)
+
+    def test_disjoint_sharp_views_do_not_authorize_a_prediction(self):
+        pose = rigid(np.eye(3), [0., 0., .64])
+        x = np.indices((128, 128))[1]
+        for overlap in (0, 4):
+            for kind in ("sharp", "blackout", "blur", "hidden"):
+                with self.subTest(overlap=overlap, kind=kind):
+                    sm, gray, view = self._prime_coast_appearance()
+                    old = x >= 64
+                    sm.step(pose, gray=gray, exclude_mask=old, **view)
+                    old[:] = False
+                    current = {"sharp": 255 - gray, "blackout": np.zeros_like(gray),
+                               "blur": cv2.blur(gray, (81, 1)), "hidden": 255 - gray}[kind]
+                    mask = x < (128 if kind == "hidden" else 64 - overlap)
+                    result = sm.step(None, gray=current, exclude_mask=mask, **view)
+                    self.assertIsNone(result.measured_pose)
+                    if kind == "sharp":
+                        self.assertEqual(result.reason, "coast_insufficient_overlap")
+                        self.assertIsNone(result.render_pose)
+                    else:
+                        self.assertEqual(result.display_state, "COASTING")
+
+    def test_visual_coast_sparse_remote_and_insufficient_support(self):
+        y, x = np.indices((128, 128))
+        for mask, expected in ((x < 4, "LOST"), (x < 0, "LOST"),
+                               ((x == 64) & (y == 64), "LOST"),
+                               (x % 8 < 4, "LOST"), (x < 94, "COASTING"),
+                               (x >= 0, "COASTING")):
+            sm, gray, view = self._prime_coast_appearance()
+            self.assertEqual(sm.step(None, gray=255 - gray, exclude_mask=mask, **view).display_state, expected)
+        sm, gray, view = self._prime_coast_appearance(policy=OverlayPolicy(coast_visual_gate=False))
+        self.assertEqual(sm.step(None, gray=255 - gray, exclude_mask=x < 64, **view).display_state, "COASTING")
+
     def test_blackout_is_missing_evidence_and_keeps_full_opacity_coast(self):
         sm, gray, view = self._prime_coast_appearance()
         for age in (1, 2):
@@ -106,6 +215,188 @@ class OverlayStateMachineTests(unittest.TestCase):
         self.assertEqual(fade.display_state, "FADING")
         self.assertGreater(fade.alpha, 0.0)
         self.assertLess(fade.alpha, coast.alpha)
+
+    def test_low_gradient_cut_requires_new_unrelated_large_scale_contrast(self):
+        # Fine detail dominates the reference. A different, smooth high-contrast
+        # shape can have much lower gradient energy without being a blurred copy.
+        y, x = np.indices((128, 128))
+        bands = np.where((x // 24) % 2, 1., -1.)
+        across = np.where((y // 24) % 2, 1., -1.)
+        fine = np.where(((x // 4 + y // 4) % 2), 40., -40.)
+        reference = (128 + fine + 8 * bands).astype(np.uint8)
+        for label, current, state in (
+                ("unrelated bands", 128 + 90 * across, "LOST"),
+                ("aligned after blur and gain", 128 + 90 * bands, "COASTING"),
+                ("no contrast increase", 128 + 35 * across, "COASTING"),
+                ("blur", cv2.blur(reference, (21, 1)), "COASTING")):
+            with self.subTest(label=label):
+                sm, _, view = self._prime_coast_appearance()
+                sm.step(rigid(np.eye(3), [0., 0., .64]), gray=reference, **view)
+                frame = sm.step(None, gray=current.astype(np.uint8), **view)
+                self.assertEqual(frame.display_state, state)
+                self.assertIsNone(frame.measured_pose)
+                if state == "LOST":
+                    self.assertEqual(frame.reason, "coast_visual_contradiction")
+                    self.assertIsNone(frame.render_pose)
+                else:
+                    self.assertTrue(frame.is_predicted)
+                    self.assertEqual(frame.alpha, 1.)
+
+    def test_flat_pooled_reference_rejects_only_clear_contrast_expansion(self):
+        y, x = np.indices((128, 128))
+        fine = np.where((x // 4 + y // 4) % 2, 40., -40.)
+        bands = np.where((y // 24) % 2, 1., -1.)
+        pose = rigid(np.eye(3), [0., 0., .64])
+        view = dict(k=np.array([[128., 0., 64.], [0., 128., 64.], [0., 0., 1.]]),
+                    image_shape=x.shape, model_points=np.array([
+                        [-.16, -.16, 0.], [.155, -.16, 0.], [.155, .155, 0.], [-.16, .155, 0.]]))
+        for border in (0., 20.):
+            # With a border only the interior template pools to a constant.
+            ref = (128 + fine + border * (x < 40)).astype(np.uint8)
+            for amplitude, expected in ((90., "LOST"), (35., "COASTING"), (0., "COASTING")):
+                with self.subTest(border=border, amplitude=amplitude):
+                    sm = OverlayStateMachine()
+                    for _ in range(3):
+                        sm.step(pose, gray=ref, **view)
+                    frame = sm.step(None, gray=(128 + amplitude * bands).astype(np.uint8), **view)
+                    self.assertEqual(frame.display_state, expected)
+                    if expected == "LOST":
+                        self.assertEqual(frame.reason, "coast_visual_contradiction")
+                        self.assertIsNone(frame.render_pose)
+
+    def test_short_static_lock_checks_broad_shapes_with_motion_tolerance(self):
+        y, x = np.indices((128, 128))
+        fine = np.where((x // 4 + y // 4) % 2, 48, -48)
+        stripes = np.where((x // 8) % 2, 32, -32)
+        reference = (128 + stripes + fine).astype(np.uint8)
+        for name, observed, expected in (
+                ("changed orientation", np.where((y // 8) % 2, 32, -32), "LOST"),
+                ("shifted repeating shape", np.roll(stripes, 8, axis=1), "COASTING"),
+                ("low contrast", np.where((y // 8) % 2, 8, -8), "COASTING"),
+                ("aligned", stripes, "COASTING")):
+            with self.subTest(name=name):
+                _, _, view = self._prime_coast_appearance()
+                sm = OverlayStateMachine()
+                for _ in range(2):
+                    sm.step(rigid(np.eye(3), [0., 0., .64]), gray=reference, **view)
+                frame = sm.step(None, gray=(128 + observed).astype(np.uint8), **view)
+                self.assertEqual(frame.display_state, expected)
+                self.assertIsNone(frame.measured_pose)
+
+    def test_nearby_ncc_requires_contrast_on_both_sides_at_center(self):
+        rng = np.random.default_rng(9)
+        for size, margin, blue in ((32, 4, 51), (16, 2, 119)):
+            with self.subTest(size=size):
+                flat = np.full((size, size), blue * .114, np.float32)
+                texture = rng.uniform(0, 255, flat.shape).astype(np.float32)
+                border = texture.copy()
+                border[margin:-margin, margin:-margin] = flat[0, 0]
+                left = np.stack((flat, texture, flat, border, texture, texture))
+                right = np.stack((flat, flat, texture, texture, border, texture))
+                scores = _nearby_ncc(left, right, margin)
+                self.assertTrue(np.isnan(scores[:-1]).all(), scores)
+                self.assertAlmostEqual(float(scores[-1]), 1., places=5)
+
+    def test_scene_tile_bilinear_footprints_exclude_target_pixels(self):
+        # At 64px, a nominally exterior sample at 15.5 uses target pixel 16.
+        k = np.array([[64., 0., 32.], [0., 64., 32.], [0., 0., 1.]])
+        points = np.array([[-16., -16., 0.], [15., 15., 0.]]) / 64
+        pose = rigid(np.eye(3), [0., 0., 1.])
+        sm = OverlayStateMachine()
+        gray = np.zeros((64, 64), np.uint8)
+        gray[16:48, 16:48] = np.random.default_rng(12).integers(1, 256, (32, 32), dtype=np.uint8)
+        sm.step(pose, gray=gray, k=k, image_shape=gray.shape, model_points=points)
+        ref = sm._last_roi
+        self.assertTrue(ref.outside[3, :].all() and ref.outside[:, 3].all())
+        self.assertFalse(ref.outside[:3, :3].any())
+        self.assertFalse(ref.scene[ref.outside].any())
+
+    def test_low_gradient_replacement_needs_independent_scene_disagreement(self):
+        rng = np.random.default_rng(61)
+        pose = rigid(np.eye(3), [0., 0., .64])
+        view = dict(k=np.array([[128., 0., 128.], [0., 128., 128.], [0., 0., 1.]]),
+                    image_shape=(256, 256), model_points=np.array([[-.16, -.16, 0.], [.155, .155, 0.]]))
+        roi = np.s_[96:160, 96:160]
+        def scene():
+            return rng.integers(24, 232, (16, 16), dtype=np.uint8).repeat(16, 0).repeat(16, 1)
+
+        ref, cut = scene(), scene()
+        ref[roi] = rng.integers(0, 256, (64, 64), dtype=np.uint8)
+        cut[roi] = np.where(np.indices((64, 64))[0] // 8 % 2, 150, 106)
+        local = ref.copy()
+        local[roi] = cut[roi]
+        surround = cut.copy()
+        surround[roi] = ref[roi]
+        flat = cut.copy()
+        flat[72:184, 72:184] = 128
+        flat[roi] = cut[roi]
+        flat[104:152, 104:152] = 128
+        matched = cut.copy()
+        matched[:64, :64] = ref[:64, :64]
+        # Only one of the four pixels used by each scene sample is excluded.
+        # Outside the ROI the hidden print must not turn a local change into a cut.
+        y, x = np.indices(ref.shape)
+        hidden = (x % 4 == 3) & (y % 4 == 3)
+        hidden[roi] = False
+        for prior in (True, False):
+            sm = OverlayStateMachine()
+            for _ in range(3):
+                sm.step(pose, gray=ref, exclude_mask=hidden if prior else None, **view)
+            result = sm.step(None, gray=cut, exclude_mask=None if prior else hidden, **view)
+            self.assertEqual(result.display_state, "COASTING")
+        sm = OverlayStateMachine()
+        for _ in range(3):
+            sm.step(pose, gray=ref, **view)
+        sparse = (x == 3) & (y == 3)
+        self.assertEqual(sm.step(None, gray=cut, exclude_mask=sparse, **view).display_state, "LOST")
+        for name, current, reject in (
+                ("both", cut, True), ("local only", local, False),
+                ("surround only", surround, False), ("one stable tile", matched, False),
+                ("flat center", flat, False), ("jitter", np.roll(local, 4, axis=1), False),
+                ("blur", cv2.blur(ref, (17, 1)), False),
+                ("blackout", np.zeros_like(ref), False), ("missing", None, False)):
+            with self.subTest(name=name):
+                sm = OverlayStateMachine()
+                for _ in range(3):
+                    sm.step(pose, gray=ref, **view)
+                result = sm.step(None, gray=current, **view)
+                self.assertIsNone(result.measured_pose)
+                if reject:
+                    self.assertEqual((result.display_state, result.reason), ("LOST", "coast_visual_contradiction"))
+                    self.assertIsNone(result.render_pose)
+                    self.assertFalse(sm.filter.initialized)
+                else:
+                    self.assertEqual(result.display_state, "COASTING")
+
+        # The reference is owned, never replaced by a prediction, and expires
+        # on a measurement without pixels. A valid measurement always wins.
+        for action in ("fade", "measure", "no reference", "flat reference center", "flat current center"):
+            with self.subTest(action=action):
+                sm = OverlayStateMachine(OverlayPolicy(max_static_coast_frames=1))
+                rgb = np.repeat(ref[..., None], 3, axis=2)
+                if action == "flat reference center":
+                    rgb[104:152, 104:152] = (0, 136, 187)
+                for _ in range(3):
+                    sm.step(pose, gray=rgb, **view)
+                rgb[:] = 0
+                if action == "no reference":
+                    sm.step(pose, **view)
+                if action == "fade":
+                    self.assertEqual(sm.step(None, gray=local, **view).display_state, "COASTING")
+                current = np.repeat(cut[..., None], 3, axis=2)
+                if action == "flat current center":
+                    current[roi] = np.where(np.indices((64, 64))[0] // 8 % 2, 160, 96)[..., None]
+                    current[104:152, 104:152] = (133, 127, 121)
+                result = sm.step(pose if action == "measure" else None, gray=current, **view)
+                if action == "measure":
+                    self.assertEqual(result.display_state, "TRACKING")
+                    np.testing.assert_allclose(result.measured_pose, pose)
+                    np.testing.assert_allclose(result.render_pose, pose)
+                elif action == "fade":
+                    self.assertEqual(result.reason, "coast_visual_contradiction")
+                    self.assertIsNone(result.render_pose)
+                else:
+                    self.assertEqual(result.display_state, "COASTING")
 
     def test_sharp_scene_cut_aborts_coast_and_fade_before_rendering(self):
         for coast_first in (False, True):
@@ -133,6 +424,235 @@ class OverlayStateMachineTests(unittest.TestCase):
         frame = sm.step((None, "lost"), gray=rgb, **view)
         self.assertEqual((frame.display_state, frame.alpha), ("COASTING", 1.0))
 
+    def test_coast_rejects_displaced_texture_despite_correlated_background(self):
+        sm, gray, view = self._prime_coast_appearance()
+        # Keep the border unchanged; the central texture clearly shifted while
+        # the predicted pose remained still. Whole-patch correlation stays high.
+        shifted = gray.copy()
+        shifted[42:86, 42:86] = gray[42:86, 36:80]
+        a, b = gray[32:97, 32:97], shifted[32:97, 32:97]
+        self.assertGreater(np.corrcoef(a.ravel(), b.ravel())[0, 1], .5)
+        frame = sm.step((None, "lost"), gray=shifted, **view)
+        self.assertEqual((frame.display_state, frame.reason), ("LOST", "coast_visual_contradiction"))
+        self.assertIsNone(frame.render_pose)
+
+    def test_coast_checks_texture_under_a_dominant_brightness_ramp(self):
+        rng = np.random.default_rng(24)
+        ramp = np.linspace(0., 180., 128)[None, :]
+        detail = rng.uniform(0., 60., (32, 32)).repeat(4, 0).repeat(4, 1)
+        for shift, expected in ((0, "COASTING"), (1, "COASTING"), (14, "LOST")):
+            with self.subTest(shift=shift):
+                sm, _, view = self._prime_coast_appearance()
+                sm.step(rigid(np.eye(3), [0., 0., .64]), gray=ramp + detail, **view)
+                current = ramp + np.roll(detail, shift, axis=1)
+                frame = sm.step(None, gray=current, **view)
+                self.assertEqual(frame.display_state, expected)
+                self.assertIsNone(frame.measured_pose)
+
+    def test_coast_rejects_unrelated_sharp_interior_but_not_a_blank_interior(self):
+        for blank in (False, True):
+            sm, gray, view = self._prime_coast_appearance()
+            current = gray.copy()
+            current[44:84, 44:84] = 128 if blank else np.roll(gray, 48, axis=0)[44:84, 44:84]
+            frame = sm.step(None, gray=current, **view)
+            self.assertEqual(frame.display_state, "COASTING" if blank else "LOST")
+
+    def test_coast_keeps_repeating_detail_with_equally_good_nearby_match(self):
+        sm, _, view = self._prime_coast_appearance()
+        x = np.arange(128)
+        stripes = 100. + x + 20. * np.sin(x * math.pi / 4)
+        gray = np.tile(stripes, (128, 1))
+        sm.step(rigid(np.eye(3), [0., 0., .64]), gray=gray, **view)
+        frame = sm.step(None, gray=gray, **view)
+        self.assertEqual((frame.display_state, frame.alpha), ("COASTING", 1.0))
+
+    def test_uint8_periodic_texture_keeps_coast_under_subpixel_jitter(self):
+        _, _, view = self._prime_coast_appearance()
+        pose = rigid(np.eye(3), [0., 0., .64])
+        x = np.arange(128)
+        for jitter in (0., .3):
+            failures = []
+            for period in (4, 6, 8, 10, 12, 16):
+                for phase in np.arange(32) * (2 * math.pi / 32):
+                    def stripes(offset):
+                        row = 100. + x + 25. * np.sin(2 * math.pi * (x + offset) / period + phase)
+                        return np.tile(row.astype(np.uint8), (128, 1))
+
+                    sm = OverlayStateMachine()
+                    reference = stripes(0.)
+                    for _ in range(2):
+                        sm.step(pose, gray=reference, **view)
+                    frame = sm.step(None, gray=stripes(jitter), **view)
+                    if (frame.display_state, frame.alpha) != ("COASTING", 1.0):
+                        failures.append((period, round(phase, 3)))
+            with self.subTest(jitter=jitter):
+                self.assertFalse(failures, f"{len(failures)} false aborts; examples: {failures[:4]}")
+
+    def test_coast_rejects_weakly_correlated_sharp_patch(self):
+        sm, gray, view = self._prime_coast_appearance()
+        changed = .32 * gray + .68 * np.roll(gray, 24, axis=1)
+        frame = sm.step((None, "lost"), gray=changed, **view)
+        self.assertEqual((frame.display_state, frame.reason), ("LOST", "coast_visual_contradiction"))
+
+    def test_stalled_measurement_reanchors_motion_without_hiding_live_pose(self):
+        view = dict(k=np.array([[800., 0., 640.], [0., 800., 360.], [0., 0., 1.]]),
+                    image_shape=(720, 1280))
+        for yaw, still_frames in ((0., 1), (0., 2), (2., 1), (2., 2)):
+            with self.subTest(yaw=yaw, still_frames=still_frames):
+                sm = OverlayStateMachine()
+                for i in range(-4, 1):
+                    pose = rigid(rot_y(i * yaw), [i * .02, 0., .6])
+                    sm.step(pose, **view)
+                for n in range(still_frames):
+                    live = sm.step(pose, dt=2. if n == 0 else 1 / 30, **view)
+                    self.assertEqual(live.display_state, "TRACKING")
+                    np.testing.assert_allclose(live.render_pose, pose)
+                drop = sm.step(None, **view)
+                self.assertEqual(drop.display_state, "COASTING")
+                # Compare the painted origin to the latest actual observation,
+                # not a possibly blended render or a prediction before the stall.
+                centers = view["k"] @ np.column_stack((live.measured_pose[:3, 3], drop.render_pose[:3, 3]))
+                pixels = centers[:2] / centers[2]
+                self.assertAlmostEqual(np.linalg.norm(pixels[:, 1] - pixels[:, 0]), 0.)
+                np.testing.assert_allclose(drop.render_pose, pose, atol=1e-12)
+                self.assertIsNone(drop.measured_pose)
+                sm.step(rigid(rot_y(.5), [.002, 0., .6]), **view)
+                self.assertGreater(sm.filter.vel[0], 0.)
+                self.assertGreater(sm.filter.omega[1], 0.)
+
+    def test_stalled_relock_expires_blend_but_preserves_jump_confirmation(self):
+        pose = rigid(np.eye(3), [0., 0., .6])
+        nearby = rigid(np.eye(3), [.003, 0., .6])
+        for prior in ("COASTING", "FADING", "blending", "accumulated", "short", "jump"):
+            with self.subTest(prior=prior):
+                sm = OverlayStateMachine(OverlayPolicy(max_static_coast_frames=1))
+                sm.step(pose)
+                sm.step(pose)
+                sm.step(None, dt=.1)
+                if prior == "FADING":
+                    self.assertEqual(sm.step(None, dt=.1).display_state, "FADING")
+                if prior == "blending":
+                    self.assertTrue(sm.step(nearby).is_blended)
+                target = rigid(rot_y(30.), [0., 0., .6]) if prior == "jump" else nearby
+                dt = {"short": .1, "accumulated": .36}.get(prior, 2.)
+                frame = sm.step(target, dt=dt)
+                np.testing.assert_allclose(frame.measured_pose, target, atol=1e-12)
+                if prior == "jump":
+                    self.assertEqual(frame.display_state, "RECOVERING")
+                    self.assertIsNone(frame.render_pose)
+                    self.assertEqual(sm.step(target, dt=2.).display_state, "TRACKING")
+                elif prior == "short":
+                    self.assertTrue(frame.is_blended)
+                else:
+                    self.assertEqual(frame.display_state, "TRACKING")
+                    self.assertFalse(frame.is_blended)
+                    np.testing.assert_allclose(frame.render_pose, target)
+                    self.assertEqual(sm.blend_remaining, 0)
+                    np.testing.assert_array_equal(sm.filter.vel, np.zeros(3))
+
+    def test_slow_confirmations_and_derivative_floor_do_not_block_real_motion(self):
+        sm = OverlayStateMachine()
+        for i in range(3):
+            frame = sm.step(rigid(np.eye(3), [.001 * i, 0., .6]), dt=2.)
+            if i:
+                self.assertEqual(frame.display_state, "TRACKING")
+                np.testing.assert_array_equal(sm.filter.vel, np.zeros(3))
+        sm.step(rigid(np.eye(3), [.003, 0., .6]), dt=.02, mixed_velocity_floor_s=1.)
+        self.assertGreater(sm.filter.vel[0], 0.)
+
+    def test_mixed_velocity_floor_survives_losses_without_lengthening_coast(self):
+        pose = rigid(np.eye(3), [0., 0., .6])
+        moved = rigid(rot_y(.25), [.001, 0., .6])
+        for misses, last_dt, floor in ((0, .0002, 1/30), (1, .002, 1/30), (2, .002, 1/30),
+                                       (2, .04, 1/30), (1, .002, 0.)):
+            with self.subTest(misses=misses, last_dt=last_dt, floor=floor):
+                sm = OverlayStateMachine()
+                sm.step(pose)
+                sm.step(pose)
+                for i in range(misses):
+                    frame = sm.step(None, dt=.0002, mixed_velocity_floor_s=floor if not i else 0.)
+                    self.assertEqual(frame.display_state, "COASTING")
+                    self.assertAlmostEqual(sm.coast_elapsed_s, (i + 1) * .0002)
+                with patch.object(sm.filter, 'update', wraps=sm.filter.update) as update:
+                    frame = sm.step(moved, dt=last_dt, mixed_velocity_floor_s=0. if misses else floor)
+                    self.assertEqual(frame.display_state, "TRACKING")
+                    self.assertAlmostEqual(update.call_args.kwargs['dt'], max(floor, misses * .0002 + last_dt))
+                    sm.step(moved, dt=.002)
+                    self.assertAlmostEqual(update.call_args.kwargs['dt'], .002)
+
+    def test_exhausted_mixed_measurement_resets_only_derivative_and_reset_clears_floor(self):
+        pose = rigid(np.eye(3), [0., 0., .6])
+        moved = rigid(rot_y(.25), [.001, 0., .6])
+        sm = OverlayStateMachine()
+        sm.step(pose)
+        sm.step(pose)
+        frame = sm.step(moved, dt=-.01, mixed_velocity_floor_s=1/30)
+        self.assertEqual(frame.display_state, "TRACKING")
+        np.testing.assert_allclose(frame.measured_pose, moved, atol=1e-12)
+        np.testing.assert_array_equal(sm.filter.vel, np.zeros(3))
+        np.testing.assert_array_equal(sm.filter.omega, np.zeros(3))
+        sm.step(None, dt=.0002, mixed_velocity_floor_s=1/30)
+        sm.reset()
+        sm.step(pose)
+        sm.step(moved, dt=.002)
+        self.assertAlmostEqual(sm.filter.vel[0], .5 * .001 / .002)
+
+    def test_inconsistent_restart_coasts_like_clean_stationary_or_moving_lock(self):
+        view = dict(k=np.array([[800., 0., 640.], [0., 800., 360.], [0., 0., 1.]]),
+                    image_shape=(720, 1280), model_points=box_mesh()[0], dt=1 / 30)
+        gray = np.random.default_rng(42).integers(0, 256, view["image_shape"], dtype=np.uint8)
+        start = rigid(np.eye(3), [0., 0., .6])
+        for rejected in (rigid(np.eye(3), [-.12, 0., .6]), rigid(rot_y(30.), [0., 0., .6])):
+            for moving in (False, True):
+                with self.subTest(rejected_x=rejected[0, 3], moving=moving):
+                    sm, clean = OverlayStateMachine(), OverlayStateMachine()
+                    sm.step(rejected, gray=gray, **view)
+                    restart = sm.step(start, gray=gray, **view)
+                    clean.step(start, gray=gray, **view)
+                    self.assertEqual((restart.display_state, restart.reason),
+                                     ("RECOVERING", "reacq_inconsistent_restart"))
+                    self.assertIsNone(restart.render_pose)
+                    np.testing.assert_allclose(restart.measured_pose, start)
+                    np.testing.assert_array_equal(sm._last_roi.patch, clean._last_roi.patch)
+                    confirmed = rigid(rot_y(.5), [.002, 0., .6]) if moving else start
+                    frame = sm.step(confirmed, gray=gray, **view)
+                    clean.step(confirmed, gray=gray, **view)
+                    self.assertEqual(frame.display_state, "TRACKING")
+                    np.testing.assert_allclose(frame.measured_pose, confirmed, atol=1e-12)
+                    np.testing.assert_allclose(frame.render_pose, confirmed, atol=1e-12)
+                    self.assertFalse(np.shares_memory(frame.render_pose, frame.measured_pose))
+                    for _ in range(2):
+                        actual, expected = sm.step(None, **view), clean.step(None, **view)
+                        self.assertEqual(actual.display_state, "COASTING")
+                        self.assertIsNone(actual.measured_pose)
+                        np.testing.assert_allclose(actual.render_pose, expected.render_pose, atol=1e-12)
+                    self.assertEqual(sm.filter.consecutive_updates, clean.filter.consecutive_updates)
+                    np.testing.assert_allclose(sm.filter.vel, clean.filter.vel)
+                    np.testing.assert_allclose(sm.filter.omega, clean.filter.omega)
+
+    def test_recovery_bounds_projected_footprint_not_just_center(self):
+        model = np.array([[x, y, 0.] for x in (-.1, .1) for y in (-.1, .1)])
+        for h in (360, 1440):
+            K = np.array([[h, 0., h], [0., h, h / 2], [0., 0., 1.]])
+            view = dict(k=K, image_shape=(h, 2 * h), model_points=model)
+            for deg, dx in ((12., 0.), (0., .04), (0., .003)):
+                with self.subTest(height=h, deg=deg, dx=dx):
+                    sm = OverlayStateMachine()
+                    for _ in range(3):
+                        sm.step(self._pose(0), **view)
+                    self.assertEqual(sm.step(None, **view).display_state, "COASTING")
+                    pose = rigid(rot_z(deg), [dx, 0., .6])
+                    for i in range(3):
+                        frame = sm.step(pose, **view)
+                        np.testing.assert_allclose(frame.measured_pose, pose)
+                        self.assertEqual(frame.display_state, "TRACKING")
+                        self.assertFalse(frame.is_predicted)
+                        if dx == .003 and i == 0:
+                            self.assertTrue(frame.is_blended)
+                        actual, _ = oe.project_points(model, K, frame.render_pose)
+                        expected, _ = oe.project_points(model, K, pose)
+                        self.assertLessEqual(np.linalg.norm(actual - expected, axis=1).max() * 720 / h, 4.)
+
     def test_displacement_cap_is_cumulative_and_scales_with_image_height(self):
         for height in (360, 1440):
             for coast_frames in (1, 3):
@@ -149,6 +669,25 @@ class OverlayStateMachineTests(unittest.TestCase):
                     self.assertEqual((lost.display_state, lost.reason), ("LOST", "coast_displacement_cap"))
                     self.assertEqual((lost.alpha, lost.coast_age, lost.is_predicted), (0.0, 0, False))
                     self.assertIsNone(lost.render_pose)
+
+    def test_roll_caps_cumulative_corner_motion_during_coast_and_fade(self):
+        points = np.array([[x, y, 0.] for x in (-.16, .16) for y in (-.14, .14)])
+        for scale in (.5, 1.):
+            k = np.array([[800., 0., 640.], [0., 800., 360.], [0., 0., 1.]])
+            k[:2] *= scale
+            view = dict(k=k, image_shape=(int(720 * scale), int(1280 * scale)), model_points=points)
+            for degrees, coast_frames in ((8., 3), (8., 2), (3., 3)):
+                with self.subTest(scale=scale, degrees=degrees, coast_frames=coast_frames):
+                    sm = OverlayStateMachine(OverlayPolicy(max_coast_frames=coast_frames))
+                    for i in range(3):
+                        sm.step(rigid(rot_z(i * degrees), [0., 0., .55]), dt=1 / 30, **view)
+                    for age in range(1, 5):
+                        frame = sm.step(None, dt=1 / 30, **view)
+                        if degrees == 8. and age == 3:
+                            self.assertEqual((frame.display_state, frame.reason), ("LOST", "coast_displacement_cap"))
+                            self.assertIsNone(frame.render_pose)
+                            break
+                        self.assertEqual(frame.display_state, "COASTING" if age <= coast_frames else "FADING")
 
     def test_two_frame_transient_drop_coasts_without_flicker_and_blends_smoothly(self):
         policy = OverlayPolicy(max_coast_frames=3, fade_out_frames=3, reacq_confirm_frames=2,
@@ -234,6 +773,47 @@ class OverlayStateMachineTests(unittest.TestCase):
                 self.assertIsNone(lost.render_pose)
                 self.assertFalse(lost.is_predicted)
                 self.assertFalse(lost.is_blended)
+
+    def test_moving_lock_cannot_start_with_a_stale_fade(self):
+        for dt in (.15, .25):
+            with self.subTest(dt=dt):
+                sm = OverlayStateMachine()
+                for x in (0., .04):
+                    sm.step(rigid(np.eye(3), [x, 0., .6]), dt=dt)
+                lost = sm.step(None, dt=dt)
+                self.assertEqual((lost.display_state, lost.reason), ("LOST", "coast_expired"))
+                self.assertIsNone(lost.render_pose)
+                self.assertFalse(sm.filter.initialized)
+
+    def test_moving_coast_cannot_bridge_a_stale_second_interval(self):
+        sm = OverlayStateMachine()
+        # Just over the moving threshold before damping, below it afterwards.
+        for x in (0., .004):
+            sm.step(rigid(np.eye(3), [x, 0., .6]))
+        self.assertEqual(sm.step(None, dt=1 / 30).display_state, "COASTING")
+        self.assertLess(np.linalg.norm(sm.filter.vel), sm.policy.static_speed_m_s)
+        lost = sm.step(None, dt=.25)
+        self.assertEqual((lost.display_state, lost.reason), ("LOST", "coast_expired"))
+        self.assertIsNone(lost.render_pose)
+
+    def test_fade_duration_cannot_grow_with_slow_frame_intervals(self):
+        sm = OverlayStateMachine()
+        for x in (0., .04):
+            sm.step(rigid(np.eye(3), [x, 0., .6]), dt=.1)
+        states = [sm.step(None, dt=.1).display_state for _ in range(4)]
+        self.assertEqual(states, ["COASTING", "FADING", "FADING", "LOST"])
+
+    def test_visual_gate_runs_on_direct_stationary_fade(self):
+        policy = OverlayPolicy(max_static_coast_s=.1)
+        for cut in (False, True):
+            sm, gray, view = self._prime_coast_appearance(policy=policy)
+            current = np.roll(gray, 24, axis=1) if cut else gray
+            frame = sm.step(None, dt=.15, gray=current, **view)
+            if cut:
+                self.assertEqual((frame.display_state, frame.reason), ("LOST", "coast_visual_contradiction"))
+            else:
+                self.assertEqual(frame.display_state, "FADING")
+                self.assertGreater(frame.alpha, 0.)
 
     def test_sustained_loss_coasts_then_fades_monotonically_then_hides(self):
         policy = OverlayPolicy(max_coast_frames=3, fade_out_frames=3, reacq_confirm_frames=2, fade_in_frames=1)
@@ -586,6 +1166,127 @@ class PredictiveTrackerTests(unittest.TestCase):
             self.assertEqual(tr.update(self.gray, self.K, 12, timestamp_s=2.5).state, 'lost')
         flow.assert_not_called()
         self.assertFalse(tr.motion.initialized)
+
+    def test_exhausted_mixed_clock_reanchors_motion_without_losing_flow(self):
+        for skipped in (1, 3):
+            with self.subTest(skipped=skipped):
+                self.R, self.t = np.eye(3), np.array([0., 0., .6])
+                tr = self.tracker(fps_hint=30.)
+                self.seed(tr, frame_id=1, timestamp_s=5.033)
+                tr._match_verified = Mock(return_value=self.empty)
+                tr.solve = Mock(side_effect=self.candidate)
+                fid = 1 + skipped
+                with patch.object(RigidTracker, 'flow', return_value=(self.pixels, self.points)):
+                    self.R, self.t = rot_y(.5), np.array([.001, 0., .6])
+                    self.assertEqual(tr.update(self.gray, self.K, fid).state, 'tracking')
+                    # An invalid timestamp must not spend the retry's frame ID.
+                    bad = tr.update(self.gray, self.K, fid + 1, timestamp_s=5.033)
+                    self.assertEqual(bad.reason, 'out_of_order_frame')
+                    self.R, self.t = rot_y(1.), np.array([.002, 0., .6])
+                    stamp = 5.043 if skipped == 1 else 5.103
+                    result = tr.update(self.gray, self.K, fid + 1, timestamp_s=stamp)
+                    self.assertEqual(result.state, 'tracking')
+                    np.testing.assert_allclose(tr.motion.rotation, self.R, atol=1e-12)
+                    np.testing.assert_allclose(tr.motion.translation, self.t)
+                    np.testing.assert_array_equal(tr.motion.vel, np.zeros(3))
+                    np.testing.assert_array_equal(tr.motion.omega, np.zeros(3))
+                    np.testing.assert_array_equal(tr.previous_pixels, self.pixels)
+                    np.testing.assert_array_equal(tr.previous_points, self.points)
+                    self.R, self.t = rot_y(1.5), np.array([.003, 0., .6])
+                    self.assertEqual(tr.update(self.gray, self.K, fid + 2, timestamp_s=stamp + .034).state,
+                                     'tracking')
+                    self.assertAlmostEqual(tr.motion.vel[0], .0005 / .034)
+                    self.assertAlmostEqual(tr.motion.omega[1], math.radians(.25) / .034)
+
+    def test_near_exhausted_clock_bounds_only_mixed_velocity(self):
+        for fps, skipped in ((30., 1), (60., 3)):
+            for mixed, residual in ((True, .0002), (True, .002), (True, .04), (False, .002)):
+                with self.subTest(fps=fps, skipped=skipped, mixed=mixed, residual=residual):
+                    self.R, self.t = np.eye(3), np.array([0., 0., .6])
+                    tr = self.tracker(fps_hint=fps)
+                    self.seed(tr, frame_id=1, timestamp_s=5.)
+                    tr._match_verified = Mock(return_value=self.empty)
+                    tr.solve = Mock(side_effect=self.candidate)
+                    stamp = 5. + skipped / fps
+                    with patch.object(RigidTracker, 'flow', return_value=(self.pixels, self.points)):
+                        prev = tr.update(self.gray, self.K, 1 + skipped, timestamp_s=None if mixed else stamp)
+                        self.assertEqual(prev.state, 'tracking')
+                        self.R, self.t = rot_y(.25), np.array([.001, 0., .6])
+                        with patch.object(tr.motion, 'predict', wraps=tr.motion.predict) as predict:
+                            result = tr.update(self.gray, self.K, 2 + skipped, timestamp_s=stamp + residual)
+                    self.assertEqual(result.state, 'tracking')
+                    self.assertAlmostEqual(predict.call_args.kwargs['dt'], residual)
+                    velocity_dt = max(1 / fps, residual) if mixed else residual
+                    self.assertAlmostEqual(tr.motion.vel[0], tr.motion.vel_beta * .001 / velocity_dt)
+                    self.assertAlmostEqual(tr.motion.omega[1], tr.motion.ang_vel_beta * math.radians(.25) / velocity_dt)
+
+    def test_mixed_velocity_floor_survives_fast_misses_and_rejected_retry(self):
+        for misses, interval in ((1, .002), (2, .002), (2, .04)):
+            with self.subTest(misses=misses, interval=interval):
+                self.R, self.t = np.eye(3), np.array([0., 0., .6])
+                tr = self.tracker(fps_hint=30., max_grace_frames=3)
+                self.seed(tr, frame_id=1, timestamp_s=5.)
+                tr._match_verified = Mock(return_value=self.empty)
+                tr.solve = Mock(side_effect=self.candidate)
+                with patch.object(RigidTracker, 'flow', return_value=(self.pixels, self.points)) as flow:
+                    self.assertEqual(tr.update(self.gray, self.K, 2).state, 'tracking')
+                    flow.return_value = self.empty
+                    for i in range(misses):
+                        stamp = 5. + 1/30 + (i + 1) * .0002
+                        self.assertEqual(tr.update(self.gray, self.K, 3 + i, timestamp_s=stamp).state, 'lost')
+                        self.assertAlmostEqual(tr._elapsed_since_verified_s, (i + 1) * .0002)
+                    fid = 3 + misses
+                    self.assertEqual(tr.update(self.gray, self.K, fid, timestamp_s=stamp).reason, 'out_of_order_frame')
+                    flow.return_value = self.pixels, self.points
+                    self.R, self.t = rot_y(.25), np.array([.001, 0., .6])
+                    with patch.object(tr.motion, 'predict', wraps=tr.motion.predict) as predict:
+                        result = tr.update(self.gray, self.K, fid, timestamp_s=stamp + interval)
+                    self.assertEqual(result.state, 'tracking')
+                    elapsed = misses * .0002 + interval
+                    self.assertAlmostEqual(predict.call_args.kwargs['dt'], elapsed)
+                    self.assertAlmostEqual(tr.motion.vel[0], tr.motion.vel_beta * .001 / max(elapsed, 1/30))
+                    self.assertAlmostEqual(tr.motion.omega[1], tr.motion.ang_vel_beta * math.radians(.25)
+                                           / max(elapsed, 1/30))
+                    with patch.object(tr.motion, 'update', wraps=tr.motion.update) as update:
+                        tr.update(self.gray, self.K, fid + 1, timestamp_s=stamp + interval + .002)
+                        self.assertAlmostEqual(update.call_args.kwargs['dt'], .002)
+
+    def test_untimed_miss_adds_to_elapsed_capture_time_instead_of_rewinding(self):
+        for elapsed, skipped in ((.125, 1), (.05, 2)):
+            with self.subTest(elapsed=elapsed, skipped=skipped):
+                tr = self.tracker(fps_hint=30., max_grace_frames=3)
+                self.seed(tr, frame_id=1, timestamp_s=5.)
+                tr._match_verified = Mock(return_value=self.empty)
+                with patch.object(RigidTracker, 'flow', return_value=self.empty) as flow:
+                    tr.update(self.gray, self.K, 2, timestamp_s=5. + elapsed)
+                    flow.reset_mock()
+                    tr.update(self.gray, self.K, 2 + skipped)
+                    if elapsed + skipped / 30 > 4/30:
+                        flow.assert_not_called()
+                        self.assertFalse(tr.motion.initialized)
+                    else:
+                        flow.assert_called()
+                        self.assertAlmostEqual(tr._elapsed_since_verified_s, elapsed + skipped / 30)
+
+    def test_mixed_clock_preserves_elapsed_time_from_verified_pose(self):
+        for dropout in (False, True):
+            with self.subTest(dropout=dropout):
+                self.R, self.t = np.eye(3), np.array([0., 0., .6])
+                tr = self.tracker(fps_hint=30.)
+                self.seed(tr, frame_id=1, timestamp_s=5.033)
+                tr._match_verified = Mock(return_value=self.empty)
+                tr.solve = Mock(side_effect=self.candidate)
+                with patch.object(RigidTracker, 'flow', return_value=self.empty if dropout else
+                                  (self.pixels, self.points)) as flow:
+                    self.assertEqual(tr.update(self.gray, self.K, 2).state, 'lost' if dropout else 'tracking')
+                    flow.return_value = self.pixels, self.points
+                    self.R, self.t = rot_y(.5), np.array([.001, 0., .6])
+                    stamp = 5.043 if dropout else 5.103
+                    self.assertEqual(tr.update(self.gray, self.K, 3, timestamp_s=stamp).state, 'tracking')
+                    elapsed = .01 if dropout else .07 - 1 / 30
+                    self.assertAlmostEqual(tr.motion.vel[0], .001 * (.5 if dropout else tr.motion.vel_beta) / elapsed)
+                    self.assertAlmostEqual(tr.motion.omega[1], math.radians(.5) *
+                                           (.5 if dropout else tr.motion.ang_vel_beta) / elapsed)
 
     def test_verified_update_owns_gray_and_uses_elapsed_measurement_gap(self):
         tr = self.tracker()
