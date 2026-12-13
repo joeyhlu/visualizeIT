@@ -207,6 +207,136 @@ class TestGpuModelOverlay(unittest.TestCase):
 
 
 class TestInstantSurfaceTarget(unittest.TestCase):
+    def test_mixed_timestamp_jitter_preserves_velocity_and_dropout(self):
+        from copy import deepcopy
+
+        K = np.array([[320., 0, 120.], [0, 320., 100.], [0, 0, 1.]])
+        source = _texture(200, 240)
+        shifted = np.roll(source, 1, axis=1)
+        blank = np.zeros_like(source)
+        step = 1 / 30
+        for shape in ('planar', 'cylinder'):
+            with self.subTest(shape=shape), InstantSurfaceTarget.from_snapshot(
+                    source, K, (72, 52, 168, 148), shape=shape, fps_hint=30.) as target:
+                def observe(interval, mixed):
+                    target.reset()
+                    end = 1 + 2*step + interval
+                    stamps = (1., 1 + step, None if mixed else 1 + 2*step, end)
+                    for i, stamp in enumerate(stamps):
+                        if i == 3:
+                            predictor = deepcopy(target.overlay.filter)
+                        _, frame = target.update(shifted if i == 3 else source, K, i, timestamp_s=stamp)
+                        self.assertIsNotNone(frame.measured_pose)
+                    # Compare against this run's geometric measurement: the
+                    # cylinder fit itself can differ slightly with timing.
+                    pose = frame.measured_pose
+                    predictor.update(pose[:3, :3], pose[:3, 3], dt=max(step, interval) if mixed else interval)
+                    np.testing.assert_allclose(target.overlay.filter.vel, predictor.vel, atol=1e-10)
+                    speed = target.overlay.filter.vel[0]
+                    _, coast = target.update(blank, K, 4, timestamp_s=end + step)
+                    self.assertEqual(coast.display_state, 'COASTING')
+                    self.assertAlmostEqual(target.overlay.coast_elapsed_s, step)
+                    _, predicted = predictor.propagate_coast(dt=step, damping=target.overlay.policy.coast_damping)
+                    np.testing.assert_allclose(coast.render_pose[:3, 3], predicted, atol=1e-10)
+                    return speed, coast.render_pose[0, 3] - frame.measured_pose[0, 3]
+
+                normal = observe(step, False)
+                self.assertGreater(normal[0], 0.)
+                self.assertGreater(normal[1], 0.)
+                for jitter in (.0002, .002):
+                    with self.subTest(jitter=jitter):
+                        observe(jitter, True)
+                # A real short timed interval and a longer mixed interval
+                # must not be replaced with the nominal frame duration.
+                self.assertGreater(observe(step / 2, False)[0], normal[0])
+                self.assertLess(observe(2 * step, True)[0], normal[0])
+
+    def test_mixed_timestamp_jitter_during_loss_bounds_relock_velocity(self):
+        from copy import deepcopy
+
+        K = np.array([[320., 0, 120.], [0, 320., 100.], [0, 0, 1.]])
+        source = _texture(200, 240)
+        blank = np.zeros_like(source)
+        shifted = np.roll(source, 1, axis=1)
+        step, jitter = 1 / 30, .0002
+        base = 1 + 2 * step
+        for shape in ('planar', 'cylinder'):
+            for mixed in (True, False):
+                with self.subTest(shape=shape, mixed=mixed), InstantSurfaceTarget.from_snapshot(
+                        source, K, (72, 52, 168, 148), shape=shape, fps_hint=30.) as target:
+                    target.reset()
+                    for i, stamp in enumerate((1., 1 + step, None if mixed else base)):
+                        _, locked = target.update(source, K, i, timestamp_s=stamp)
+                    _, coast = target.update(blank, K, 3, timestamp_s=base + jitter)
+                    self.assertEqual(coast.display_state, 'COASTING')
+                    self.assertAlmostEqual(target.overlay.coast_elapsed_s, jitter)
+                    # Relock uses the last measurement, not the propagated pose.
+                    predictor = deepcopy(target.overlay.filter)
+                    predictor.rotation = locked.measured_pose[:3, :3].copy()
+                    predictor.translation = locked.measured_pose[:3, 3].copy()
+                    end = base + 2 * jitter
+                    _, recovered = target.update(shifted, K, 4, timestamp_s=end)
+                    pose = recovered.measured_pose
+                    self.assertIsNotNone(pose)
+                    predictor.update(pose[:3, :3], pose[:3, 3], dt=step if mixed else 2 * jitter)
+                    velocity = target.overlay.filter.vel.copy()
+                    _, coast = target.update(blank, K, 5, timestamp_s=end + step)
+                    self.assertEqual(coast.display_state, 'COASTING')
+                    self.assertAlmostEqual(target.overlay.coast_elapsed_s, step)
+                    np.testing.assert_allclose(velocity, predictor.vel, atol=1e-10)
+                    _, predicted = predictor.propagate_coast(dt=step, damping=target.overlay.policy.coast_damping)
+                    np.testing.assert_allclose(coast.render_pose[:3, 3], predicted, atol=1e-10)
+
+    def test_mixed_timestamp_coast_budget(self):
+        K = np.array([[320., 0, 120.], [0, 320., 100.], [0, 0, 1.]])
+        source = _texture(200, 240)
+        blank = np.zeros_like(source)
+        for shape in ('planar', 'cylinder'):
+            with InstantSurfaceTarget.from_snapshot(source, K, (72, 52, 168, 148),
+                                                     shape=shape, fps_hint=30.) as target:
+                for mode in ('timed', 'untimed', 'mixed', 'skipped'):
+                    with self.subTest(shape=shape, mode=mode):
+                        target.reset()
+                        for i in range(9):
+                            if mode == 'skipped' and i == 3:
+                                continue
+                            untimed = mode == 'untimed' or (mode in ('mixed', 'skipped') and 2 <= i <= 4)
+                            _, frame = target.update(source if i < 2 else blank, K, i,
+                                                     timestamp_s=None if untimed else i / 30)
+                            if i >= 2:
+                                self.assertAlmostEqual(target.overlay.coast_elapsed_s, (i-1) / 30)
+                                expected = 'FADING' if i == 8 and mode != 'skipped' else 'COASTING'
+                                self.assertEqual(frame.display_state, expected, i)
+                        if mode == 'untimed':
+                            _, expired = target.update(blank, K, 60)
+                        else:
+                            _, expired = target.update(blank, K, 9, timestamp_s=2.)
+                        self.assertEqual(expired.display_state, 'LOST')
+                        self.assertIsNone(expired.render_pose)
+
+    def test_mixed_timestamp_ordering_and_exhausted_interval(self):
+        K = np.array([[320., 0, 120.], [0, 320., 100.], [0, 0, 1.]])
+        source = _texture(200, 240)
+        for shape in ('planar', 'cylinder'):
+            with self.subTest(shape=shape), InstantSurfaceTarget.from_snapshot(
+                    source, K, (72, 52, 168, 148), shape=shape, fps_hint=30.) as target:
+                target.update(source, K, 0, timestamp_s=5.)
+                target.update(source, K, 2)
+                for i, ts in ((3, 4.), (2, 6.)):
+                    rejected, _ = target.update(source, K, i, timestamp_s=ts)
+                    self.assertEqual(rejected.reason, 'out_of_order_frame')
+                retry, _ = target.update(source, K, 3, timestamp_s=5.1)
+                self.assertEqual(retry.state, 'tracking')
+                target.update(source, K, 4)
+                # The timestamp advances, but less than the nominal step
+                # already charged. Do not infer speed from a tiny epsilon.
+                _, frame = target.update(np.roll(source, 3, axis=1), K, 5, timestamp_s=5.11)
+                self.assertEqual(frame.display_state, 'TRACKING')
+                np.testing.assert_allclose(target.overlay.filter.vel, 0., atol=1e-10)
+                np.testing.assert_allclose(target.overlay.filter.omega, 0., atol=1e-10)
+                target.reset()
+                self.assertEqual(target.update(source, K, 0, timestamp_s=0.)[0].state, 'tracking')
+
     def test_snapshot_mesh_projects_selected_height(self):
         image = _texture(240, 320)
         for shape in ('planar', 'cylinder'):
@@ -218,6 +348,24 @@ class TestInstantSurfaceTarget(unittest.TestCase):
                     ends = column[[column[:, 1].argmin(), column[:, 1].argmax()]]
                     np.testing.assert_allclose(_project(ends, K, target.initial_pose),
                                                [[110., 32.], [110., 192.]], atol=1e-8)
+
+    def test_snapshot_cylinder_first_input_bootstrap(self):
+        K = np.array([[320., 0, 120.], [0, 320., 100.], [0, 0, 1.]])
+        source = _texture(200, 240)
+        for mode in ('sync', 'async', 'translated', 'blocked'):
+            with self.subTest(mode=mode), InstantSurfaceTarget.from_snapshot(
+                    source, K, (72, 52, 168, 148), shape='cylinder', async_mode=mode == 'async') as target:
+                image = np.roll(source, 4, axis=0) if mode == 'translated' else source.copy()
+                mask = np.ones(source.shape[:2], bool) if mode == 'blocked' else None
+                result, frame = target.update(image, K, 7 if mode == 'sync' else 0,
+                                              timestamp_s=5., exclude_mask=mask)
+                self.assertNotEqual(result.reason, 'out_of_order_frame')
+                if mode == 'blocked':
+                    self.assertIsNone(frame.measured_pose)
+                else:
+                    self.assertIsNotNone(frame.measured_pose)
+                    self.assertEqual(result.statistics['poseSource'],
+                                     'relocalized' if mode == 'sync' else 'tracked')
 
     def test_spatial_quota_preserves_tracking_under_half_face_occlusion(self):
         K = np.array([[800., 0, 320.], [0, 800., 240.], [0, 0, 1.]])

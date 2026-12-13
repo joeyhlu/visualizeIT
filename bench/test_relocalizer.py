@@ -60,6 +60,28 @@ class RelocalizerTests(unittest.TestCase):
                     else:
                         self.assertIsNone(result.translation)
 
+    def test_excluded_cylinder_cannot_relocalize_until_unmasked(self):
+        from .instant_target import InstantSurfaceTarget
+        from .test_instant_target import _texture
+
+        K = np.array([[400., 0., 200.], [0., 400., 120.], [0., 0., 1.]])
+        source = np.full((240, 400, 3), 35, np.uint8)
+        source[40:200, 80:200] = _texture(160, 120)
+        moved = np.full_like(source, 35)
+        moved[40:200, 240:360] = source[40:200, 80:200]
+        mask = np.zeros(source.shape[:2], bool)
+        mask[:, 210:] = True
+        with InstantSurfaceTarget.from_snapshot(source, K, (80, 40, 200, 200), shape='cylinder') as target:
+            target.update(np.zeros_like(source), K, 1)
+            for fid in range(2, 6):
+                result, frame = target.update(moved, K, fid, exclude_mask=mask)
+                self.assertNotEqual(result.state, 'tracking')
+                self.assertIsNone(frame.measured_pose)
+            result, frame = target.update(moved, K, 6)
+            self.assertEqual(result.statistics['poseSource'], 'relocalized')
+            self.assertGreater(result.statistics['seededSurfaceTracks'], 0)
+            self.assertIsNotNone(frame.measured_pose)
+
     def test_shortlist_and_matching_share_supported_global_and_prior_queries(self):
         gray = np.full((240, 400), 128, np.uint8)
         mask = np.zeros_like(gray, bool)
@@ -141,6 +163,29 @@ class RelocalizerTests(unittest.TestCase):
         with HybridRelocalizingTracker(fast, Mock(relocalize=solve), verts, faces) as hybrid:
             self.assertEqual(hybrid.update(gray, np.eye(3), 1, exclude_mask=mask).state, 'lost')
         self.assertTrue(np.all(gray == 80))
+
+    def test_hybrid_reset_repeats_cylinder_descriptor_refresh(self):
+        from copy import copy
+        from .instant_target import InstantSurfaceTarget
+        from .test_instant_target import _texture
+
+        K = np.array([[320., 0., 120.], [0., 320., 100.], [0., 0., 1.]])
+        image = _texture(200, 240)
+        shifted = np.roll(image, 3, axis=1)
+        with InstantSurfaceTarget.from_snapshot(image, K, (72, 52, 168, 148), shape='cylinder') as target:
+            def observe():
+                target.update(image, K, 0, timestamp_s=0.)
+                result, _ = target.update(shifted, K, 1, timestamp_s=1/30)
+                self.assertEqual(result.statistics['poseSource'], 'tracked')
+                return result.statistics['freshInliers']
+
+            fresh = observe()
+            self.assertGreater(fresh, 0)
+            # Async catch-up can replace the live tracker with a replay copy.
+            active = target.hybrid.fast = copy(target.fast)
+            target.reset()
+            self.assertIs(target.hybrid.fast, active)
+            self.assertEqual(observe(), fresh)
 
     def test_hybrid_timestamp_rejection_allows_descriptor_retry_and_reset(self):
         verts, faces = box_mesh()

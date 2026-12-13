@@ -210,6 +210,7 @@ class InstantSurfaceTarget:
         obj._fps_hint = float(fps_hint)
         obj._last_frame_id = None
         obj._last_timestamp = None
+        obj._last_timestamp_frame_id = None
         obj._closed = False
         obj.overlay = OverlayStateMachine(OverlayPolicy())
         gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
@@ -290,8 +291,9 @@ class InstantSurfaceTarget:
         obj.fast = PredictiveRigidTracker(source_pts, source_desc, obj.verts,
                                           initial_pose=pose, fps_hint=fps_hint)
         if len(obj._prev_px) >= 12:
+            # The reference supplies geometry, not a live stream ID or clock.
             obj.fast.seed_external_pose(gray, obj._prev_px, obj._prev_obj, pose[:3, :3], t,
-                                        descriptor_inliers=len(obj._prev_px), frame_id=0)
+                                        descriptor_inliers=len(obj._prev_px))
         obj.relocalizer = MultiViewRelocalizer(references, obj.verts,
                                                max_query_features=max_query_features,
                                                use_shortlist=False, top_k_views=4)
@@ -300,7 +302,7 @@ class InstantSurfaceTarget:
         # Seed the presentation layer twice, as a confirmed snapshot lock.
         seeded = TrackingResult(0, 'tracking', None, pose[:3, :3].copy(), t.copy(), {})
         obj.overlay.step(seeded, k=K, image_shape=(h, w), model_points=obj.verts)
-        obj.overlay.step(seeded, k=K, image_shape=(h, w), model_points=obj.verts)
+        obj.overlay.step(seeded, k=K, image_shape=(h, w), model_points=obj.verts, gray=gray)
         return obj
 
     def _planar_acquire(self, gray, K):
@@ -388,50 +390,68 @@ class InstantSurfaceTarget:
                               {'inliers': len(pts), 'medianReprojectionErrorPixels': median,
                                'poseSource': 'planar_ippe'})
 
-    def update(self, rgb, K, frame_id, *, timestamp_s=None):
+    def update(self, rgb, K, frame_id, *, timestamp_s=None, exclude_mask=None):
         if self._closed:
             raise RuntimeError('instant target is closed')
         rgb = np.asarray(rgb)
         K = np.asarray(K, np.float64)
         if rgb.ndim != 3 or rgb.shape[2] != 3 or rgb.dtype != np.uint8 or K.shape != (3, 3):
             raise ValueError('expected uint8 RGB and 3x3 K')
+        if exclude_mask is not None:
+            exclude_mask = np.asarray(exclude_mask, dtype=bool)
+            if exclude_mask.shape != rgb.shape[:2]:
+                raise ValueError('exclude_mask must match the image height and width')
+        if timestamp_s is not None and not math.isfinite(timestamp_s):
+            raise ValueError('timestamp_s must be finite')
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        frame_gap = 1 if self._last_frame_id is None else frame_id - self._last_frame_id
+        dt = frame_gap / self._fps_hint
+        mixed_velocity_floor_s = 0.
+        if timestamp_s is not None and self._last_timestamp is not None:
+            # Untimed observations already spent nominal time, including skipped IDs.
+            spent = (self._last_frame_id - self._last_timestamp_frame_id) / self._fps_hint
+            dt = timestamp_s - self._last_timestamp - spent
+            if spent and not self.overlay.coast_elapsed_s:
+                # A miss can defer the velocity estimate until relock.
+                mixed_velocity_floor_s = 1 / self._fps_hint
         if self._last_frame_id is not None and frame_id <= self._last_frame_id:
             result = TrackingResult(frame_id, 'lost', 'out_of_order_frame', None, None, {})
         elif timestamp_s is not None and self._last_timestamp is not None and timestamp_s <= self._last_timestamp:
             result = TrackingResult(frame_id, 'lost', 'out_of_order_frame', None, None, {})
         elif self.shape == 'planar':
-            gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
             result = self._planar_update(gray, K, frame_id)
         else:
-            result = self.hybrid.update(rgb, K, frame_id, timestamp_s=timestamp_s)
-        dt = ((timestamp_s - self._last_timestamp) if timestamp_s is not None and
-              self._last_timestamp is not None else
-              (frame_id - self._last_frame_id) / self._fps_hint if self._last_frame_id is not None
-              else 1 / self._fps_hint)
-        if result.reason != 'out_of_order_frame':
-            self._last_frame_id = int(frame_id)
+            options = {} if exclude_mask is None else {'exclude_mask': exclude_mask}
+            # An exact lock replay supplies no motion evidence. Bootstrap
+            # synchronously from descriptors, but keep async's immediate seed.
+            if (self._last_frame_id is None and not self.hybrid.async_mode
+                    and np.array_equal(rgb, self._snapshot_rgb)):
+                self.hybrid.fast.reset_temporal()
+            result = self.hybrid.update(rgb, K, frame_id, timestamp_s=timestamp_s, **options)
+        if result.reason == 'out_of_order_frame':
+            dt = frame_gap / self._fps_hint
+            mixed_velocity_floor_s = 0.
+        else:
             if timestamp_s is not None:
                 self._last_timestamp = float(timestamp_s)
+                self._last_timestamp_frame_id = int(frame_id)
+            self._last_frame_id = int(frame_id)
         frame = self.overlay.step(result, k=K, image_shape=rgb.shape[:2],
-                                  model_points=self.verts, dt=max(dt, 1e-4),
-                                  gray=cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY))
+                                  model_points=self.verts, dt=dt, gray=gray,
+                                  exclude_mask=exclude_mask,
+                                  mixed_velocity_floor_s=mixed_velocity_floor_s)
         return result, frame
 
     def reset(self):
         if self._closed:
             raise RuntimeError('instant target is closed')
         self.overlay.reset()
-        self.fast.reset_temporal()
-        self._last_frame_id = self._last_timestamp = None
+        self.hybrid.reset()
+        self._last_frame_id = self._last_timestamp = self._last_timestamp_frame_id = None
         self._prev_gray = cv2.cvtColor(self._snapshot_rgb, cv2.COLOR_RGB2GRAY)
         self._prev_px = np.empty((0, 2), np.float64)
         self._prev_obj = np.empty((0, 3), np.float64)
         self._last_pose = self.initial_pose.copy()
-        # Hybrid retains cached acquisition prior; recreate it to avoid stale locks.
-        self.hybrid.close()
-        self.hybrid = HybridRelocalizingTracker(self.fast, self.relocalizer,
-                                               self.verts, self.faces,
-                                               async_mode=self.hybrid.async_mode)
 
     def close(self):
         if not self._closed:
