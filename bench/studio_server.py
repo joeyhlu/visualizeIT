@@ -17,6 +17,7 @@ import tempfile
 import threading
 from time import perf_counter
 from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
 
 import cv2
 import numpy as np
@@ -118,10 +119,11 @@ class _RenderedFrame:
     rgb: np.ndarray
     metrics: dict
     server_encode_ms: float | None = None  # Unknown until this particular frame has been encoded.
+    snapshot_id: str = field(default_factory=lambda: uuid4().hex, init=False)
 
     @property
     def telemetry(self):
-        fields = dict(self.metrics, server_encode_ms=self.server_encode_ms)
+        fields = dict(self.metrics, server_encode_ms=self.server_encode_ms, snapshot_id=self.snapshot_id)
         return {k: None if isinstance(v, float) and not math.isfinite(v) else v for k, v in fields.items()}
 
     def _timed_jpeg(self, binary):
@@ -370,7 +372,7 @@ class StudioEngine:
         self._index = -1
         self._reference = None
         self._capture_time = None
-        self._latest_frame = None
+        self._previous_frame = self._latest_frame = None
         self._tasks = queue.Queue()
         self._gate = threading.Lock()
         self._closing = None
@@ -410,7 +412,7 @@ class StudioEngine:
         self._mode, self._index = 'none', -1
         self._clip, self._reference = None, None
         self._still = None
-        self._latest_frame = None
+        self._previous_frame = self._latest_frame = None
         self._pose_telemetry = None
         self._revision += 1
         if old is not None:
@@ -498,7 +500,12 @@ class StudioEngine:
                                              'occlusion_ms', 'composite_ms', 'occluded_fraction', 'painted_pixels')}
         t.update(self._observation(result, index))
         self._index, self._pose_telemetry = index, None
-        self._latest_frame = _RenderedFrame(self._mode, result.composited_rgb.copy(), t)
+        return self._publish_frame(result.composited_rgb, t)
+
+    def _publish_frame(self, rgb, metrics):
+        # The previous composite can still be on screen while the next JPEG is in flight.
+        frame = _RenderedFrame(self._mode, rgb.copy(), metrics)
+        self._previous_frame, self._latest_frame = self._latest_frame, frame
         return self._latest_frame
 
     def _observation(self, overlay, index):
@@ -539,8 +546,7 @@ class StudioEngine:
             if self._still.hud:
                 self._session._draw_hud(rgb, 0., 0., ms, t['display_state'], t['occluded_fraction'])
             t['total_ms'] = (perf_counter() - start) * 1000
-            self._latest_frame = _RenderedFrame(self._mode, rgb.copy(), t)
-            reply['frame'] = self._latest_frame.as_json()
+            reply['frame'] = self._publish_frame(rgb, t).as_json()
         return reply
 
     @_on_gl_thread
@@ -663,7 +669,7 @@ class StudioEngine:
                      pose=_rounded(state.render_pose, 6) if state.render_pose is not None else None,
                      K=_rounded(K, 5), image_size=[rgb.shape[1], rgb.shape[0]], revision=self._revision,
                      track_ms=round(track_ms, 3), total_ms=round((perf_counter() - start) * 1000, 3))
-        self._still = self._latest_frame = None  # The browser now owns the composite and snapshot.
+        self._still = self._previous_frame = self._latest_frame = None  # Browser owns the snapshot.
         self._pose_telemetry = dict(reply, **{k: observation[k] for k in ('frame_index', 'n_frames')})
         self._index = frame_id
         return reply
@@ -681,14 +687,16 @@ class StudioEngine:
                 # seed flow across the reset and bypass print verification.
                 self._session.step(*self._reference, -1, enable_occlusion=False)
         self._index, self._still = -1, None
-        self._capture_time = self._pose_telemetry = self._latest_frame = None
+        self._capture_time = self._pose_telemetry = None
+        self._previous_frame = self._latest_frame = None
         return dict(ok=True, target_mode=self._mode)
 
     @_on_gl_thread
-    def snapshot_png(self) -> bytes | None:
-        if self._latest_frame is None:
-            return None
-        return _image_bytes(self._latest_frame.rgb, 'PNG')
+    def snapshot_png(self, snapshot_id: str | None = None) -> bytes | None:
+        for frame in (self._latest_frame, self._previous_frame):
+            if frame is not None and (snapshot_id is None or frame.snapshot_id == snapshot_id):
+                return _image_bytes(frame.rgb, 'PNG')
+        return None
 
     @_on_gl_thread
     def export_asset(self, fmt: str) -> tuple[bytes, str, str]:
@@ -815,9 +823,16 @@ class _StudioHandler(BaseHTTPRequestHandler):
             if url.path == '/api/asset/mesh_data':
                 return self._json(engine.mesh_data())
             if url.path == '/api/snapshot':
-                raw = engine.snapshot_png()
+                snapshot_id = None
+                if url.query:
+                    params = parse_qs(url.query, keep_blank_values=True, strict_parsing=True)
+                    ids = params.get('snapshot_id', [])
+                    if len(params) != 1 or len(ids) != 1 or not ids[0]:
+                        raise ValueError('Expected one snapshot_id')
+                    snapshot_id = ids[0]
+                raw = engine.snapshot_png(snapshot_id)
                 if raw is None:
-                    return self._json({'error': 'No frame has been rendered'}, 404)
+                    return self._json({'error': 'Snapshot unavailable'}, 404)
                 return self._send(raw, 'image/png', name='visualizeit-snapshot.png')
             if url.path == '/api/export':
                 raw, mime, name = engine.export_asset(parse_qs(url.query).get('format', [''])[0])

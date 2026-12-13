@@ -667,6 +667,34 @@ class TestStudioServer(unittest.TestCase):
             self.assertEqual((im.format, im.size), ('PNG', (360, 300)))
             im.load()
 
+    def test_snapshot_tracks_displayed_render_not_latest_or_frame_index(self):
+        self.serve()
+        rgb = np.random.default_rng(42).integers(0, 255, (240, 300, 3), np.uint8)
+        target = dict(image_b64=image_b64(rgb), bbox_xyxy=[40, 35, 260, 205])
+        first = self.api('session/instant', target)['telemetry']
+        original = self.http('/api/snapshot')[1]
+        path = '/api/snapshot?snapshot_id='
+        key = first['snapshot_id']
+        second = self.api('session/step_frame', dict(image_b64=image_b64(255 - rgb), frame_id=1))['telemetry']
+        latest = self.http('/api/snapshot')[1]
+        self.assertNotEqual(original, latest)
+        self.assertEqual(self.http(path + key)[1], original)
+        repaint = self.api('session/placement', {})['frame']['telemetry']
+        self.assertEqual(second['frame_index'], repaint['frame_index'])
+        self.assertNotEqual(second['snapshot_id'], repaint['snapshot_id'])
+        self.assertEqual(self.http(path + second['snapshot_id'])[1], latest)
+        current = repaint['snapshot_id']
+        for query in (key, '', 'bad', current + '&snapshot_id=' + current, current + '&snapshot_id='):
+            with self.subTest(query=query):
+                with self.assertRaises(HTTPError) as err:
+                    self.http(path + query)
+                self.assertIn(err.exception.code, (400, 404))
+        restarted = self.api('session/instant', target)['telemetry']
+        self.assertNotEqual(restarted['snapshot_id'], key)
+        self.assertIsNone(self.engine.snapshot_png(current))
+        self.engine.reset_session()
+        self.assertIsNone(self.engine.snapshot_png(restarted['snapshot_id']))
+
     def test_binary_jpeg_streaming_endpoints_step_clip_and_frame(self):
         self.write_cad_clip()
         self.serve()
@@ -715,6 +743,7 @@ class TestStudioServer(unittest.TestCase):
         self.api('session/instant', dict(image_b64=jpeg, bbox_xyxy=[40, 35, 260, 205]))
         image = base64.b64decode(jpeg)
         session = self.engine._session
+        previous = self.engine.status()['telemetry']['snapshot_id']
         self.engine.step_live_frame_bin(image, 1, compare_split=True, enable_occlusion=False)
         with patch.object(session.occluder, 'reset', wraps=session.occluder.reset) as reset:
             with self.assertRaises(ValueError):
@@ -724,6 +753,8 @@ class TestStudioServer(unittest.TestCase):
                     self.engine.track_pose_bin(image, 2)
             reset.assert_not_called()
             self.engine.track_pose_bin(image, 2)
+            self.assertIsNone(self.engine.snapshot_png(previous))
+            self.assertIsNone(self.engine.snapshot_png())
             self.engine.track_pose_bin(image, 3)
             reset.assert_called_once_with()
             self.assertIsNone(session.occluder._prev_pose)
@@ -925,6 +956,7 @@ class TestStudioServer(unittest.TestCase):
         req = Request(self.url + path, data=base64.b64decode(jpeg), headers={'Content-Type': 'image/jpeg'})
         with urlopen(req, timeout=30) as res:
             self.assertEqual((res.status, res.headers.get_content_type()), (200, 'image/jpeg'))
+            key = json.loads(res.headers['X-Studio-Telemetry'])['snapshot_id']
             raw = res.read()
             self.assertEqual(int(res.headers['Content-Length']), len(raw))
         with Image.open(io.BytesIO(raw)) as im:
@@ -932,6 +964,8 @@ class TestStudioServer(unittest.TestCase):
             np.testing.assert_allclose(im.getpixel((20, 20)), (150, 45, 20), atol=4)
 
         headers, raw = self.http('/api/snapshot')
+        self.engine.step_live_frame_bin(base64.b64decode(jpeg), 2, compare_split=True)
+        self.assertEqual(self.http('/api/snapshot?snapshot_id=' + key)[1], raw)
         self.assertEqual(headers.get_content_type(), 'image/png')
         self.assertEqual(headers['Cache-Control'], 'no-store')
         self.assertEqual(headers['X-Content-Type-Options'], 'nosniff')

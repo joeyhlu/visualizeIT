@@ -125,7 +125,10 @@ $('snapshot').onclick = () => {
     const context=canvas.getContext('2d'); context.drawImage(video,0,0);
     drawOverlay(now); // The default WebGL drawing buffer isn't preserved after presentation.
     context.drawImage(overlayCanvas,0,0); link.href=canvas.toDataURL('image/png');
-  } else link.href = '/api/snapshot';
+  } else {
+    if (cameraStalled() || !lastTelemetry?.snapshot_id) return;
+    link.href = '/api/snapshot?snapshot_id=' + encodeURIComponent(lastTelemetry.snapshot_id);
+  }
   link.download = 'visualizeit-snapshot.png';
   document.body.append(link); link.click(); link.remove();
 };
@@ -228,7 +231,7 @@ function syncLayers() {
     if(!selecting)ctx.clearRect(0,0,view.width,view.height);
   }
   $('snapshot').disabled=next ? !nativeSnapshotReady() :
-    busy || !frameRendered || (!playing && (placementDue!==null || refreshFrame));
+    busy || !frameRendered || !lastTelemetry?.snapshot_id || cameraStalled() || refreshFrame || (!playing && placementDue!==null);
   if(next===native)return;
   epoch++; native=next; sample=null; resetRates();
   video.hidden=overlayCanvas.hidden=!native; view.hidden=native || !(active || selecting); screenEl.classList.toggle('native',native);
@@ -266,6 +269,7 @@ async function ensureMesh(revision) {
 }
 function expirePose() {
   sample=null; clearMeter(); showState('STALE');
+  $('snapshot').disabled=true;
   if(native)renderer.draw(null,null);
 }
 function drawOverlay(now) {
@@ -402,9 +406,9 @@ function pause(finishComposite=false) {
 // clock can keep advancing even when a camera stops delivering frames.
 function watchCamera() {
   const clock=cameraClock={at:performance.now(), pending:true, callback:null};
-  function presented(now) {
+  function presented(now, metadata) {
     if (clock!==cameraClock) return;
-    clock.at=now; clock.pending=true;
+    clock.at=metadata?.presentationTime ?? now; clock.pending=true;
     clock.callback=video.requestVideoFrameCallback(presented);
   }
   if (video.requestVideoFrameCallback) clock.callback=video.requestVideoFrameCallback(presented);
@@ -417,7 +421,7 @@ function watchCamera() {
         clock.frame=frame; clock.at=performance.now(); clock.pending=true;
       }
     }
-    if (!native && lastTelemetry && cameraStalled()) expirePose();
+    if (lastTelemetry && cameraStalled()) expirePose();
     clock.raf=requestAnimationFrame(monitor);
   }
   monitor();
@@ -515,7 +519,9 @@ function capture() {
   const scale = Math.min(1,(stillImage?960:480)/w,720/h), width = Math.max(1,Math.round(w*scale)), height = Math.max(1,Math.round(h*scale));
   if (source.width !== width || source.height !== height) { source.width = width; source.height = height; }
   if (cameraClock) { cameraClock.pending=false; cameraClock.sourceAt=cameraClock.at; }
-  capturedAt=Math.max(performance.now(),capturedAt+0.001);
+  // A paused repaint re-encodes the same presentation. Give it only the
+  // ordering increment required by the server, not the elapsed pause.
+  capturedAt=Math.max(cameraClock?.at ?? performance.now(),capturedAt+0.001);
   src.drawImage(img,0,0,width,height);
 }
 function paintSelection() {
@@ -611,7 +617,7 @@ $('quickLock').onclick = $('lock').onclick = () => action('Building instant targ
   active='instant'; await display(data,epoch); playing=!!stream; notice(playing ? 'Tracking camera frames.' : 'Tracking the uploaded frame.');
 });
 $('play').onclick = () => { if (!active) { startDemo(); return; } if (playing) { pause(true); if(native)refreshFrame=true; } else { if(stream)void video.play(); playing=true; lastDisplay=0; displayIntervals.length=0; sync(); } notice(playing ? 'Playing.' : 'Paused.'); };
-$('occ').onchange=$('split').onchange=()=>{if(active==='instant'){epoch++; refreshFrame=true;} sync();};
+$('occ').onchange=$('split').onchange=()=>{if(active==='instant'){epoch++; frameRendered=false; refreshFrame=true;} sync();};
 $('reset').onclick = () => action('Resetting tracker…',async () => {
   const resume=playing;
   if (!native) { frameRendered=false; ctx.clearRect(0,0,view.width,view.height); $('frameNo').textContent='—'; }
@@ -667,6 +673,7 @@ async function displayLiveFrame(token) {
   const blob = await new Promise((resolve,reject) => source.toBlob(
     b => b ? resolve(b) : reject(Error('Could not encode camera frame')), 'image/jpeg', poseOnly ? 0.72 : 0.84));
   if (token !== epoch) return; // target may have changed during asynchronous encoding
+  if (stream && playing && performance.now()-presentedAt>maxPoseAgeMs) return;
   const id=++frameId, query = new URLSearchParams({frame_id:id, fov_deg:60});
   if(stream)query.set('timestamp_s',captureTime/1000);
   if(poseOnly){
@@ -687,13 +694,15 @@ async function tick() {
   // Capture on demand, after the previous decode & paint. Never enqueue stale video frames.
   const token=epoch;
   try {
-    const fresh=!stream || cameraClock.pending;
-    if (selecting && !frozen && !busy && fresh) { capture(); paintSelection(); }
+    if (selecting && !frozen && !busy && cameraClock?.pending) { capture(); paintSelection(); }
     if (!busy && placementDue!==null && performance.now()>=placementDue) {
       placementDue=null;
       await trackComposite(token,applyPlacement(token));
     }
-    if (token===epoch && active && ((playing && fresh) || refreshFrame) && !busy && !inFlight && !document.hidden) {
+    // Live controls take effect on the next presentation. Even a pending
+    // frame can have expired while a request or placement was in flight.
+    const fresh=!stream || (cameraClock.pending && performance.now()-cameraClock.at<=maxPoseAgeMs);
+    if (token===epoch && active && (playing ? fresh : refreshFrame) && !busy && !inFlight && !document.hidden) {
       inFlight=true; refreshFrame=false;
       if (active==='cad') await stepCad(token);
       else { capture(); await displayLiveFrame(token); }
