@@ -240,8 +240,12 @@ class CADAppearanceScorer(_TexturedRenderer):
         self.render_scale = float(render_scale)
         super().__init__(verts, uvs, faces, texture_rgb)
 
-    def score_pose(self, rgb_image, K, R, t) -> tuple[float, float, float]:
+    def score_pose(self, rgb_image, K, R, t, *, exclude_mask=None) -> tuple[float, float, float]:
         h, w = rgb_image.shape[:2]
+        if exclude_mask is not None:
+            exclude_mask = np.asarray(exclude_mask)
+            if exclude_mask.shape != (h, w):
+                raise ValueError('exclude_mask must match the image height and width.')
         size = max(1, round(w*self.render_scale)), max(1, round(h*self.render_scale))
         rgba = self._render(K, R, t, (w, h), size)
         # Limit Lab conversions and Sobel filters to the foreground bounding box.
@@ -253,14 +257,22 @@ class CADAppearanceScorer(_TexturedRenderer):
         x1, y1 = min(size[0], x+mw+1), min(size[1], y+mh+1)
         roi = np.s_[y0:y1, x0:x1]
         mask = alpha[roi]
+        # Integer reductions can crop before resize without moving any sample centers.
+        def resize_roi(image):
+            if w % size[0] == 0 and h % size[1] == 0:
+                dx, dy = w//size[0], h//size[1]
+                return cv2.resize(image[y0*dy:y1*dy, x0*dx:x1*dx], (x1-x0, y1-y0), interpolation=cv2.INTER_AREA)
+            return cv2.resize(image, size, interpolation=cv2.INTER_AREA)[roi]
+
+        hidden = None
+        if exclude_mask is not None and np.any(exclude_mask):
+            # Float coverage retains even fractional contributions at odd sizes.
+            hidden = resize_roi((exclude_mask != 0).astype(np.float32)) > 0
+            mask = mask.copy()
+            mask[hidden] = 0
         if np.count_nonzero(mask) < 40:
             return -1., -1., 0.
-        # Integer reductions can crop before resize without moving any sample centers.
-        if w % size[0] == 0 and h % size[1] == 0:
-            dx, dy = w//size[0], h//size[1]
-            rgb = cv2.resize(rgb_image[y0*dy:y1*dy, x0*dx:x1*dx], (x1-x0, y1-y0), interpolation=cv2.INTER_AREA)
-        else:
-            rgb = cv2.resize(rgb_image, size, interpolation=cv2.INTER_AREA)[roi]
+        rgb = resize_roi(rgb_image)
         def features(im):
             lab = cv2.cvtColor(im, cv2.COLOR_RGB2LAB)
             gray = cv2.cvtColor(im, cv2.COLOR_RGB2GRAY)
@@ -277,6 +289,9 @@ class CADAppearanceScorer(_TexturedRenderer):
         corr = (va+vb-vd) / max(1e-8, 2.*math.sqrt(va*vb)) if va and vb else 0.
         rmag = np.sqrt(rx*rx + ry*ry)
         edges = (mask & (rmag > 25.)).astype(np.uint8)
+        if hidden is not None:
+            # Each Sobel sample reads a 3x3 neighborhood, including outside alpha.
+            edges[cv2.dilate(hidden.astype(np.uint8), np.ones((3, 3), np.uint8)) != 0] = 0
         dot = np.abs(ix*rx + iy*ry)
         orient = cv2.mean(dot / (rmag*np.sqrt(ix*ix + iy*iy) + 1e-4), mask=edges)[0]
         return .5*(corr+orient), corr, orient

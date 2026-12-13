@@ -19,6 +19,39 @@ from .test_offline_evidence import box_mesh
 
 
 class CadOnboardingTests(unittest.TestCase):
+    def test_masked_appearance_resize_and_sobel_support(self):
+        from .cad_onboarding import CADAppearanceScorer, cv2
+        rng = np.random.default_rng(17)
+        for w, h in [(128, 96), (129, 95)]:
+            rgb = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+            size = (round(w/2), round(h/2))
+            rgba = cv2.cvtColor(cv2.resize(rgb, size, interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2RGBA)
+            rgba[:, :8, 3] = 0
+            scorer = object.__new__(CADAppearanceScorer)
+            scorer.render_scale = .5
+            scorer._render = lambda *args: rgba
+
+            def score(image, **kwargs):
+                return scorer.score_pose(image, None, None, None, **kwargs)
+
+            mask = np.zeros((h, w), bool)
+            self.assertEqual(score(rgb), score(rgb, exclude_mask=mask))
+            mask[:, :5] = True
+            self.assertEqual(score(rgb), score(rgb, exclude_mask=mask))
+            mask[13:82:3, 39:93:5] = True
+            swapped = rgb.copy()
+            swapped[mask] = 255 - rgb[mask]
+            self.assertNotEqual(score(rgb), score(swapped))
+            visible = score(rgb, exclude_mask=mask)
+            self.assertGreater(visible[0], .9)
+            self.assertEqual(visible, score(swapped, exclude_mask=mask.astype(np.uint8)))
+            self.assertNotEqual(visible, score(255-rgb, exclude_mask=mask))
+            mask[:, 10:] = True
+            mask[40:50, 40:50] = False
+            self.assertEqual(score(rgb, exclude_mask=mask), (-1., -1., 0.))
+            with self.assertRaises(ValueError):
+                score(rgb, exclude_mask=mask[:-1])
+
     def test_appearance_scorer_asymmetric_box_and_context_reuse(self):
         from .cad_onboarding import CADAppearanceScorer
 
