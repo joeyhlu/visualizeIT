@@ -17,6 +17,7 @@ from bench.cad_onboarding import _TexturedRenderer
 from bench.design_generator import GeneratedAsset, asset_from_image, asset_from_prompt
 from bench.occlusion_mask import OcclusionResult
 from bench.gpu_model_overlay import GpuModelOverlayCompositor, SurfaceMount
+from bench.gpu_overlay import GpuDecalCompositor
 from bench.live_pipeline import (
     DropOldestCamera, LiveARSession, PlacementConfig, estimate_pinhole_K,
 )
@@ -516,6 +517,48 @@ class LivePipelineTests(unittest.TestCase):
             self.assertFalse(session.allow_model_overhang)
             repaint = frame.occlusion_result.overlay_visibility(raised=session.allow_model_overhang)
             np.testing.assert_array_equal(repaint, live)
+
+    def test_model_lighting_routing(self):
+        self._check_lighting_routing(GpuModelOverlayCompositor)
+
+    def test_decal_lighting_routing(self):
+        self._check_lighting_routing(GpuDecalCompositor)
+
+    def _check_lighting_routing(self, compositor_type):
+        rgb = np.full((16, 16, 3), 120, np.uint8)
+        mask = np.zeros(rgb.shape[:2], bool)
+        mask[:, 3:12] = True
+        mask.flags.writeable = False
+        overlay, occluder = mock.Mock(), mock.Mock()
+        overlay.step.return_value = mock.Mock(render_pose=np.eye(4), alpha=1., measured_pose=np.eye(4))
+        occluder.estimate.return_value = OcclusionResult(
+            np.ones_like(mask, dtype=np.float32), np.zeros_like(mask), np.ones_like(mask),
+            0., 1., False, 0.)
+        comp = mock.Mock(spec=compositor_type)
+        comp.composite.return_value = (rgb, 0)
+        with LiveARSession(
+            verts=[], uvs=[], faces=[], texture_rgb=[], tracker=mock.Mock(), relocalizer=None,
+            fast_tracker=None, overlay=overlay, scorer=None, occluder=occluder,
+            compositor=comp, model_points=[], fps_hint=30, async_mode=False, enable_occlusion=True,
+        ) as session:
+            session.step(rgb, np.eye(3), 0, foreground_mask=mask)
+            self.assertIs(comp.composite.call_args.kwargs["lighting_exclude_mask"], mask)
+            comp.composite.reset_mock()
+            session.step(rgb, np.eye(3), 1, foreground_mask=mask, compare_split=True,
+                         enable_occlusion=False)
+            masked, plain = comp.composite.call_args_list
+            for call in (masked, plain):
+                self.assertIs(call.kwargs["lighting_exclude_mask"], mask)
+            np.testing.assert_array_equal(masked.kwargs["visibility_alpha"], ~mask)
+            self.assertIsNone(plain.kwargs["visibility_alpha"])
+            session.step(rgb, np.eye(3), 2, foreground_mask=mask, enable_occlusion=False)
+            self.assertNotIn("lighting_exclude_mask", comp.composite.call_args.kwargs)
+            session.step(rgb, np.eye(3), 3)
+            self.assertNotIn("lighting_exclude_mask", comp.composite.call_args.kwargs)
+            session.compositor = mock.Mock()
+            session.compositor.composite.return_value = (rgb, 0)
+            session.step(rgb, np.eye(3), 4, foreground_mask=mask)
+            self.assertNotIn("lighting_exclude_mask", session.compositor.composite.call_args.kwargs)
 
     def test_occlusion_result_split_and_input_validation(self):
         tracker, overlay, occluder = mock.Mock(), mock.Mock(), mock.Mock()

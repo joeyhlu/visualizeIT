@@ -221,10 +221,26 @@ def _shadow_patch(lo, hi, mount, frame, spin, origin):
     return corners
 
 
-def _scene_light(roi):
+def _scene_light(roi, exclude_mask=None):
     # Cap the sample grid at 32 x 32, even when the ROI fills a 4K frame.
     sy, sx = (max(8, (n + 31) // 32) for n in roi.shape[:2])
-    r, g, b = cv2.mean(roi[::sy, ::sx])[:3]
+    samples = roi[::sy, ::sx]
+    if exclude_mask is not None:
+        blocked = exclude_mask[::sy, ::sx]
+        if blocked.all():
+            # A periodic opening can miss every grid point. Try one staggered
+            # point per cell, never a full-resolution search for clear pixels.
+            rows, cols = blocked.shape
+            i, j = np.indices(blocked.shape)
+            y = np.minimum(i * sy + (j * rows + i) % sy, roi.shape[0] - 1)
+            x = np.minimum(j * sx + (i * cols + j) % sx, roi.shape[1] - 1)
+            blocked = exclude_mask[y, x]
+            if blocked.all():
+                return (1., 1., 1.), 1.
+            samples = roi[y, x]
+        if blocked.any():
+            samples = samples[~blocked].reshape(-1, 1, 3)
+    r, g, b = cv2.mean(samples)[:3]
     luma = .2126 * r + .7152 * g + .0722 * b
     if luma == 0:
         return (1., 1., 1.), 1.
@@ -427,7 +443,9 @@ class GpuModelOverlayCompositor:
                 attachment.release()
             self._fbo = None
 
-    def composite(self, rgb, K, pose, *, alpha_mult=1.0, visibility_alpha=None):
+    def composite(self, rgb, K, pose, *, alpha_mult=1.0, visibility_alpha=None,
+                  lighting_exclude_mask=None):
+        """Exclude measured foreground from lighting independently of overlay visibility."""
         if self._ctx is None:
             raise RuntimeError('GPU model compositor is closed')
         rgb = np.asarray(rgb)
@@ -439,6 +457,10 @@ class GpuModelOverlayCompositor:
             raise ValueError('expected uint8 RGB, finite 3x3 K and finite 4x4 pose')
         if not math.isfinite(alpha_mult) or not 0 <= alpha_mult <= 1:
             raise ValueError('alpha_mult must be finite and in [0,1]')
+        if lighting_exclude_mask is not None:
+            lighting_exclude_mask = np.asarray(lighting_exclude_mask)
+            if lighting_exclude_mask.dtype != bool or lighting_exclude_mask.shape != rgb.shape[:2]:
+                raise ValueError('lighting_exclude_mask must be an HxW boolean mask')
         if alpha_mult == 0:
             return rgb.copy(), 0
         h, w = rgb.shape[:2]
@@ -479,7 +501,8 @@ class GpuModelOverlayCompositor:
             self._program['mvp'].write(matrix)
             self._program['pose'].write(pose.T.astype(np.float32).tobytes())
             if self._scene_lighting:
-                tint, exposure = _scene_light(rgb[y0:y1, x0:x1])
+                excluded = None if lighting_exclude_mask is None else lighting_exclude_mask[y0:y1, x0:x1]
+                tint, exposure = _scene_light(rgb[y0:y1, x0:x1], excluded)
                 self._program['u_light_tint'].value = tint
                 self._program['u_light_exposure'].value = exposure
             if self._texture is not None:

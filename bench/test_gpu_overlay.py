@@ -70,6 +70,92 @@ def _changed_bbox(output, original):
 
 
 class GpuOverlayTests(unittest.TestCase):
+    def test_decal_lighting_exclusion(self):
+        with GpuDecalCompositor(*_box_mesh(), [_decal()]) as comp:
+            for side, focal in ((201, 300), (801, 1500)):
+                K = _camera(side, side, focal)
+                rgb = np.empty((side, side, 3), np.uint8)
+                rgb[:] = np.linspace(65, 195, side, dtype=np.uint8)[None, :, None]
+                mask = np.zeros(rgb.shape[:2], bool)
+                mask[:, :side // 2 + 3] = True
+                mask[:, side // 2 + 20::12] = True
+                changed = rgb.copy()
+                changed[mask] = [255, 240, 5]
+                visibility = (~mask).astype(np.float32)
+                for a in (rgb, changed, mask, visibility):
+                    a.flags.writeable = False
+                for vis in (visibility, None):
+                    def render(frame, **kw):
+                        return comp.composite(frame, K, _pose(), visibility_alpha=vis, **kw)
+
+                    legacy, count = render(changed)
+                    self.assertGreater(count, 0)
+                    self.assertTrue(np.any(legacy[~mask] != render(rgb)[0][~mask]))
+                    clean, n = render(rgb, lighting_exclude_mask=mask)
+                    out, m = render(changed, lighting_exclude_mask=mask)
+                    self.assertEqual((n, m), (count, count))
+                    np.testing.assert_array_equal(out[~mask], clean[~mask])
+                    if vis is not None:
+                        np.testing.assert_array_equal(out[mask], changed[mask])
+                    flat, _ = render(changed, photometric_match=False)
+                    self.assertTrue(np.any(out[~mask] != flat[~mask]))
+                    np.testing.assert_array_equal(
+                        render(changed, photometric_match=False, lighting_exclude_mask=mask)[0], flat)
+                    for width in (0, 10):
+                        remote = np.zeros_like(mask)
+                        remote[:, :width] = True
+                        np.testing.assert_array_equal(render(changed, lighting_exclude_mask=remote)[0],
+                                                      legacy)
+                for invalid in (mask[:-1], mask.astype(np.uint8), mask[..., None]):
+                    with self.assertRaisesRegex(ValueError, 'lighting_exclude_mask'):
+                        render(rgb, lighting_exclude_mask=invalid)
+                np.testing.assert_array_equal(render(changed, lighting_exclude_mask=np.ones_like(mask))[0],
+                                              render(changed, photometric_match=False)[0])
+
+    def test_model_lighting_exclusion(self):
+        from .gpu_model_overlay import GpuModelOverlayCompositor, SurfaceMount, _scene_light
+
+        verts = np.array([[-.1, -.1, 0], [.1, -.1, 0], [.1, .1, 0], [-.1, .1, 0]])
+        mount = SurfaceMount(np.zeros(3), *np.diag([-1., 1., -1.]))
+        rgb = np.full((161, 161, 3), 95, np.uint8)
+        mask = np.zeros(rgb.shape[:2], bool)
+        mask[:, :80] = True
+        visibility = (~mask).astype(np.float32)
+        changed = rgb.copy()
+        changed[mask] = [255, 10, 10]
+        for a in (rgb, changed, mask, visibility):
+            a.flags.writeable = False
+        with GpuModelOverlayCompositor(verts, np.array([[0, 2, 1], [0, 3, 2]]),
+                                       mount=mount, contact_shadow=False) as comp:
+            def render(frame, **kw):
+                return comp.composite(frame, _camera(161, 161, 400), _pose(1),
+                                      visibility_alpha=visibility, **kw)
+
+            original, count = render(rgb)
+            self.assertGreater(count, 0)
+            unmasked, _ = render(changed)
+            self.assertTrue(np.any(original[~mask] != unmasked[~mask]))
+            for frame in (rgb, changed):
+                out, n = render(frame, lighting_exclude_mask=mask)
+                self.assertEqual(n, count)
+                np.testing.assert_array_equal(out[~mask], original[~mask])
+                np.testing.assert_array_equal(out[mask], frame[mask])
+            for width in (0, 5):
+                remote = np.zeros_like(mask)
+                remote[:, :width] = True
+                np.testing.assert_array_equal(render(changed, lighting_exclude_mask=remote)[0],
+                                              unmasked)
+            for invalid in (mask[:-1], mask.astype(np.uint8), mask[..., None]):
+                with self.assertRaisesRegex(ValueError, 'lighting_exclude_mask'):
+                    render(rgb, lighting_exclude_mask=invalid)
+
+        blocked = np.ones_like(mask)
+        self.assertEqual(_scene_light(rgb, blocked), ((1., 1., 1.), 1.))
+        blocked[:, 3::8] = False
+        slit = rgb.copy()
+        slit[blocked] = [255, 10, 10]
+        self.assertEqual(_scene_light(slit, blocked), _scene_light(rgb))
+
     def test_transparent_edges_do_not_sample_opposite_texels(self):
         art = np.full((4, 4, 4), 255, np.uint8)
         art[0, :, 3] = art[:, 0, 3] = 0

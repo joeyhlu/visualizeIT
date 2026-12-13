@@ -400,6 +400,7 @@ class GpuDecalCompositor:
         alpha_mult: float = 1.0,
         visibility_alpha: np.ndarray | None = None,
         photometric_match: bool = True,
+        lighting_exclude_mask: np.ndarray | None = None,
     ) -> tuple[np.ndarray, int]:
         """Composite all decals and return ``(RGB, painted pixel count)``."""
         rgb = np.asarray(rgb)
@@ -407,6 +408,10 @@ class GpuDecalCompositor:
             raise ValueError("rgb must be an HxWx3 uint8 image")
         if self._ctx is None:
             raise RuntimeError("GPU decal compositor is closed")
+        if lighting_exclude_mask is not None:
+            lighting_exclude_mask = np.asarray(lighting_exclude_mask)
+            if lighting_exclude_mask.dtype != bool or lighting_exclude_mask.shape != rgb.shape[:2]:
+                raise ValueError("lighting_exclude_mask must be an HxW boolean mask")
         if alpha_mult <= 1e-3:
             return rgb.copy(), 0
         K = np.asarray(K, dtype=np.float64)
@@ -430,6 +435,12 @@ class GpuDecalCompositor:
 
         base = rgb[v0:v1, u0:u1]
         art = rgba[..., :3].astype(np.float32)
+        excluded = None
+        if photometric_match and lighting_exclude_mask is not None:
+            blocked = lighting_exclude_mask[v0:v1, u0:u1]
+            if blocked.any():
+                excluded = blocked
+                photometric_match = not blocked.all()
         if photometric_match:
             gray = cv2.cvtColor(base, cv2.COLOR_RGB2GRAY).astype(np.float32)
             mask = visible.astype(np.float32)
@@ -438,17 +449,35 @@ class GpuDecalCompositor:
             roi_h, roi_w = gray.shape
             scale = max(1.0, float(max(roi_h, roi_w)) / 160.0)
             small_size = (max(1, int(round(roi_w / scale))), max(1, int(round(roi_h / scale))))
+            if excluded is not None:
+                # Remove foreground before area filtering (and local highlights).
+                # Normalize mixed cells by their remaining exposed area.
+                gray[excluded] = 0
+                mask[excluded] = 0
+                coverage = cv2.resize((~excluded).astype(np.float32), small_size,
+                                      interpolation=cv2.INTER_AREA)
             gray_small = cv2.resize(gray, small_size, interpolation=cv2.INTER_AREA)
             mask_small = cv2.resize(mask, small_size, interpolation=cv2.INTER_LINEAR)
+            if excluded is not None:
+                np.divide(gray_small, coverage, out=gray_small, where=coverage > 0)
+                mask_small[coverage == 0] = 0
             sigma = 20.0 / scale
             num = cv2.GaussianBlur(gray_small * mask_small, (0, 0), sigmaX=sigma)
             den = cv2.GaussianBlur(mask_small, (0, 0), sigmaX=sigma)
             smooth_small = np.where(den > 1e-3, num / np.maximum(den, 1e-3), gray_small)
-            med = float(np.median(smooth_small))
+            if excluded is None:
+                med = float(np.median(smooth_small))
+            else:
+                # Fully hidden cells must not vote in the exposure estimate or
+                # contribute a black fallback across an upsampled boundary.
+                med = float(np.median(smooth_small[coverage > 0]))
+                smooth_small[(coverage == 0) & (den <= 1e-3)] = max(med, 35.0)
             shade_small = np.clip(smooth_small / max(med, 35.0), 0.68, 1.18)
             shade = cv2.resize(shade_small, (roi_w, roi_h), interpolation=cv2.INTER_LINEAR)[..., None]
             annulus = cv2.dilate(mask, np.ones((15, 15), np.uint8)) > 0.5
             annulus &= ~visible
+            if excluded is not None:
+                annulus[excluded] = False
             if int(np.count_nonzero(annulus)) >= 30:
                 ann_rgb = base[annulus].astype(np.float32)
                 ann_y = np.maximum(gray[annulus], 25.0)

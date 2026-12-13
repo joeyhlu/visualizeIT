@@ -725,15 +725,20 @@ class LiveARSession:
             with_occlusion = rgb.copy()
             painted_pixels = 0
         else:
+            # Both compare halves exclude the same foreground from lighting.
+            lighting_kwargs = {}
+            if (occ_enabled and foreground_mask is not None
+                    and isinstance(self.compositor, (GpuModelOverlayCompositor, GpuDecalCompositor))):
+                lighting_kwargs["lighting_exclude_mask"] = foreground_mask
             with_occlusion, painted_pixels = self.compositor.composite(
                 rgb, K, overlay.render_pose, alpha_mult=overlay.alpha,
-                visibility_alpha=visibility,
+                visibility_alpha=visibility, **lighting_kwargs,
             )
         if compare_split:
             if renderable:
                 without_occlusion, _ = self.compositor.composite(
                     rgb, K, overlay.render_pose, alpha_mult=overlay.alpha,
-                    visibility_alpha=None,
+                    visibility_alpha=None, **lighting_kwargs,
                 )
             else:
                 without_occlusion = rgb.copy()
