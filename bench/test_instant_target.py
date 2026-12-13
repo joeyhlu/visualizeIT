@@ -367,6 +367,532 @@ class TestInstantSurfaceTarget(unittest.TestCase):
                     self.assertEqual(result.statistics['poseSource'],
                                      'relocalized' if mode == 'sync' else 'tracked')
 
+    def test_planar_small_reentry_with_sparse_visible_tiles(self):
+        K = np.array([[400., 0, 200.], [0, 400., 120.], [0, 0, 1.]])
+        image = np.full((240, 400, 3), 35, np.uint8)
+        image[40:80, 80:120] = _texture(40, 40)
+        mask = np.zeros(image.shape[:2], bool)
+        mask[68:80, 80:120] = True
+        for excluded in (None, mask):
+            with self.subTest(partial=excluded is not None), InstantSurfaceTarget.from_snapshot(
+                    image, K, (80, 40, 120, 80)) as target:
+                states = [target.update(frame, K, i, exclude_mask=excluded if i >= 2 else None)[0].state
+                          for i, frame in enumerate((image, image*0, image, image))]
+                self.assertEqual(states, ['tracking', 'lost', 'tracking', 'tracking'])
+
+    def test_planar_competing_face_compares_temporal_evidence(self):
+        K = np.array([[400., 0, 200.], [0, 400., 120.], [0, 0, 1.]])
+        source = _texture(240, 400)
+        with InstantSurfaceTarget.from_snapshot(source, K, (60, 40, 180, 200)) as target:
+            t = target.initial_pose[:3, 3].copy()
+            t[0] += 160 * t[2] / K[0, 0]
+            points, flow = target._prev_obj[:10], target._prev_px[:10]
+            proposal = (0., np.eye(3), t, flow + [160, 0], points)
+            gray = target._prev_gray.copy()
+            original = gray[105:136, 105:136].copy()
+            noise = np.random.default_rng(42).normal(0, original.std()*1.3, original.shape)
+            gray[105:136, 105:136] = np.clip(original + noise, 0, 255)
+            conflict = target._competing_face
+            self.assertTrue(conflict(gray, K, proposal, flow, points, None))
+            mask = np.zeros_like(gray, bool)
+            mask[96, 96] = True
+            self.assertTrue(conflict(gray, K, proposal, flow, points, mask))
+            mask[120, 280] = True
+            self.assertFalse(conflict(gray, K, proposal, flow, points, mask))
+            mask[:] = False
+            mask[105:136, 105:136] = True
+            self.assertFalse(conflict(gray, K, proposal, flow, points, mask))
+            mask[:, :200] = True
+            self.assertFalse(conflict(gray, K, proposal, flow, points, mask))
+            gray[105:136, 265:296] = original
+            self.assertFalse(conflict(gray, K, proposal, flow, points, None))
+
+    def test_planar_visible_competitor_survives_sparse_exclusions(self):
+        K = np.array([[400., 0, 200.], [0, 400., 120.], [0, 0, 1.]])
+        source = np.full((240, 400, 3), 35, np.uint8)
+        source[40:200, 60:180] = _texture(160, 120)
+        twin = source.copy()
+        twin[40:200, 220:340] = source[40:200, 60:180]
+        twin[40:58, 220:340] = 120
+        twin[:, :200] = cv2.GaussianBlur(source[:, :200], (3, 3), .70)
+        twin[100:140, 100:140] = source[100:140, 100:140]
+        with InstantSurfaceTarget.from_snapshot(source, K, (60, 40, 180, 200)) as target:
+            for x, y in ((96, 96), (146, 120)):
+                with self.subTest(pixel=(x, y)):
+                    target.reset()
+                    for i in (0, 1):
+                        self.assertEqual(target.update(source, K, i)[0].state, 'tracking')
+                    # Thin the track to force descriptor fallback with real LK votes.
+                    far = np.flatnonzero(np.max(abs(target._prev_px - [120, 120]), axis=1) > 38)[:14]
+                    self.assertEqual(len(far), 14)
+                    target._prev_px = target._prev_px[far]
+                    target._prev_obj = target._prev_obj[far]
+                    mask = np.zeros(source.shape[:2], bool)
+                    for px, py in np.rint(target._prev_px[:4]).astype(int):
+                        mask[py-1:py+2, px-1:px+2] = True
+                    mask[y, x] = True
+                    result, frame = target.update(twin, K, 2, exclude_mask=mask)
+                    self.assertEqual(result.state, 'lost')
+                    self.assertIsNone(frame.render_pose)
+
+    def test_planar_competitor_after_hidden_reference(self):
+        K = np.array([[400., 0, 200.], [0, 400., 120.], [0, 0, 1.]])
+        source = np.full((240, 400, 3), 35, np.uint8)
+        source[40:200, 60:180] = _texture(160, 120)
+        twin = source.copy()
+        twin[40:200, 220:340] = source[40:200, 60:180]
+        twin[40:58, 220:340] = 120
+        twin[:, :200] = cv2.GaussianBlur(source[:, :200], (3, 3), .70)
+        twin[100:140, 100:140] = source[100:140, 100:140]
+        moved, clear = twin.copy(), twin.copy()
+        moved[:, :200] = 35
+        clear[:, 200:] = 35
+        with InstantSurfaceTarget.from_snapshot(source, K, (60, 40, 180, 200)) as target:
+            for live, expected in ((twin, None), (moved, 280), (clear, 120)):
+                with self.subTest(expected=expected):
+                    target.reset()
+                    self.assertEqual(target.update(source, K, 0)[0].state, 'tracking')
+                    mask = np.zeros(source.shape[:2], bool)
+                    mask[101:140, 101:140] = True
+                    covered = source.copy()
+                    covered[mask] = 42
+                    self.assertEqual(target.update(covered, K, 1, exclude_mask=mask)[0].state, 'tracking')
+                    # Reuse the caller's mask buffer; the center is now fully visible.
+                    mask[:, :200] = True
+                    mask[81:160, 81:160] = False
+                    result, frame = target.update(live, K, 2, exclude_mask=mask)
+                    if expected is None:
+                        self.assertEqual(result.state, 'lost')
+                        self.assertIsNone(frame.render_pose)
+                    else:
+                        self.assertEqual(result.state, 'tracking')
+                        uv = K @ result.translation
+                        self.assertAlmostEqual(uv[0] / uv[2], expected, delta=1)
+
+    def test_planar_dispute_requires_fresh_competing_detail(self):
+        K = np.array([[400., 0, 200.], [0, 400., 120.], [0, 0, 1.]])
+        source = np.full((240, 400, 3), 35, np.uint8)
+        source[40:200, 60:180] = _texture(160, 120)
+        twin = source.copy()
+        twin[40:200, 220:340] = source[40:200, 60:180]
+        twin[:, :200] = cv2.GaussianBlur(source[:, :200], (3, 3), .70)
+        twin[100:140, 100:140] = source[100:140, 100:140]
+        old = np.zeros(source.shape[:2], bool)
+        old[101:140, 101:140] = True
+        covered = source.copy()
+        covered[old] = 42
+        hidden = np.zeros_like(old)
+        hidden[:, :200] = True
+        partial = hidden.copy()
+        partial[81:160, 81:160] = False
+        moved = twin.copy()
+        moved[:, :200] = 35
+        logo = moved.copy()
+        logo[100:140, 100:140] = source[100:140, 100:140]
+        with InstantSurfaceTarget.from_snapshot(source, K, (60, 40, 180, 200)) as target:
+            for case, final, mask, expected in (
+                    ('original', source, None, 120), ('move', moved, None, 280),
+                    ('logo', logo, None, 280), ('hidden', twin, hidden, 280)):
+                with self.subTest(case=case):
+                    target.reset()
+                    self.assertEqual(target.update(source, K, 0)[0].state, 'tracking')
+                    self.assertEqual(target.update(covered, K, 1, exclude_mask=old)[0].state, 'tracking')
+                    for i, shift, exclude in ((2, 0, partial), (3, 3, partial), (4, 6, None)):
+                        result, frame = target.update(np.roll(twin, shift, axis=1), K, i, exclude_mask=exclude)
+                        self.assertEqual(result.state, 'lost')
+                        self.assertIsNone(frame.render_pose)
+                    for i in (5, 6):
+                        result, frame = target.update(final, K, i, exclude_mask=mask)
+                        self.assertEqual(result.state, 'tracking')
+                        uv = K @ result.translation
+                        self.assertAlmostEqual(uv[0] / uv[2], expected, delta=1)
+                    self.assertIsNotNone(frame.render_pose)
+
+    def test_planar_blackout_rejects_repeated_panel_then_recovers(self):
+        K = np.array([[400., 0, 200.], [0, 400., 120.], [0, 0, 1.]])
+        source = np.full((240, 400, 3), 35, np.uint8)
+        source[40:200, 60:180] = _texture(160, 120)
+        twin = source.copy()
+        twin[40:80, 60:180] = 255 - source[40:80, 60:180]
+        with InstantSurfaceTarget.from_snapshot(source, K, (60, 40, 180, 200)) as target:
+            self.assertEqual(target.update(source, K, 0)[0].state, 'tracking')
+            self.assertEqual(target.update(np.zeros_like(source), K, 1)[0].state, 'lost')
+            for i in (2, 3):
+                self.assertEqual(target.update(twin, K, i)[0].state, 'lost')
+            recovered = np.roll(source, 160, axis=1)
+            self.assertEqual(target.update(recovered, K, 4)[0].state, 'tracking')
+
+    def test_planar_stall_expires_weak_confirmation(self):
+        K = np.array([[400., 0, 200.], [0, 400., 120.], [0, 0, 1.]])
+        source = np.full((240, 400, 3), 35, np.uint8)
+        source[40:200, 60:180] = _texture(160, 120)
+        weak = source.copy()
+        weak[114:126, 60:180] = 255 - source[114:126, 60:180]
+        moved = np.roll(source, 25, axis=1)
+        with InstantSurfaceTarget.from_snapshot(source, K, (60, 40, 180, 200), fps_hint=20.) as target:
+            for timed in (True, False):
+                for warm, start in ((1, 'RECOVERING'), (2, 'TRACKING')):
+                    for gap, image in ((1, weak), (40, weak), (40, moved)):
+                        with self.subTest(timed=timed, start=start, gap=gap, strong=image is moved):
+                            target.reset()
+                            for i in range(warm):
+                                _, before = target.update(weak, K, i, timestamp_s=i/20 if timed else None)
+                            self.assertEqual(before.display_state, start)
+                            fid = warm if timed else warm - 1 + gap
+                            t = (warm - 1 + gap)/20
+                            result, frame = target.update(image, K, fid, timestamp_s=t if timed else None)
+                            self.assertEqual(result.state, 'tracking')
+                            self.assertIsNotNone(frame.measured_pose)
+                            if gap == 40 and image is weak:
+                                self.assertEqual(frame.display_state, 'RECOVERING')
+                                self.assertIsNone(frame.render_pose)
+                                _, frame = target.update(image, K, fid+1, timestamp_s=t+.05 if timed else None)
+                            self.assertEqual(frame.display_state, 'TRACKING')
+                            self.assertIsNotNone(frame.render_pose)
+
+    def test_planar_capture_stall_requires_print_identity(self):
+        K = np.array([[400., 0, 200.], [0, 400., 120.], [0, 0, 1.]])
+        source = np.full((240, 400, 3), 35, np.uint8)
+        source[40:200, 60:180] = _texture(160, 120)
+        twin = source.copy()
+        twin[40:80, 60:180] = 255 - source[40:80, 60:180]
+        moved = np.roll(source, 25, axis=1)
+        mask = np.zeros(source.shape[:2], bool)
+        mask[40:80, 60:180] = True
+        covered = source.copy()
+        covered[mask] = 190
+        with InstantSurfaceTarget.from_snapshot(source, K, (60, 40, 180, 200), fps_hint=20.) as target:
+            def lock():
+                target.reset()
+                for i in (0, 1):
+                    self.assertEqual(target.update(source, K, i, timestamp_s=i/20)[0].state, 'tracking')
+
+            for mode in ('timed', 'skipped', 'mixed'):
+                with self.subTest(mode=mode):
+                    lock()
+                    fid = 60 if mode == 'skipped' else 2
+                    if mode == 'mixed':
+                        target.update(source, K, 7)
+                        fid = 8
+                        stale, _ = target.update(twin, K, fid, timestamp_s=0.)
+                        self.assertEqual(stale.reason, 'out_of_order_frame')
+                    for offset in range(3):
+                        stamp = None if mode == 'skipped' else 2. + offset/20
+                        result, frame = target.update(twin, K, fid + offset, timestamp_s=stamp)
+                        self.assertEqual(result.state, 'lost')
+                        self.assertIsNone(frame.render_pose)
+                    for offset in (3, 4):
+                        result, frame = target.update(moved, K, fid + offset)
+                        self.assertEqual(result.state, 'tracking')
+                    self.assertIsNotNone(frame.render_pose)
+
+            for live, excluded, center in ((source, None, 120), (moved, None, 145), (covered, mask, 120)):
+                lock()
+                result, _ = target.update(live, K, 2, timestamp_s=2., exclude_mask=excluded)
+                self.assertEqual(result.state, 'tracking')
+                self.assertAlmostEqual((K @ result.translation)[0] / result.translation[2], center, delta=1.)
+
+            # Partial print changes retain temporal support at stride six.
+            # A resumed clock must not charge the intervening six IDs twice.
+            for stamp in (None, 7/20):
+                lock()
+                self.assertEqual(target.update(twin, K, 7, timestamp_s=stamp)[0].state, 'tracking')
+                self.assertEqual(target.update(twin, K, 13, timestamp_s=13/20)[0].state, 'tracking')
+
+    def test_planar_disjoint_fallback_without_flow(self):
+        from unittest.mock import patch
+
+        K = np.array([[400., 0, 200.], [0, 400., 120.], [0, 0, 1.]])
+        for width in (32, 120):
+            source = np.full((240, 400, 3), 35, np.uint8)
+            source[40:200, 60:60+width] = _texture(160, width)
+            moved = np.roll(source, 160, axis=1)
+            twin = moved.copy()
+            twin[40:80, 220:220+width] = 255 - moved[40:80, 220:220+width]
+            mask = np.zeros(source.shape[:2], bool)
+            mask[100:120, 220:220+width] = True
+            with self.subTest(width=width), InstantSurfaceTarget.from_snapshot(
+                    source, K, (60, 40, 60+width, 200)) as target:
+                with patch.object(cv2, 'calcOpticalFlowPyrLK', return_value=(None, None, None)):
+                    self.assertEqual(target.update(twin, K, 0)[0].state, 'lost')
+                for i in (12, 13):
+                    self.assertEqual(target.update(source, K, i)[0].state, 'tracking')
+                with patch.object(cv2, 'calcOpticalFlowPyrLK', return_value=(None, None, None)):
+                    for i in (14, 15):
+                        result, frame = target.update(twin, K, i)
+                        self.assertEqual(result.state, 'lost')
+                        self.assertIsNone(frame.render_pose)
+                    self.assertEqual(target.update(source, K, 16)[0].state, 'tracking')
+                    moved[mask] = 0
+                    result, _ = target.update(moved, K, 17, exclude_mask=mask)
+                    self.assertEqual(result.state, 'tracking')
+                    self.assertAlmostEqual((K @ result.translation)[0] / result.translation[2],
+                                           220 + width/2, delta=2.)
+                    target.reset()
+                    self.assertEqual(target.update(source, K, -1)[0].state, 'tracking')
+                    for wrong in (twin, np.roll(twin, -160, axis=1)):
+                        target.reset()
+                        self.assertEqual(target.update(wrong, K, 0)[0].state, 'lost')
+                    target.reset()
+                    half = np.zeros(source.shape[:2], bool)
+                    half[40:120, 60:60+width] = True
+                    result, _ = target.update(source, K, 0, exclude_mask=half)
+                    self.assertEqual(result.state, 'tracking')
+
+    def test_planar_edge_overlap_requires_supported_fallback(self):
+        from unittest.mock import patch
+
+        K = np.array([[400., 0, 200.], [0, 400., 120.], [0, 0, 1.]])
+        source = np.full((240, 400, 3), 35, np.uint8)
+        source[40:200, 60:180] = _texture(160, 120)
+        moved = np.roll(source, 100, axis=1)
+        twin = moved.copy()
+        twin[40:80, 160:280] = 255 - moved[40:80, 160:280]
+        # The footprints overlap by 20 px, but that strip is occluded.
+        mask = np.zeros(source.shape[:2], bool)
+        mask[:, 160:180] = True
+        with InstantSurfaceTarget.from_snapshot(source, K, (60, 40, 180, 200)) as target:
+            with patch.object(cv2, 'calcOpticalFlowPyrLK', return_value=(None, None, None)):
+                for live, expected in ((twin, 'lost'), (moved, 'tracking')):
+                    target.reset()
+                    self.assertEqual(target.update(source, K, 0)[0].state, 'tracking')
+                    result, frame = target.update(live, K, 1, exclude_mask=mask)
+                    self.assertEqual(result.state, expected)
+                    if expected == 'lost':
+                        self.assertIsNone(frame.render_pose)
+
+            # The new center is inside the prior footprint, but none of the
+            # matching print lies there, either masked or visibly replaced.
+            moved = np.roll(source, 55, axis=1)
+            mask[:, 60:180] = True
+            for excluded in (mask, None):
+                twin = moved.copy()
+                if excluded is None:
+                    twin[40:200, 115:180] = 255 - moved[40:200, 115:180]
+                else:
+                    twin[40:80, 180:235] = 255 - moved[40:80, 180:235]
+                for live, expected, fallback in ((twin, 'lost', True), (twin, 'lost', False),
+                                                  (moved, 'tracking', False)):
+                    with self.subTest(masked=excluded is not None, expected=expected, fallback=fallback):
+                        target.reset()
+                        for i in (0, 1):
+                            self.assertEqual(target.update(source, K, i)[0].state, 'tracking')
+                        if fallback:
+                            target._prev_px = target._prev_px[:3]
+                            target._prev_obj = target._prev_obj[:3]
+                        result, frame = target.update(live, K, 2, exclude_mask=excluded)
+                        self.assertEqual(result.state, expected)
+                        if expected == 'lost':
+                            self.assertIsNone(frame.render_pose)
+
+    def test_planar_extrapolated_flow_needs_asymmetric_confirmation(self):
+        from unittest.mock import patch
+
+        K = np.array([[400., 0, 200.], [0, 400., 120.], [0, 0, 1.]])
+        image = _texture(240, 400)
+        mask = np.zeros(image.shape[:2], bool)
+        mask[:, :130] = True
+        with InstantSurfaceTarget.from_snapshot(image, K, (140, 40, 260, 200),
+                                                 physical_width_m=.12) as target:
+            def grid(xs, ys):
+                x, y = np.meshgrid(xs, ys)
+                return np.column_stack((x.ravel(), y.ravel(), np.zeros(x.size))) / 1000
+
+            strip = grid([-50, -47, -44, -41], [-30, -10, 10, 30])
+            broad = grid([-50, -20, 20, 50], [-60, -20, 20, 60])
+            true = target.initial_pose
+            # Pivot around the narrow LK strip. Its pixels barely move but
+            # the two poses disagree strongly across the rest of the label.
+            pivot = np.array([-.045, 0, 0])
+            for yaw, shift, replace in ((35, 0., True), (35, .025, False), (10, 0., False)):
+                with self.subTest(yaw=yaw, shift=shift):
+                    target.reset()
+                    drift = _pose(yaw=yaw, depth=true[2, 3])
+                    drift[:3, 3] += pivot - drift[:3, :3] @ pivot
+                    descriptor = true.copy()
+                    descriptor[0, 3] += shift  # a repeated print at another location
+                    proposal = target._planar_solve(_project(broad, K, descriptor), broad, K)
+                    target._prev_obj = strip
+                    target._prev_px = _project(strip, K, true)
+                    def lk(pose):
+                        px = _project(strip, K, pose).astype(np.float32).reshape(-1, 1, 2)
+                        return px, np.ones((len(px), 1), np.uint8), None
+
+                    with patch.object(cv2, 'calcOpticalFlowPyrLK', side_effect=[lk(drift), lk(true)]), \
+                            patch.object(target, '_planar_acquire', return_value=proposal) as acquire:
+                        result, _ = target.update(image, K, 0, exclude_mask=mask)
+                    acquire.assert_called_once()
+                    self.assertIs(acquire.call_args.args[2], mask)
+                    expected = true if replace else drift
+                    np.testing.assert_allclose(result.translation, expected[:3, 3], atol=1e-4)
+
+    def test_planar_repeated_face_fallback_and_recovery(self):
+        from unittest.mock import patch
+
+        K = np.array([[400., 0, 200.], [0, 400., 120.], [0, 0, 1.]])
+        source = np.full((240, 400, 3), 35, np.uint8)
+        source[40:200, 60:180] = _texture(160, 120)
+        twins = source.copy()
+        twins[40:200, 220:340] = source[40:200, 60:180]
+        twins[40:80, 220:340] = 120  # shared logo but different small print
+        with InstantSurfaceTarget.from_snapshot(source, K, (60, 40, 180, 200)) as target:
+            # Force a plausible descriptor fallback while too few tracks
+            # survive for IPPE, then remove the true face from view.
+            target._prev_px = target._prev_px[:12]
+            target._prev_obj = target._prev_obj[:12]
+            pose = target.initial_pose.copy()
+            pose[0, 3] += 160 * pose[2, 3] / K[0, 0]
+            proposal = (0., pose[:3, :3], pose[:3, 3],
+                        target._prev_px + [160, 0], target._prev_obj)
+            with patch.object(target, '_planar_solve', return_value=None), \
+                    patch.object(target, '_planar_acquire', return_value=proposal):
+                for i in (1, 2):
+                    result, frame = target.update(twins, K, i)
+                    self.assertEqual(result.state, 'lost')
+                    self.assertIsNone(frame.render_pose)
+                    twins[:, :200] = 35
+                # A genuine large displacement is valid when details agree.
+                twins[40:200, 220:340] = source[40:200, 60:180]
+                twins[40:44, 220:340] = 35  # changed crop background
+                twins[92:100, 251:259] = 0  # incidental damage
+                mask = np.ones(twins.shape[:2], bool)
+                mask[90:110, 270:290] = False
+                self.assertEqual(target.update(twins, K, 3, exclude_mask=mask)[0].state, 'lost')
+                mask = ~mask
+                twins[mask] = 255
+                self.assertEqual(target.update(twins, K, 4, exclude_mask=mask)[0].state, 'tracking')
+
+    def test_snapshot_check_bounded_at_4k(self):
+        from unittest.mock import patch
+
+        target = InstantSurfaceTarget()
+        target._bbox = (0, 0, 3840, 2160)
+        target._snapshot_K = np.eye(3)
+        target.initial_pose = np.eye(4)
+        target.initial_pose[2, 3] = 1.
+        # A broadcast view avoids allocating a full 4K texture for the test.
+        gray = np.broadcast_to(np.arange(3840, dtype=np.uint8) * 37, (2160, 3840))
+        target.texture_rgb = np.broadcast_to(gray[..., None], (*gray.shape, 3))
+        with patch.object(cv2, 'warpPerspective', side_effect=AssertionError('full crop warp')), \
+                patch.object(cv2, 'remap', wraps=cv2.remap) as sample:
+            self.assertTrue(target._snapshot_agrees(gray, np.eye(3), np.eye(3),
+                                                    np.array([0., 0., 1.]), None))
+            self.assertLessEqual(sample.call_args.args[1].size, 32 * 32 * 144 * 2)
+
+    def test_planar_masked_motion_needs_visible_print_inside_target(self):
+        K = np.array([[400., 0, 200.], [0, 400., 120.], [0, 0, 1.]])
+        source = _texture(240, 400)  # Textured surroundings are not evidence.
+        source[40:200, 60:180] = _texture(160, 120)
+        panel = np.zeros(source.shape[:2], bool)
+        panel[40:200, 60:180] = True
+        x = np.indices(panel.shape)[1]
+        for locked in (False, True):
+            with self.subTest(locked=locked):
+                for visible in (False, True):
+                    with self.subTest(visible=visible), InstantSurfaceTarget.from_snapshot(
+                            source, K, (60, 40, 180, 200)) as target:
+                        if locked:
+                            target.reset()
+                            for i in range(2):
+                                self.assertEqual(target.update(source, K, i)[0].state, 'tracking')
+                        for i in range(1, 4):
+                            shift = 7*i
+                            live = np.roll(source, shift, axis=1)
+                            face = np.roll(panel, shift, axis=1)
+                            mask = face & ((x-60-shift) % 8 < 5)
+                            if not visible:
+                                live[face & ~mask] = 128
+                            result, frame = target.update(live, K, i+1, exclude_mask=mask)
+                            if visible:
+                                self.assertEqual(result.state, 'tracking')
+                                uv = K @ result.translation
+                                self.assertAlmostEqual(uv[0]/uv[2], 120+shift, delta=1.)
+                            else:
+                                self.assertIsNone(frame.measured_pose)
+                                self.assertEqual(len(target._prev_px), 0)
+
+    def test_planar_masked_ink_cannot_move_unrelated_visible_detail(self):
+        K = np.array([[400., 0, 200.], [0, 400., 120.], [0, 0, 1.]])
+        lock = np.full((240, 400, 3), 128, np.uint8)
+        lock[40:200, 60:180] = _texture(160, 120)
+        panel = np.zeros(lock.shape[:2], bool)
+        panel[40:200, 60:180] = True
+        x = np.indices(panel.shape)[1]
+        noise = np.random.default_rng(1148).integers(10, 245, size=lock.shape, dtype=np.uint8)
+        clutter = cv2.GaussianBlur(noise, (3, 3), .75)
+        with InstantSurfaceTarget.from_snapshot(lock, K, (60, 40, 180, 200)) as target:
+            for band, gap, shift in ((3, 2, 5), (16, 3, 9)):
+                mask = np.roll(panel & ((x-60+2) % (band+gap) < band), shift, axis=1)
+                moved = np.roll(lock, shift, axis=1)
+                for base in (lock, clutter, np.roll(lock, -shift, axis=1), moved):
+                    target.reset()
+                    for i in range(2):
+                        self.assertEqual(target.update(lock, K, i)[0].state, 'tracking')
+                    live = base.copy()
+                    live[mask] = moved[mask]
+                    _, frame = target.update(live, K, 2, exclude_mask=mask)
+                    if base is moved:
+                        self.assertIsNotNone(frame.measured_pose)
+                        uv = K @ frame.measured_pose[:3, 3]
+                        self.assertAlmostEqual(uv[0]/uv[2], 120+shift, delta=1.)
+                    else:
+                        self.assertIsNone(frame.measured_pose)
+
+    def test_planar_remote_mask_does_not_gate_live_motion(self):
+        from unittest.mock import patch
+
+        K = np.array([[400., 0, 200.], [0, 400., 120.], [0, 0, 1.]])
+        lock = np.full((240, 400, 3), 128, np.uint8)
+        lock[40:200, 180:300] = _texture(160, 120)
+        x = np.indices(lock.shape[:2])[1]
+        with InstantSurfaceTarget.from_snapshot(lock, K, (180, 40, 300, 200)) as target:
+            for mask in (None, x < 0, x < 20):
+                target.reset()
+                self.assertEqual(target.update(lock, K, 0)[0].state, 'tracking')
+                with patch(InstantSurfaceTarget.__module__ + '._visible_patch_support',
+                           side_effect=AssertionError('irrelevant mask gated real flow')):
+                    result, _ = target.update(np.roll(lock, 7, axis=1), K, 1, exclude_mask=mask)
+                self.assertEqual(result.state, 'tracking')
+                uv = K @ result.translation
+                self.assertAlmostEqual(uv[0]/uv[2], 247, delta=1.)
+
+    def test_planar_masked_descriptors_need_visible_print(self):
+        K = np.array([[400., 0, 200.], [0, 400., 120.], [0, 0, 1.]])
+        source = _texture(240, 400)
+        source[40:200, 60:180] = _texture(160, 120)
+        gray = cv2.cvtColor(source, cv2.COLOR_RGB2GRAY)
+        panel = np.zeros(gray.shape, bool)
+        panel[40:200, 60:180] = True
+        with InstantSurfaceTarget.from_snapshot(source, K, (60, 40, 180, 200)) as target:
+            # Reveal only small windows around actual SIFT centers. The larger
+            # descriptor footprints still see matching (but excluded) artwork.
+            pixels = target._planar_acquire(gray, K)[3]
+            for radius in (1, 2):
+                mask = panel.copy()
+                for x, y in np.rint(pixels).astype(int):
+                    mask[y-radius:y+radius+1, x-radius:x+radius+1] = False
+                flat = gray.copy()
+                flat[panel & ~mask] = 128
+                self.assertIsNone(target._planar_acquire(flat, K, mask))
+                if radius == 2:
+                    self.assertIsNotNone(target._planar_acquire(gray, K, mask))
+
+    def test_foreground_excluded_from_planar_flow_and_reacquisition(self):
+        rgb = _texture()
+        K = np.array([[300., 0, 130], [0, 300., 110], [0, 0, 1]])
+        mask = np.ones(rgb.shape[:2], bool)
+        with InstantSurfaceTarget.from_snapshot(rgb, K, (10, 10, 250, 210)) as target:
+            with self.assertRaises(ValueError):
+                target.update(rgb, K, 1, exclude_mask=mask[:-1])
+            self.assertEqual(target.update(rgb, K, 1, exclude_mask=mask)[0].state, 'lost')
+            mask[:, 130:] = False
+            for frame_id in (2, 3):
+                if frame_id == 3:
+                    target.reset()
+                result, _ = target.update(rgb, K, frame_id, exclude_mask=mask)
+                self.assertEqual(result.state, 'tracking')
+                self.assertTrue(np.all(np.rint(target._prev_px[:, 0]) >= 130))
+
     def test_spatial_quota_preserves_tracking_under_half_face_occlusion(self):
         K = np.array([[800., 0, 320.], [0, 800., 240.], [0, 0, 1.]])
         x0, y0, x1, y1 = bbox = (120, 80, 520, 400)

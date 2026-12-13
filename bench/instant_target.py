@@ -7,12 +7,38 @@ import cv2
 import numpy as np
 
 from .cad_onboarding import _TexturedRenderer
-from .fast_tracker import PredictiveRigidTracker
+from .fast_tracker import PredictiveRigidTracker, _unmasked_pixels
 from .gpu_model_overlay import SurfaceMount
 from .motion_model import OverlayPolicy, OverlayStateMachine
 from .relocalizer import (HybridRelocalizingTracker, MultiViewRelocalizer,
                           ReferenceView, extract_rootsift, rasterize_surface_points)
 from .tracker import TrackingResult
+
+
+_PLANAR_REPROJECTION_PX = 2.5
+
+
+def _visible_patch_support(reference, live, valid):
+    """Return one print-agreement vote per row of aligned grayscale samples.
+
+    Each array has shape (patches, samples). The caller supplies a boolean
+    validity mask excluding hidden pixels and samples outside the surface.
+    """
+    count = valid.sum(axis=1, keepdims=True)
+
+    def detail(samples):
+        values = np.where(valid, samples, 0).astype(np.float32)
+        return (values - values.sum(axis=1, keepdims=True) / count.clip(1)) * valid
+
+    a, b = detail(reference), detail(live)
+    n = count.ravel()
+    aa, bb = (a*a).sum(axis=1), (b*b).sum(axis=1)
+    # Chance correlations fluctuate more in small visible fragments. Scale
+    # the floor with inverse root sample count, retaining the ordinary floor
+    # for dense patches and allowing well-matched narrow windows to vote.
+    floor = np.clip(3.5 / np.sqrt(n.clip(1)), .35, .75)
+    return ((n >= 12) & (aa > n*6**2) & (bb > n*4**2) &
+            ((a*b).sum(axis=1) > floor*np.sqrt(aa*bb)))
 
 
 def _spatial_quota_indices(ranked, bbox_xyxy, max_features, grid):
@@ -219,13 +245,18 @@ class InstantSurfaceTarget:
         pixels = _snapshot_flow_corners(gray, obj._bbox)
         if shape == 'planar':
             points = _planar_points(pixels, K, pose)
+            obj._print_gray = gray[y0:y1, x0:x1].copy()
             valid = np.isfinite(points).all(axis=1)
+            obj._face_radius = min(16, min(x1-x0, y1-y0) // 8)
+            obj._remember_face(K, None)
         else:
             valid, points = rasterize_surface_points(obj.verts, obj.faces, K, pose, w, h, pixels)
         obj._prev_gray = gray.copy()
         obj._prev_px = pixels[valid].copy()
         obj._prev_obj = points[valid].copy()
         obj._last_pose = pose.copy()
+        obj._identity_disputed = False
+        obj._flow_gap = False
         views = _synthesize_views(obj.verts, obj.uvs, obj.faces, obj.texture_rgb,
                                   rgb, obj._bbox, K, pose)
         # In resampled views a dense texture can saturate a small raw ORB cap
@@ -305,8 +336,50 @@ class InstantSurfaceTarget:
         obj.overlay.step(seeded, k=K, image_shape=(h, w), model_points=obj.verts, gray=gray)
         return obj
 
-    def _planar_acquire(self, gray, K):
-        query_px, query_desc = extract_rootsift(gray, max_features=self.relocalizer.max_query_features)
+    def _visible_print(self, gray, K, fit, exclude_mask):
+        """Verify a masked fit independently of LK and SIFT's mixed windows."""
+        if exclude_mask is None:
+            return True
+        _, R, t, pixels, _ = fit
+        # A remote mask should not introduce a new appearance gate. Include
+        # the coarse LK neighborhood, not just the final keypoint windows:
+        # a clear gap at the fitted centers can still hide the driving ink.
+        margin = (21 // 2 + 2) * 2**3
+        left, top = np.floor(pixels.min(axis=0)).astype(int) - margin
+        right, bottom = np.ceil(pixels.max(axis=0)).astype(int) + margin + 1
+        if not exclude_mask[max(top, 0):bottom, max(left, 0):right].any():
+            return True
+        # Sample integer live pixels so interpolation cannot import hidden ink.
+        # Map back to LOCK, clipping to the interior to exclude scene clutter.
+        plane = K @ np.column_stack((R[:, :2], t))
+        try:
+            H = self._snapshot_K @ self.initial_pose[:3, [0, 1, 3]] @ np.linalg.inv(plane)
+        except np.linalg.LinAlgError:
+            return False
+        centers = np.rint(pixels).astype(np.int32)
+        dy, dx = np.mgrid[-5:6, -5:6]
+        x = centers[:, 0, None] + dx.ravel()
+        y = centers[:, 1, None] + dy.ravel()
+        h, w = gray.shape
+        valid = (x >= 0) & (x < w) & (y >= 0) & (y < h)
+        x, y = x.clip(0, w-1), y.clip(0, h-1)
+        valid &= ~exclude_mask[y, x]
+        uv = cv2.perspectiveTransform(np.stack((x, y), axis=-1).astype(np.float32), H)
+        uv -= self._bbox[:2]
+        valid &= ((uv >= 2) & (uv < np.array(self._print_gray.shape[::-1])-3)).all(axis=2)
+        reference = cv2.remap(self._print_gray, uv, None, cv2.INTER_LINEAR)
+        # Narrow gaps can supply real detail even without a single intact
+        # descriptor window. Require several patches with matching contrast.
+        supported = _visible_patch_support(reference, gray[y, x], valid)
+        return supported.sum() >= max(4, .2*len(pixels))
+
+    def _planar_acquire(self, gray, K, exclude_mask=None):
+        query_px, query_desc = extract_rootsift(
+            gray, mask=None if exclude_mask is None else ~exclude_mask,
+            max_features=self.relocalizer.max_query_features)
+        if exclude_mask is not None:
+            keep = _unmasked_pixels(query_px, exclude_mask)
+            query_px, query_desc = query_px[keep], query_desc[keep]
         if len(query_desc) < 12:
             return None
         matcher = cv2.BFMatcher(cv2.NORM_L2)
@@ -321,7 +394,7 @@ class InstantSurfaceTarget:
             q = query_px[[a.queryIdx for a in good]]
             pts = view.points_3d[[a.trainIdx for a in good]]
             proposal = self._planar_solve(q, pts, K)
-            if proposal is not None:
+            if proposal is not None and self._visible_print(gray, K, proposal, exclude_mask):
                 return proposal
         return None
 
@@ -333,7 +406,7 @@ class InstantSurfaceTarget:
         # depth relief; IPPE then solves the true coplanar 3D-to-2D pose.
         xy = np.ascontiguousarray(points[:, :2], dtype=np.float64)
         H, inlier_mask = cv2.findHomography(xy, np.ascontiguousarray(px, np.float64),
-                                             cv2.RANSAC, 2.5)
+                                             cv2.RANSAC, _PLANAR_REPROJECTION_PX)
         if H is None or inlier_mask is None:
             return None
         keep = inlier_mask.ravel() > 0
@@ -355,13 +428,230 @@ class InstantSurfaceTarget:
             rvec, tvec = cv2.solvePnPRefineLM(pts, pixels, K, None, rvec, tvec)
             projected = cv2.projectPoints(pts, rvec, tvec, K, None)[0].reshape(-1, 2)
             errors = np.linalg.norm(projected - pixels, axis=1)
-            if np.median(errors) < 2.5:
+            if np.median(errors) < _PLANAR_REPROJECTION_PX:
                 candidates.append((float(np.median(errors)), cv2.Rodrigues(rvec)[0],
                                    tvec.ravel().copy(), pixels, pts))
         return min(candidates, key=lambda x: x[0]) if candidates else None
 
-    def _planar_update(self, gray, K, frame_id):
+    def _remember_face(self, K, exclude_mask):
+        """Keep the prior calibration and visibility, not the caller's mask."""
+        self._prev_K = K.copy()
+        self._face_hidden = False
+        if exclude_mask is None:
+            return
+        old = K @ self._last_pose[:3, 3]
+        center = old[:2] / old[2]
+        # Include every bilinear neighbor sampled by getRectSubPix.
+        x, y = np.floor(center).astype(int) - self._face_radius
+        right, bottom = np.ceil(center).astype(int) + self._face_radius + 1
+        self._face_hidden = exclude_mask[max(y, 0):max(bottom, 0), max(x, 0):max(right, 0)].any()
+
+    def _face_reference(self):
+        rad = self._face_radius
+        old = self._prev_K @ self._last_pose[:3, 3]
+        center = old[:2] / old[2]
+        if not self._face_hidden:
+            return cv2.getRectSubPix(self._prev_gray, (2*rad+1,)*2, tuple(center))
+        return self._lock_window(self._prev_K, center, rad)
+
+    def _lock_window(self, K, center, rad):
+        # Render only the reference window from LOCK at the accepted view.
+        # LK still sees the actual previous image, never synthesized pixels.
+        dy, dx = np.indices((2*rad+1,)*2)
+        pixels = np.stack((dx, dy), axis=-1) - rad + center
+        points = _planar_points(pixels, K, self._last_pose)
+        prior = points @ self._last_pose[:3, :3].T + self._last_pose[:3, 3]
+        if not np.isfinite(prior).all() or (prior[:, 2] <= 0).any():
+            return None
+        lock = (points @ self.initial_pose[:3, :3].T + self.initial_pose[:3, 3]) @ self._snapshot_K.T
+        uv = lock[:, :2] / lock[:, 2:]
+        lo, hi = np.reshape(self._bbox, (2, 2))
+        if (uv < lo).any() or (uv > hi-1).any():
+            return None
+        rgb = cv2.remap(self._snapshot_rgb, uv.reshape(pixels.shape).astype(np.float32),
+                        None, cv2.INTER_LINEAR)
+        return cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+
+    @staticmethod
+    def _visible_scores(search, patch, hidden):
+        if hidden is None or not hidden.any():
+            return cv2.matchTemplate(search, patch, cv2.TM_CCOEFF_NORMED)
+        # No hidden pixel may touch a window or perturb a visible score
+        # through floating-point work shared between neighboring windows.
+        rad = patch.shape[0] // 2
+        blocked = cv2.dilate(hidden.astype(np.uint8), np.ones(patch.shape, np.uint8))
+        scores = cv2.matchTemplate(np.where(hidden, 0, search), patch, cv2.TM_CCOEFF_NORMED)
+        scores[blocked[rad:-rad, rad:-rad] != 0] = -1
+        return scores
+
+    def _disputed_face_visible(self, gray, K, exclude_mask):
+        """Recheck the last accepted face, not the rejected pose or stale flow."""
+        old = K @ self._last_pose[:3, 3]
+        center = np.rint(old[:2] / old[2]).astype(int)
+        rad = self._face_radius
+        tile = max(2, rad // 3)
+        b = rad + tile
+        votes = np.zeros((2*rad+1,)*2, np.uint8)
+        # Eight peripheral windows, excluding the shared central logo.
+        # Several must match LOCK at the same current-image displacement.
+        for dx, dy in ((-1, -1), (0, -1), (1, -1), (-1, 0),
+                       (1, 0), (-1, 1), (0, 1), (1, 1)):
+            x, y = center + np.array([dx, dy]) * (2*rad)
+            if x < b or y < b or x+b >= gray.shape[1] or y+b >= gray.shape[0]:
+                continue
+            patch = self._lock_window(K, (x, y), tile)
+            if patch is None or patch.std() < 15:
+                continue
+            roi = np.s_[y-b:y+b+1, x-b:x+b+1]
+            hidden = None if exclude_mask is None else exclude_mask[roi]
+            votes += self._visible_scores(gray[roi], patch, hidden) >= .7
+        return votes.max() >= 3
+
+    def _competing_face(self, gray, K, proposal, flow, points, exclude_mask):
+        """A descriptor match must not steal a still-visible tracked face."""
+        if len(flow) < 6:
+            return False
+        _, R, t, _, _ = proposal
+        projected = (points @ R.T + t) @ K.T
+        if t[2] <= 0 or not np.isfinite(projected).all() or (projected[:, 2] <= 0).any():
+            return False
+        residual = flow - projected[:, :2] / projected[:, 2:]
+        offset = np.median(residual, axis=0)
+        rad = self._face_radius
+        if np.linalg.norm(offset) < 2 * rad or np.median(np.linalg.norm(residual-offset, axis=1)) > rad:
+            return False
+        patch = self._face_reference()
+        if patch is None or patch.std() < 8:
+            return False
+        # Verify the competing location in this image, not a velocity limit.
+        # The repeated face can have a different tilt, so the residuals
+        # need not be a pure translation. Bound the search to their spread.
+        alternatives = (K @ t)[:2]/t[2] + np.clip(residual, offset-2*rad, offset+2*rad)
+        left, top = np.floor(alternatives.min(axis=0)).astype(int) - 2*rad
+        right, bottom = np.ceil(alternatives.max(axis=0)).astype(int) + 2*rad + 1
+        if left < 0 or top < 0 or right > gray.shape[1] or bottom > gray.shape[0]:
+            return False
+        roi = np.s_[top:bottom, left:right]
+        hidden = None if exclude_mask is None else exclude_mask[roi]
+        alternative = self._visible_scores(gray[roi], patch, hidden).max()
+        if alternative >= .7:
+            return True
+        if alternative < .5:
+            return False
+        # With moderate similarity require a clear advantage over the
+        # descriptor location, allowing for a small projection error.
+        x, y = np.rint((K @ t)[:2]/t[2]).astype(int)
+        b = rad + rad//2
+        if x < b or y < b or x+b >= gray.shape[1] or y+b >= gray.shape[0]:
+            return False
+        proposed = np.s_[y-b:y+b+1, x-b:x+b+1]
+        if exclude_mask is not None and exclude_mask[proposed].any():
+            return False
+        support = cv2.matchTemplate(gray[proposed], patch, cv2.TM_CCOEFF_NORMED).max()
+        return alternative - support > .2
+
+    def _snapshot_agrees(self, gray, K, R, t, exclude_mask, *, after_gap=False):
+        """After a conflict, check distributed detail, not just the repeated logo."""
+        x0, y0, x1, y1 = self._bbox
+        H = K @ np.column_stack((R[:, :2], t)) @ np.linalg.inv(
+            self._snapshot_K @ self.initial_pose[:3, [0, 1, 3]])
+        H[:, 2] += H[:, 0]*x0 + H[:, 1]*y0
+        # Sample at most 32 x 32 tiles, independent of camera resolution.
+        # Project just those pixels rather than rectifying the entire crop.
+        def starts(length):
+            steps = (length - 12) // 6
+            return np.linspace(0, steps * 6, min(32, steps + 1), dtype=np.int32)
+
+        xs, ys = np.meshgrid(starts(x1-x0), starts(y1-y0))
+        dy, dx = np.indices((12, 12), dtype=np.int32)
+        x = xs.reshape(-1, 1) + dx.ravel()
+        y = ys.reshape(-1, 1) + dy.ravel()
+        lock = cv2.cvtColor(self.texture_rgb[y, x], cv2.COLOR_RGB2GRAY)
+        textured = lock.std(axis=1) > 15
+        coords = cv2.perspectiveTransform(np.stack((x, y), axis=-1).astype(np.float32), H)
+        u, v = coords[..., 0], coords[..., 1]
+        keep = textured & ((u >= 0) & (u < gray.shape[1]-1) &
+                           (v >= 0) & (v < gray.shape[0]-1)).all(axis=1)
+        if exclude_mask is not None:
+            # All four bilinear neighbors must be usable.
+            ix, iy = u[keep].astype(np.int32), v[keep].astype(np.int32)
+            keep[keep] = ~(exclude_mask[iy, ix] | exclude_mask[iy+1, ix] |
+                           exclude_mask[iy, ix+1] | exclude_mask[iy+1, ix+1]).any(axis=1)
+        if keep.sum() < max(4, (.25 if after_gap else .5) * textured.sum()):
+            return False
+        a = lock[keep].astype(np.float32)
+        b = cv2.remap(gray, coords[keep], None, cv2.INTER_LINEAR).astype(np.float32)
+        a -= a.mean(axis=1, keepdims=True)
+        b -= b.mean(axis=1, keepdims=True)
+        scores = np.mean(a*b, axis=1) / (a.std(axis=1)*np.maximum(b.std(axis=1), 8))
+        if after_gap:
+            # Unlike an active identity dispute, an interruption need not
+            # return to the exact lock view. Require majority agreement in
+            # each supported region so a shared logo cannot swamp a mismatch.
+            rows, cols = np.nonzero(keep.reshape(xs.shape))
+            nr, nc = (min(4, size//2) for size in xs.shape)
+            cells = nc * (rows*nr // xs.shape[0]) + cols*nc // xs.shape[1]
+            counts = np.bincount(cells, minlength=16)
+            positive = np.bincount(cells[scores > .5], minlength=16)
+            supported = counts >= 3
+            if supported.sum() < 3:
+                # Tiny or sparsely textured crops may lack three dense cells.
+                # Demand strong agreement in every usable tile instead.
+                return np.count_nonzero(counts) >= 2 and scores.min() > .8
+            return (2*positive[supported] > counts[supported]).all()
+        # Tolerate isolated damage only with strong agreement elsewhere.
+        return (scores.min() > .5 and np.median(scores) > .8) or np.mean(scores > .8) >= .9
+
+    def _planar_disjoint(self, K, R, t, inliers):
+        """Check whether the fallback has supported overlap with the prior footprint."""
+        def hull(rotation, translation):
+            projected = (self.verts @ rotation.T + translation) @ K.T
+            if (projected[:, 2] <= 0).any():
+                return None
+            return cv2.convexHull((projected[:, :2] / projected[:, 2:]).astype(np.float32))
+
+        old = hull(self._last_pose[:3, :3], self._last_pose[:3, 3])
+        new = hull(R, t)
+        if (old is None or new is None or len(old) < 3 or len(new) < 3 or
+                cv2.intersectConvexConvex(old, new)[0] <= 0):
+            return True
+        # A sliver of overlap alone need not contain even the four matches
+        # needed for a homography. Count only the solver's verified inliers.
+        inside = 0
+        for pixel in inliers:
+            if cv2.pointPolygonTest(old, tuple(pixel), False) >= 0:
+                inside += 1
+                if inside == 4:
+                    return False
+        return True
+
+    def _check_planar_extrapolation(self, gray, K, tracked, flow, points, exclude_mask):
+        """Prefer a broader fit only when it explains both sets of inliers."""
+        def support(fit):
+            center = K @ fit[2]
+            hull = cv2.convexHull(fit[3].astype(np.float32))
+            return cv2.pointPolygonTest(hull, tuple(center[:2] / center[2]), True)
+
+        def error(pose, observations):
+            pixels, obj = observations[3:]
+            projected = (obj @ pose[1].T + pose[2]) @ K.T
+            if (projected[:, 2] <= 0).any():
+                return np.inf
+            return np.median(np.linalg.norm(projected[:, :2] / projected[:, 2:] - pixels, axis=1))
+
+        if self._identity_disputed or support(tracked) >= -_PLANAR_REPROJECTION_PX:
+            return tracked
+        candidate = self._planar_acquire(gray, K, exclude_mask)
+        if (candidate is not None and support(candidate) > 0
+                and not self._planar_disjoint(K, candidate[1], candidate[2], candidate[3])
+                and error(candidate, tracked) < _PLANAR_REPROJECTION_PX < error(tracked, candidate)
+                and not self._competing_face(gray, K, candidate, flow, points, exclude_mask)):
+            return candidate
+        return tracked
+
+    def _planar_update(self, gray, K, frame_id, exclude_mask=None):
         result = None
+        flow = points = None
         if len(self._prev_px) >= 12:
             previous = np.asarray(self._prev_px, np.float32).reshape(-1, 1, 2)
             next_px, ok, _ = cv2.calcOpticalFlowPyrLK(self._prev_gray, gray, previous,
@@ -372,17 +662,45 @@ class InstantSurfaceTarget:
                 if back is not None:
                     good = ((ok.ravel() > 0) & (reverse.ravel() > 0) &
                             (np.linalg.norm(back.reshape(-1, 2) - self._prev_px, axis=1) < 1.0))
-                    result = self._planar_solve(next_px.reshape(-1, 2)[good],
-                                                 self._prev_obj[good], K)
+                    if exclude_mask is not None:
+                        good &= _unmasked_pixels(next_px.reshape(-1, 2), exclude_mask)
+                    flow, points = next_px.reshape(-1, 2)[good], self._prev_obj[good]
+                    result = self._planar_solve(flow, points, K)
+                    if result is not None and not self._visible_print(gray, K, result, exclude_mask):
+                        result = None
+        if result is not None:
+            result = self._check_planar_extrapolation(gray, K, result, flow, points, exclude_mask)
+        else:
+            result = self._planar_acquire(gray, K, exclude_mask)
+            if result is not None and flow is not None and self._competing_face(
+                    gray, K, result, flow, points, exclude_mask):
+                self._identity_disputed = True
+                self.overlay.reset()
+                result = None
+        # Either solver can follow only the repeated half of a panel. Without
+        # supported overlap, accept a jump only if the current print agrees.
+        if result is not None and (self._identity_disputed or not len(self._prev_px) or
+                                   self._planar_disjoint(K, result[1], result[2], result[3])):
+            rival = (self._identity_disputed and self._planar_disjoint(K, result[1], result[2], result[3])
+                     and self._disputed_face_visible(gray, K, exclude_mask))
+            if not rival and self._snapshot_agrees(gray, K, result[1], result[2], exclude_mask,
+                                                   after_gap=not self._identity_disputed):
+                self._identity_disputed = False
+            else:
+                self.overlay.reset()
+                result = None
         if result is None:
-            result = self._planar_acquire(gray, K)
-        if result is None:
+            # Never run LK across a loss: repeated panels can support a
+            # convincing stale homography. Reacquire from the snapshot.
+            self._prev_px = self._prev_px[:0]
+            self._prev_obj = self._prev_obj[:0]
             return TrackingResult(frame_id, 'lost', 'planar_homography_unverified', None, None,
                                   {'inliers': 0, 'poseSource': 'none'})
         median, R, t, pixels, pts = result
         pose = np.eye(4)
         pose[:3, :3], pose[:3, 3] = R, t
         self._last_pose = pose
+        self._remember_face(K, exclude_mask)
         self._prev_gray = gray.copy()
         self._prev_px = pixels.copy()
         self._prev_obj = pts.copy()
@@ -419,7 +737,20 @@ class InstantSurfaceTarget:
         elif timestamp_s is not None and self._last_timestamp is not None and timestamp_s <= self._last_timestamp:
             result = TrackingResult(frame_id, 'lost', 'out_of_order_frame', None, None, {})
         elif self.shape == 'planar':
-            result = self._planar_update(gray, K, frame_id)
+            # Beyond even the longest overlay coast and fade (steps capped
+            # at 1/15 s), reacquire the print just as after an observed loss.
+            policy = self.overlay.policy
+            horizon = max(policy.max_static_coast_s, policy.max_coast_s) + policy.fade_out_frames / 15.
+            interrupted = self._last_frame_id is not None and dt > horizon
+            if interrupted:
+                self._prev_px = self._prev_px[:0]
+                self._prev_obj = self._prev_obj[:0]
+            result = self._planar_update(gray, K, frame_id, exclude_mask)
+            # A weak print cannot inherit a lock or confirmation from before
+            # the interruption. Keep this measurement as the new first vote.
+            if (interrupted and result.state == 'tracking' and not self._snapshot_agrees(
+                    gray, K, result.rotation, result.translation, exclude_mask, after_gap=False)):
+                self.overlay.reset()
         else:
             options = {} if exclude_mask is None else {'exclude_mask': exclude_mask}
             # An exact lock replay supplies no motion evidence. Bootstrap
@@ -448,10 +779,13 @@ class InstantSurfaceTarget:
         self.overlay.reset()
         self.hybrid.reset()
         self._last_frame_id = self._last_timestamp = self._last_timestamp_frame_id = None
+        self._identity_disputed = self._flow_gap = False
         self._prev_gray = cv2.cvtColor(self._snapshot_rgb, cv2.COLOR_RGB2GRAY)
         self._prev_px = np.empty((0, 2), np.float64)
         self._prev_obj = np.empty((0, 3), np.float64)
         self._last_pose = self.initial_pose.copy()
+        if self.shape == 'planar':
+            self._remember_face(self._snapshot_K, None)
 
     def close(self):
         if not self._closed:
