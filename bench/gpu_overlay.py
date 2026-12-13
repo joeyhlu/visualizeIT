@@ -21,7 +21,7 @@ class DecalSpec:
     tangent: np.ndarray       # (3,) unit object-space horizontal axis
     bitangent: np.ndarray     # (3,) unit object-space vertical axis
     size_m: float             # decal square side length in object metres
-    artwork_rgb: np.ndarray   # (Ah, Aw, 3) uint8 RGB artwork
+    artwork_rgb: np.ndarray   # uint8 RGB or straight-alpha RGBA artwork
     max_angle_deg: float = 55.0
 
 
@@ -30,6 +30,15 @@ def _face_normals(verts: np.ndarray, faces: np.ndarray) -> np.ndarray:
     fn = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
     length = np.linalg.norm(fn, axis=1)
     return np.asarray(fn / np.maximum(length[:, None], 1e-12), dtype=np.float32)
+
+
+def _decal_patch(triangles, normals, origin, axes, size, max_angle_deg=55.):
+    """Conservative triangle/chart overlap; a large face's center can miss the decal."""
+    chart = (triangles - origin) @ axes
+    extent = size * np.array([.5, .5, .92])
+    return ((normals @ axes[:, 2] >= math.cos(math.radians(max_angle_deg))) &
+            (chart.min(axis=1) <= extent).all(axis=1) &
+            (chart.max(axis=1) >= -extent).all(axis=1))
 
 
 def make_cad_decal(
@@ -155,7 +164,9 @@ void main() {
     float angle_fade = clamp((ndotv - 0.08) / 0.14, 0.0, 1.0);
     float alpha = (244.0 / 255.0) * edge_fade * angle_fade;
     vec2 uv = vec2(0.5 + u_chart / decal_size, 0.5 + v_chart / decal_size);
-    f_col = vec4(texture(artwork_tex, uv).rgb, alpha);
+    vec4 art = texture(artwork_tex, uv);
+    if (art.a <= 0.0) discard;
+    f_col = vec4(art.rgb, alpha * art.a);
 }
 """
 
@@ -215,17 +226,11 @@ class GpuDecalCompositor:
                 [(self._mesh_vbo, "3f 3f", "in_pos", "in_normal")],
             )
             self._mesh_resources.extend((self._mesh_vao, self._mesh_vbo))
-            face_centers = tri_pos.reshape(-1, 3, 3).mean(axis=1)
             for decal in decals:
                 spec = self._validate_decal(decal)
-                half = 0.5 * spec.size_m
-                rel = face_centers - spec.origin[None, :]
-                u = rel @ spec.tangent
-                v = rel @ spec.bitangent
-                # Oppositely wound/hidden faces may be close enough to the
-                # anchor while belonging to an occluding part of the mesh.
-                angle_ok = (fn @ spec.normal) >= math.cos(math.radians(spec.max_angle_deg))
-                patch = angle_ok & (np.linalg.norm(rel, axis=1) <= spec.size_m * 0.92) & (np.abs(u) <= half * 1.85) & (np.abs(v) <= half * 1.85)
+                axes = np.column_stack((spec.tangent, spec.bitangent, spec.normal))
+                patch = _decal_patch(tri_pos.reshape(-1, 3, 3), fn, spec.origin,
+                                     axes, spec.size_m, spec.max_angle_deg)
                 selected = np.ascontiguousarray(mesh_data.reshape(-1, 3, 6)[patch].reshape(-1, 6), dtype=np.float32)
                 if selected.size:
                     patch_vbo = self._ctx.buffer(selected.tobytes())
@@ -239,7 +244,8 @@ class GpuDecalCompositor:
                 # A vertical flip puts row zero at v=1, where the upward CAD
                 # bitangent samples the top of conventional RGB artwork.
                 artwork = np.ascontiguousarray(spec.artwork_rgb[::-1])
-                texture = self._ctx.texture((artwork.shape[1], artwork.shape[0]), 3, artwork.tobytes())
+                texture = self._ctx.texture((artwork.shape[1], artwork.shape[0]), artwork.shape[2], artwork.tobytes())
+                texture.repeat_x = texture.repeat_y = False
                 texture.filter = (self._moderngl.LINEAR_MIPMAP_LINEAR, self._moderngl.LINEAR)
                 texture.build_mipmaps()
                 patch_vertices = np.ascontiguousarray(tri_pos.reshape(-1, 3, 3)[patch], dtype=np.float32)
@@ -248,8 +254,8 @@ class GpuDecalCompositor:
     @staticmethod
     def _validate_decal(spec: DecalSpec) -> DecalSpec:
         artwork = np.asarray(spec.artwork_rgb)
-        if artwork.dtype != np.uint8 or artwork.ndim != 3 or artwork.shape[2] != 3 or not artwork.shape[0] or not artwork.shape[1]:
-            raise ValueError("artwork_rgb must be a non-empty uint8 RGB image")
+        if artwork.dtype != np.uint8 or artwork.ndim != 3 or artwork.shape[2] not in (3, 4) or not artwork.shape[0] or not artwork.shape[1]:
+            raise ValueError("artwork_rgb must be a non-empty uint8 RGB or RGBA image")
 
         def unit(name: str) -> np.ndarray:
             value = np.asarray(getattr(spec, name), dtype=np.float32).reshape(3)

@@ -9,7 +9,7 @@ import math
 import cv2
 import numpy as np
 
-from .gpu_overlay import GpuDecalCompositor, make_cad_decal
+from .gpu_overlay import GpuDecalCompositor, _decal_patch, _face_normals, make_cad_decal
 
 
 @dataclass(frozen=True)
@@ -22,6 +22,7 @@ class SurfaceMount:
     rotation_deg: float = 0.0
     lift_m: float = 0.0005
     cylinder_radius_m: float | None = None
+    supported: bool = True
 
 
 def make_surface_mount(verts, faces, direction_obj, *, scale=1.0,
@@ -58,6 +59,7 @@ _FRAGMENT = """
 #version 330
 uniform sampler2D tex;
 uniform bool textured;
+uniform bool surface_decal;
 uniform vec3 u_light_tint;
 uniform float u_light_exposure;
 in vec3 v_normal;
@@ -66,6 +68,9 @@ in vec2 v_uv;
 in vec4 v_color;
 out vec4 f_col;
 void main() {
+    if (surface_decal && (any(lessThan(v_uv, vec2(0))) ||
+            any(greaterThan(v_uv, vec2(1))) || dot(v_normal, v_view) <= 0.0))
+        discard;
     vec4 albedo = v_color;
     if (textured)
         albedo *= texture(tex, vec2(v_uv.x, 1.0 - v_uv.y));
@@ -159,6 +164,27 @@ def _apply_mount_geometry(points, frame, origin, radius, normals=None):
     return points @ frame.T + origin, normals
 
 
+def _cylinder_decal_patch(triangles, normals, frame, spin, origin, radius, size):
+    """Map actual wall triangles into the slid mount's metric arc chart."""
+    center = origin - radius * frame[:, 2]
+    local = (triangles - center) @ frame
+    radial = local.mean(axis=1)
+    radial[:, 1] = 0.
+    # Exclude end caps and inward-facing surfaces. Test the local radial
+    # direction, not the mount normal, which changes around the arc.
+    facing = np.sum((normals @ frame) * radial, axis=1)
+    wall = facing > math.cos(math.radians(55.)) * np.linalg.norm(radial, axis=1)
+    theta = np.arctan2(local[..., 0], local[..., 2])
+    # Nearest branch to the triangle center: interpolating directly across
+    # -pi/+pi would paint a second strip on the opposite side of the cylinder.
+    mid = np.arctan2(radial[:, 0], radial[:, 2])[:, None]
+    theta += (2 * np.pi) * np.rint((mid - theta) / (2 * np.pi))
+    chart = np.stack((radius * theta, local[..., 1]), axis=-1) @ spin[:2, :2]
+    patch = (wall & (chart.min(axis=1) <= size * .5).all(axis=1)
+             & (chart.max(axis=1) >= -size * .5).all(axis=1))
+    return patch, .5 + chart[patch].reshape(-1, 2) / size
+
+
 def _arc_triangles(corners, radius):
     """Bisect wide chart edges once at upload, interpolating all corner attributes.
 
@@ -212,7 +238,7 @@ class GpuModelOverlayCompositor:
     def __init__(self, model_verts, model_faces, *, model_normals=None, model_uvs=None,
                  model_colors=None, model_texture_rgba=None, mount: SurfaceMount | Sequence[SurfaceMount],
                  target_verts=None, target_faces=None, contact_shadow: bool = True,
-                 scene_lighting: bool = True):
+                 scene_lighting: bool = True, surface_decal: bool = False):
         import moderngl
 
         self._ctx = None
@@ -263,6 +289,12 @@ class GpuModelOverlayCompositor:
             raise ValueError('target_verts and target_faces must be supplied together')
         if target_verts is not None:
             self._target = _mesh(target_verts, target_faces)
+        if surface_decal:
+            if self._target is None:
+                raise ValueError('surface decals require target geometry')
+            target_v, target_f = self._target
+            target_tri = target_v[target_f]
+            target_normals = _face_normals(target_v, target_f)
         tex = None
         if model_texture_rgba is not None:
             tex = np.asarray(model_texture_rgba)
@@ -278,8 +310,37 @@ class GpuModelOverlayCompositor:
         lo, hi = verts.min(axis=0), verts.max(axis=0)
         mounted_verts, mounted_bounds, models, shadows = [], [], [], []
         for item in mounts:
+            if not item.supported:
+                continue
             frame, spin, origin = _mount_transform(item)
             radius = item.cylinder_radius_m
+            if surface_decal:
+                # Use actual target triangles, not a tangent-plane billboard.
+                # The fragment shader clips interpolated chart UVs at the art edge.
+                if radius is None:
+                    axes = frame @ spin
+                    patch = _decal_patch(target_tri, target_normals, origin, axes, item.scale)
+                    chart_uv = .5 + (target_tri[patch].reshape(-1, 3) - origin) @ axes[:, :2] / item.scale
+                else:
+                    patch, chart_uv = _cylinder_decal_patch(
+                        target_tri, target_normals, frame, spin, origin, radius, item.scale)
+                if not patch.any():
+                    continue
+                world = target_tri[patch].reshape(-1, 3)
+                fn = np.repeat(target_normals[patch], 3, axis=0)
+                models.append(np.column_stack((world, fn, chart_uv,
+                                               np.ones((len(world), 4)))).astype(np.float32))
+                if radius is None:
+                    mounted_verts.append(world)
+                else:
+                    # Preserve the mounted artwork control corners for callers.
+                    # Rasterization and its bounds use the real wall, not the
+                    # lifted control quad, so no fringe can escape a partial arc.
+                    local = verts @ spin.T * item.scale
+                    local[:, 2] += item.lift_m
+                    mounted_verts.append(_apply_mount_geometry(local, frame, origin, radius)[0])
+                mounted_bounds.append(np.array(list(product(*zip(world.min(0), world.max(0))))))
+                continue
             local = verts @ spin.T * item.scale
             local[:, 2] += item.lift_m
             world, _ = _apply_mount_geometry(local, frame, origin, radius)
@@ -300,7 +361,12 @@ class GpuModelOverlayCompositor:
                 bounds = np.array(list(product(*zip(bounds.min(axis=0), bounds.max(axis=0)))))
             mounted_bounds.append(bounds)
 
-        self.model_vertices = np.concatenate(mounted_verts)
+        self.model_vertices = np.concatenate(mounted_verts) if models else np.empty((0, 3))
+        if not models:
+            # Unsupported placement remains editable without drawing a floating copy.
+            self._bounds_vertices = self.model_vertices
+            self._ctx = moderngl.create_standalone_context()
+            return
         self._bounds_vertices = np.concatenate(mounted_bounds)
         data = np.concatenate(models)
         try:
@@ -333,10 +399,13 @@ class GpuModelOverlayCompositor:
                     self._texture = self._ctx.texture((tex.shape[1], tex.shape[0]), tex.shape[2],
                                                        np.ascontiguousarray(tex).tobytes())
                     self._texture.filter = (moderngl.LINEAR, moderngl.LINEAR)
+                    if surface_decal:
+                        self._texture.repeat_x = self._texture.repeat_y = False
                     self._resources.append(self._texture)
                 else:
                     self._texture = None
                 self._program['textured'].value = tex is not None
+                self._program['surface_decal'].value = surface_decal
                 self._program['tex'].value = 0
                 self._program['u_light_tint'].value = (1., 1., 1.)
                 self._program['u_light_exposure'].value = 1.

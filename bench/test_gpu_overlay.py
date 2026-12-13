@@ -70,6 +70,29 @@ def _changed_bbox(output, original):
 
 
 class GpuOverlayTests(unittest.TestCase):
+    def test_transparent_edges_do_not_sample_opposite_texels(self):
+        art = np.full((4, 4, 4), 255, np.uint8)
+        art[0, :, 3] = art[:, 0, 3] = 0
+        with GpuDecalCompositor(*_box_mesh(), [_decal(artwork=art)]) as compositor:
+            out, _ = compositor.composite(np.zeros((241, 321, 3), np.uint8),
+                                          _camera(321, 241), _pose(), photometric_match=False)
+        self.assertTrue(out[120, 160].any())
+        self.assertFalse(out[120, 258].any() or out[218, 160].any())
+
+    def test_projected_rgba_small_patch_on_large_triangle(self):
+        verts, faces = _box_mesh()
+        art = np.full((64, 64, 4), 255, np.uint8)
+        art[:, :32, 3] = 0
+        art[:, 32:, 3] = 128
+        spec = _decal(artwork=art, size=.12)
+        rgb = np.zeros((241, 321, 3), np.uint8)
+        with GpuDecalCompositor(verts, faces, [spec]) as compositor:
+            out, count = compositor.composite(rgb, _camera(321, 241), _pose(),
+                                              photometric_match=False)
+        self.assertGreater(count, 500)
+        self.assertFalse(out[120, 170].any())
+        np.testing.assert_allclose(out[120, 150], 125, atol=2)
+
     def test_exact_geometric_parity_even_and_odd(self):
         verts, faces = _box_mesh()
         spec = _decal()
