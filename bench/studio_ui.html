@@ -4,58 +4,79 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark"><title>VisualizeIT · AR Studio</title>
 <style>
-:root{color-scheme:dark;--base:#121416;--panel:#1b1e20;--line:#3a3f41;--ink:#f3f2ea;--muted:#b0b6b5;--accent:#bbeb9b;--active:#28382a}
-*{box-sizing:border-box}body{margin:0;background:var(--base);color:var(--ink);font:15px/1.45 system-ui,sans-serif}header{display:flex;align-items:baseline;gap:14px;padding:15px clamp(16px,3vw,48px);border-bottom:1px solid var(--line)}header strong{letter-spacing:-.05em;font-size:23px}header span{color:var(--muted)}main{display:grid;grid-template-columns:minmax(290px,345px) minmax(0,1fr);gap:clamp(18px,3vw,48px);max-width:1800px;margin:auto;padding:20px clamp(16px,3vw,48px) 48px}
-aside{min-width:0}section.controls{border-bottom:1px solid var(--line);padding:0 0 18px;margin:0 0 18px}h1,h2,p{margin:0}h1{font-size:clamp(22px,2.4vw,36px);letter-spacing:-.04em}h2{font-size:17px;margin-bottom:12px;letter-spacing:-.025em}h2 small{font:12px monospace;color:var(--accent);margin-right:8px}.stack{display:grid;gap:10px}.pair,.segments,.row,.chips,.exports{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.pair>*{flex:1;min-width:0}.segments{padding:3px;gap:3px;background:#0d0f10;border:1px solid var(--line);border-radius:5px}.segments button{flex:1;min-width:0;background:transparent;border-color:transparent;padding:6px 3px;font-size:13px}.segments button[aria-pressed=true]{color:var(--ink);background:#33383a;border-color:#494f51}button,select,input:not([type=checkbox],[type=range],[type=file]),.fileBtn{font:inherit;color:var(--ink);background:var(--panel);border:1px solid #52585a;border-radius:4px;padding:8px 10px}button,.fileBtn,select{cursor:pointer}button:enabled:hover,.fileBtn:hover{border-color:var(--accent)}button.primary{background:var(--accent);border-color:var(--accent);color:#182116;font-weight:650}button:disabled,select:disabled{opacity:.5;cursor:not-allowed}:focus-visible{outline:2px solid var(--accent);outline-offset:3px}input[type=range],input[type=checkbox]{accent-color:var(--accent)}input[type=range]{width:100%;margin:2px 0}label,.hint,.assetMeta,.fileBtn{font-size:13px}.hint,.assetMeta,.meter dt{color:var(--muted)}label.line{display:flex;align-items:center;gap:6px}label.field{display:grid;gap:4px}output{color:var(--accent);font-variant-numeric:tabular-nums}.chips{gap:4px}.chips button{font-size:12px;padding:4px 7px;border-radius:20px}.drop{padding:12px;border:1px dashed #737a7b;border-radius:4px;overflow-wrap:anywhere}.drop.over{border-color:var(--accent);background:var(--active)}input[type=file]{width:100%;font-size:13px}.preview{display:flex;gap:12px;align-items:center}.checker{width:80px;height:80px;flex:none;border:1px solid var(--line);border-radius:4px;background:repeating-conic-gradient(#394044 0 25%,#292e31 0 50%) 0 0/14px 14px}.checker img{width:100%;height:100%;object-fit:contain}.assetMeta{font-variant-numeric:tabular-nums}.exports{gap:10px;margin-top:5px}.exports a{font-size:12px;color:var(--accent);text-underline-offset:3px}.exports a[aria-disabled=true]{color:var(--muted);text-decoration:none}
-.stage{position:sticky;align-self:start;top:18px;min-width:0}.stageHead{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin:0 0 12px}.stageHead span{font:13px monospace;color:var(--muted)}.screen{border:1px solid var(--line);background:#0b0d0e;display:grid;place-items:center;position:relative;min-height:180px}.empty{min-height:clamp(210px,32vw,520px);display:grid;align-content:center;justify-items:center;gap:10px;text-align:center;padding:20px}.empty svg{color:#717a78;margin-bottom:8px}.empty strong{font-size:20px;font-weight:550}.screen canvas{display:block;width:100%;height:auto}.selecting{cursor:crosshair;touch-action:none}.meter{display:flex;flex-wrap:wrap;gap:14px 24px;padding:14px 0;margin:0;border-bottom:1px solid var(--line)}.meter dt{font-size:12px}.meter dd{margin:2px 0 0;font:15px ui-monospace,monospace}.notice{margin:12px 0;color:var(--muted);overflow-wrap:anywhere}.notice.error{color:#ffb1a2}.stageTools{margin:12px 0}.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}[hidden]{display:none!important}
-@media(max-width:820px){main{grid-template-columns:minmax(250px,290px) minmax(0,1fr);gap:16px}.meter{gap:8px 14px}.stageHead{display:block}}@media(max-width:680px){main{display:flex;flex-direction:column}.stage{position:static;order:-1;width:100%}.empty{min-height:170px}.stageHead{display:flex}.screen canvas{max-width:100%}.meter{padding:8px 0}.notice{margin:6px 0}header{padding-block:8px}}
-.screen.placeable{cursor:grab;touch-action:none}.screen.placeable.dragging{cursor:grabbing}.screen.native{min-height:0}#liveVideo{display:block;width:100%;height:auto;min-width:0}#glOverlay{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
-#state{display:inline-block;padding:0 6px;border:1px solid currentColor;border-radius:4px;color:var(--muted)}
-#state[data-source=measured]{color:var(--accent)}#state[data-source=coasting]{color:#e8c148}#state[data-state=LOST]{color:#ffb1a2}
-#meshTint{padding:2px;width:36px;height:24px;cursor:pointer}#assetTitle{overflow-wrap:anywhere}
-.stack{grid-template-columns:minmax(0,1fr);gap:7px}.stack>*,label.field,.segments,.segments button,select,input,.preview>*{min-width:0}
-select{max-width:100%;width:100%;overflow:hidden;text-overflow:ellipsis}.segments{flex-wrap:nowrap}.segments button{white-space:nowrap}
-section.controls{padding-bottom:12px;margin-bottom:12px}h2{margin-bottom:7px}.checker{width:58px;height:58px}.chips button{padding:3px 7px}
-summary{cursor:pointer;color:var(--muted);font-size:13px;padding:4px 0}summary:hover{color:var(--ink)}details[open]>summary{margin-bottom:6px}
-.screen{grid-template-columns:minmax(0,1fr)}.screen canvas{min-width:0;max-width:100%}.empty{width:100%;gap:8px}.quickActions{display:grid;gap:7px;width:min(100%,340px);margin-top:5px}.quickActions .pair button{font-size:13px}
-.busyOverlay{position:absolute;inset:0;display:grid;align-content:center;justify-items:center;gap:12px;padding:16px;text-align:center;background:rgb(11 13 14 / 92%)}
+:root{
+  color-scheme:dark;--base:#101422;--panel:#1a2033;--well:#0c101d;--line:#333d58;
+  --control:#252e46;--edge:#52607d;--active:#344368;--sky:#afc6ff;
+  --ink:#fff9f2;--muted:#b0bbd3;--accent:#ff9e70;--tracking:#65e0c1;
+  --gutter:clamp(16px,2.5vw,40px)
+}
+*{box-sizing:border-box}[hidden]{display:none!important}body,h1,h2,p,dl,dd{margin:0}body{background:var(--base);color:var(--ink);font:14px/1.45 system-ui,sans-serif}
+header,.row,.pair,.stageHead,.chips,.exports,.preview,label.line{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header{padding:14px var(--gutter);border-bottom:1px solid var(--line);background:#151a2b}header strong{font-size:21px;letter-spacing:-.05em}header span{padding-left:14px;border-left:1px solid var(--line);color:var(--muted)}header a{margin-left:auto}
+svg{vertical-align:middle;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linejoin:round;stroke-linecap:round}header svg,output{color:var(--accent)}a{color:var(--sky);text-underline-offset:3px}a:hover{color:var(--ink)}::selection{background:var(--sky);color:var(--well)}
+main{display:grid;grid-template-columns:clamp(300px,30vw,358px) minmax(0,1fr);gap:var(--gutter);max-width:1640px;margin:auto;padding:22px var(--gutter) 40px}
+aside{min-width:0;align-self:start;background:var(--panel);border:1px solid var(--line);border-radius:14px}section.controls,#placement{padding:16px 18px}section.controls{border-bottom:1px solid var(--line)}
+h1,h2{letter-spacing:-.025em;font-weight:620}h1{font-size:21px}h2{font-size:17px;margin-bottom:12px}h2 small{font:600 12px ui-monospace,monospace;color:var(--accent);margin-right:10px}
+.stack,.quickActions,label.field{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}.stack>*,.pair>*,.preview>*,input,select{min-width:0}.pair>*{flex:1}
+button,select,input:not([type=checkbox],[type=range],[type=file]){font:inherit;color:var(--ink);border:1px solid var(--edge);background:var(--control);border-radius:8px;padding:9px 11px;min-height:40px}
+button,select,summary,label.line{cursor:pointer}button{font-weight:530}button svg{width:17px;height:17px;margin:-2px 7px 0 0}button:enabled:hover,select:enabled:hover{border-color:var(--sky);background:var(--active)}
+button.primary{background:var(--accent);border-color:var(--accent);color:#251622;font-weight:650}button.primary:enabled:hover{background:#ffba8d;border-color:#ffba8d}button.primary:enabled:active{background:#f7855e}button:disabled,select:disabled{opacity:.55;cursor:not-allowed}:focus-visible{outline:2px solid var(--sky);outline-offset:3px}
+.segments{display:flex;gap:3px;padding:4px;background:var(--well);border:1px solid var(--line);border-radius:10px}.segments button{font-size:13px;flex:1;min-width:0;background:transparent;border-color:transparent;color:var(--muted);padding:5px 2px;min-height:33px;border-radius:6px}
+.segments button[aria-pressed=true]{color:var(--ink);background:var(--active);border-color:#718abb}.segments button:enabled:hover{color:var(--ink);background:var(--control)}
+label,.hint,.assetMeta,summary,header a{font-size:13px}.hint,.assetMeta,dt,summary,header a{color:var(--muted)}label.field{gap:5px}label.line{gap:7px;min-height:30px}select{width:100%;text-overflow:ellipsis}
+input[type=range],input[type=checkbox]{margin:0;accent-color:var(--accent)}input[type=checkbox]{width:16px;height:16px}input[type=range]{width:100%;height:26px}output,.assetMeta,#frameNo{font-variant-numeric:tabular-nums}
+summary{padding:5px 0}summary:hover,header a:hover{color:var(--ink)}details[open]>summary{margin-bottom:8px}#placement summary{color:var(--ink);font-weight:600;font-size:15px}
+.chips{gap:6px}.chips button{font-size:12px;padding:5px 8px;min-height:32px}.drop{padding:12px;border:1px dashed #8394bb;border-radius:8px;overflow-wrap:anywhere}.drop.over{border-color:var(--sky);background:var(--active)}input[type=file]{width:100%}
+#meshTint{padding:2px;width:46px;cursor:pointer}.preview{flex-wrap:nowrap;gap:14px;margin-top:4px}.checker{width:68px;height:68px;flex:none;background:repeating-conic-gradient(var(--line) 0 25%,var(--control) 0 50%) 0 0/14px 14px;border-radius:9px;overflow:hidden}.checker img{width:100%;height:100%;object-fit:contain}
+#assetTitle{overflow-wrap:anywhere}.exports{margin-top:5px;font-size:12px}.exports a[aria-disabled=true]{display:none}
+.stage{align-self:start;min-width:0;scroll-margin:14px}.stageHead{margin:0 0 14px}#frameNo{margin-left:auto;font-size:13px;color:var(--muted)}
+#state{color:var(--muted);font-size:11px;font-weight:650;letter-spacing:.04em}#state::before{content:'';display:inline-block;background:currentColor;border-radius:50%;width:7px;height:7px;margin:0 6px 1px 0}
+#state[data-source=measured]{color:var(--tracking)}#state[data-source=coasting],#state[data-state=STALE]{color:#ffda80}#state[data-state=LOST],.notice.error{color:#ff99a8}
+.screen{display:grid;grid-template-columns:minmax(0,1fr);place-items:center;position:relative;background:var(--well);border:1px solid var(--line);border-radius:14px;overflow:hidden;margin:auto}
+.screen.native,.screen:has(#view:not([hidden])){max-width:calc(var(--ratio) * max(300px, 100svh - 320px))}
+.screen canvas,#liveVideo{display:block;width:100%;height:auto;min-width:0}#glOverlay{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.selecting,.screen.placeable{touch-action:none}.selecting{cursor:crosshair}.screen.placeable{cursor:grab}.screen.placeable.dragging{cursor:grabbing}
+.empty{display:grid;align-content:center;justify-items:center;text-align:center;gap:9px;padding:34px 18px;width:100%;min-height:clamp(420px,60svh,720px);background:radial-gradient(#27324e 1px,transparent 1px) center/20px 20px}
+.empty strong{font-size:clamp(21px,2vw,30px);letter-spacing:-.035em}.empty>svg{color:var(--accent);width:clamp(116px,15vw,180px);margin-bottom:9px}
+.quickActions{width:min(100%,320px);margin-top:14px}.quickActions button{min-height:46px}.quickActions .pair button{padding-inline:4px}
+.busyOverlay{position:absolute;inset:0;display:grid;align-content:center;justify-items:center;gap:12px;padding:16px;text-align:center;background:rgb(12 16 29 / 92%)}
 .spinner{width:32px;height:32px;border:3px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:spin 850ms linear infinite}@keyframes spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.spinner{animation:none}}
-.stageTools{padding:10px 12px;border:1px solid var(--line);background:var(--panel)}.stageTools .row{margin-top:7px}.stageTools p{font-size:14px}
+.stageTools,.transport{margin:12px 0}.stageTools{padding:14px;background:var(--panel);border:1px solid var(--line);border-radius:10px}.stageTools .row{margin-top:10px}
+.transport button{flex:1 0 auto}#play{min-width:90px}.notice{margin:12px 0;color:var(--muted);overflow-wrap:anywhere}.notice.error{font-weight:550}
+.options{border-top:1px solid var(--line);padding-top:10px;gap:6px 20px}#renderMode{margin:2px 0 10px}.meter{display:flex;flex-wrap:wrap;gap:14px 24px;margin:12px 0}.meter dt{font-size:12px}.meter dd{font:14px/1.8 ui-monospace,monospace}
+.mobile{display:none}@media(min-width:761px) and (min-height:720px){.stage:not(:has(details[open])){position:sticky;top:14px}}
+@media(max-width:760px){main{display:flex;flex-direction:column;padding-top:14px}.stage{order:-1;width:100%}aside{width:100%}.mobile{display:inline}header{padding-block:10px;gap:7px}header span{padding-left:8px}.empty{min-height:0;padding:24px 12px}.empty>svg{width:96px;margin:0}.stageHead{gap:6px;margin-bottom:10px}h1{font-size:18px}#frameNo{font-size:12px}.transport{gap:6px}.transport button{padding-inline:8px}.segments button,summary{min-height:40px}summary{padding:10px 0}input[type=text],#prompt,input[type=number],select{font-size:16px}.options{gap:6px 12px}section.controls,#placement{padding:14px}}
 </style>
 </head>
 <body>
-<header><strong>VisualizeIT</strong><span>AR Studio</span></header>
+<header><svg width="29" height="30" viewBox="0 0 30 30" aria-hidden="true"><path d="M15 2 28 9 15 16 2 9Z" fill="currentColor"/><path d="M2 14l13 7 13-7" stroke="#ff775f"/><path d="M2 20l13 7 13-7" stroke="#99b6ff"/></svg><strong>VisualizeIT</strong><span>AR Studio</span><a href="#guide">How to use</a></header>
 <main>
-<aside aria-label="Studio controls">
-  <section class="controls"><h2><small>01</small>Design</h2><div class="stack">
+<aside id="controls" aria-label="Studio controls">
+  <section class="controls"><h2><small>01</small>Choose a scene</h2><div class="stack">
+    <div class="segments" role="group" aria-label="Target source"><button id="cadTab" aria-pressed="true">Demo clip</button><button id="webTab" aria-pressed="false">Camera / photo</button></div>
+    <div id="cadPane" class="stack"><select id="clips" aria-label="Demo clip"></select><button id="loadCad" disabled>Play selected clip</button><details><summary>Clip settings</summary><label class="line"><input type="checkbox" id="asyncReloc"> Recover tracking in the background</label><p class="hint">Smoother playback, but fast turns can take longer to track again.</p></details></div>
+    <div id="webPane" class="stack" hidden><div class="pair"><button id="startCam">Start camera</button><button id="openStill">Open photo</button><input id="still" type="file" accept="image/jpeg,image/png,image/webp" hidden></div>
+      <div class="pair" id="cameraTools" hidden><button id="switchCam" disabled>Switch camera</button><button id="stopCam" disabled>Stop camera</button></div>
+      <div class="pair"><label class="field">Surface<select id="shape"><option value="planar">Flat</option><option value="cylinder">Cylinder</option></select></label><label class="field">Object width (cm)<input id="physical" type="number" min="0.1" max="1000" step="0.1" value="14"></label></div>
+      <button id="lock" class="primary" hidden disabled>Lock selection</button>
+    </div>
+  </div></section>
+  <section class="controls" id="design"><h2><small>02</small>Customize your design</h2><div class="stack">
     <div class="segments" aria-label="Design source" role="group"><button id="promptTab" aria-pressed="true">Prompt</button><button id="pictureTab" aria-pressed="false">Picture</button><button id="meshTab" aria-pressed="false">3D Mesh</button></div>
-    <div id="promptPane" class="stack"><label class="field">Design prompt<input id="prompt" value="gold royal crown" maxlength="2048"></label><div class="chips" id="presets" aria-label="Prompt presets"></div>
+    <div id="promptPane" class="stack"><label class="field">Describe your design<input id="prompt" value="gold royal crown" maxlength="2048"></label><details><summary>Try a preset</summary><div class="chips" id="presets" aria-label="Prompt presets"></div></details>
     </div>
     <div id="picturePane" class="stack" hidden><label class="field drop" id="drop">Drop a design picture or choose a file<input type="file" id="designFile" accept="image/png,image/jpeg,image/webp"><span id="fileName" class="hint"></span></label><label class="line"><input type="checkbox" id="removeBg" checked> Remove background</label></div>
     <div id="meshPane" class="stack" hidden><label class="field drop" id="meshDrop">Drop a GLB, OBJ, or ASCII PLY, or choose a file<input type="file" id="meshFile" accept=".glb,.obj,.ply"><span id="meshName" class="hint"></span></label><label class="line hint">Mesh tint (if untextured) <input type="color" id="meshTint" value="#e8c462"></label></div>
-    <div class="segments" role="group" aria-label="Asset mode"><button id="model" aria-pressed="true">3D Model</button><button id="decal" aria-pressed="false">2D Surface Decal</button></div>
-    <details><summary>Customize size &amp; AI</summary><div class="stack">
+    <div class="segments" role="group" aria-label="Asset mode"><button id="model" aria-pressed="true">3D model</button><button id="decal" aria-pressed="false">Flat decal</button></div>
+    <details><summary>Design settings</summary><div class="stack">
       <div class="pair"><label class="field"><span>Size · <output id="sizeOut" for="size">65 mm</output></span><input id="size" type="range" min="10" max="200" value="65"></label><label class="field"><span>Depth · <output id="depthOut" for="depth">45 mm</output></span><input id="depth" type="range" min="1" max="100" value="45"></label></div>
       <label id="providerLabel" class="line hint" title="Set OPENAI_API_KEY or HF_TOKEN to enable"><input type="checkbox" id="useProvider" disabled> Use AI provider for prompts</label>
     </div></details>
-    <button id="generate" class="primary">Generate</button>
-    <div class="preview"><div class="checker"><img id="preview" alt="Current design artwork" hidden></div><div><strong id="assetTitle">Current asset</strong><div id="mesh" class="assetMeta">Loading…</div><div class="exports"><a data-fmt="ply" download>Export .PLY</a><a data-fmt="obj" download>Export .OBJ</a><a data-fmt="png" download>Export .PNG</a></div></div></div>
+    <button id="generate" class="primary">Generate design</button>
+    <div class="preview"><div class="checker"><img id="preview" alt="Current design artwork" hidden></div><div><strong id="assetTitle">Current design</strong><div id="mesh" class="assetMeta">Loading…</div><div class="exports"><span class="hint">Export</span><a data-fmt="ply" download>PLY</a><a data-fmt="obj" download>OBJ</a><a data-fmt="png" download>PNG</a></div></div></div>
+    <a href="#viewport" class="mobile">Back to preview ↑</a>
   </div></section>
-  <section class="controls"><h2><small>02</small>Target</h2><div class="stack">
-    <div class="segments" role="group" aria-label="Target source"><button id="cadTab" aria-pressed="true">Demo Video</button><button id="webTab" aria-pressed="false">Webcam / Photo</button></div>
-    <div id="cadPane" class="stack"><label class="field">Demo clip<select id="clips"></select></label><button id="loadCad" class="primary" disabled>▶ Load &amp; Play Clip</button><details><summary>Clip settings</summary><label class="line" title="Run relocalization in the background (smoother FPS, lower recovery continuity on fast orbits)"><input type="checkbox" id="asyncReloc"> Async Reloc (fast skip)</label></details></div>
-    <div id="webPane" class="stack" hidden><div class="pair"><button id="startCam">Start Webcam</button><button id="openStill">Open Photo</button><input id="still" type="file" accept="image/jpeg,image/png,image/webp" hidden></div>
-      <div class="pair"><button id="switchCam" disabled>Switch Camera</button><button id="stopCam" disabled>Stop Camera</button></div>
-      <div class="pair"><label class="field">Surface<select id="shape"><option value="planar">Planar</option><option value="cylinder">Cylinder</option></select></label><label class="field">Target width (cm)<input id="physical" type="number" min="0.1" max="1000" step="0.1" value="14"></label></div>
-      <button id="lock" class="primary" disabled>Lock Instant Target</button>
-    </div>
-  </div></section>
-  <section class="controls"><h2><small>03</small>Controls</h2><div class="stack"><div class="pair"><button id="play" disabled>Play</button><button id="reset" disabled>Reset Tracker</button></div><button id="snapshot" disabled>Save Snapshot PNG</button><div class="row"><label class="line"><input type="checkbox" id="occ" checked> Occlusion Mask</label><label class="line"><input type="checkbox" id="split"> Split Compare</label></div>
-    <p class="hint" id="renderMode">Split compares unmasked left with masked right.</p>
-    <p class="hint">Shortcuts: Space play/pause · R reset · O occlusion · S split</p>
-    <p class="hint">Drag canvas to slide · Arrow keys nudge 2 mm (Shift: 10 mm) · Wheel scale · Shift+Wheel rotate</p>
-  </div></section>
-  <details id="placement"><summary>Fine-tune placement · drag canvas or use sliders</summary><div class="stack">
+  <details id="placement"><summary>Adjust placement</summary><div class="stack">
     <div class="pair">
       <label class="field"><span>Slide X (mm) · <output for="offset_u_mm">0</output></span><input id="offset_u_mm" type="range" min="-60" max="60" value="0"></label>
       <label class="field"><span>Slide Y (mm) · <output for="offset_v_mm">0</output></span><input id="offset_v_mm" type="range" min="-60" max="60" value="0"></label>
@@ -66,19 +87,32 @@ summary{cursor:pointer;color:var(--muted);font-size:13px;padding:4px 0}summary:h
       <label class="field"><span>Scale · <output for="scale">1×</output></span><input id="scale" type="range" min="0.5" max="2" step="0.05" value="1"></label>
       <button id="resetPlacement">Reset Placement</button>
     </div>
-    <div class="row"><button id="copyDiag">Copy Diagnostics</button></div>
+    <a href="#viewport" class="mobile">Back to preview ↑</a>
   </div></details>
 </aside>
-<section class="stage" aria-label="Live output"><div class="stageHead"><h1>Live viewport</h1><span id="frameNo">No target</span></div>
-  <div class="screen"><div id="empty" class="empty"><strong>See your design in AR</strong><p class="hint" id="startHint">Play a demo clip or try it on an object of your own.</p>
-    <div class="quickActions"><button id="quickDemo" class="primary" disabled>▶ Try Instant 3D Demo</button><div class="pair"><button id="quickCam">📷 Start Live Webcam</button><button id="quickPhoto">🖼 Try With a Photo</button></div></div>
+<section class="stage" id="viewport" aria-label="Live output"><div class="stageHead"><h1>Live viewport</h1><span id="state">WAITING</span><span id="frameNo">No target</span></div>
+  <div class="screen"><div id="empty" class="empty">
+    <svg viewBox="0 0 180 144" aria-hidden="true"><path stroke="#99b6ff" d="M14 38V20q0-6 6-6h18m104 0h18q6 0 6 6v18M14 106v18q0 6 6 6h18m104 0h18q6 0 6-6v-18"/>
+      <path d="m90 58 69 36-69 36-69-36z" fill="#192544" stroke="#799bea"/><path d="m44 82 69 36m-46-48 69 36m-92 0 69-36m-46 48 69-36" stroke="#3c5589"/>
+      <path d="M90 10 128 30v44L90 95 52 74V30Z" fill="#a34550"/><path d="M90 10 128 30 90 51 52 30Z" fill="#ffc497"/><path d="M90 51v44L52 74V30Z" fill="#f47955"/><path d="M71 20 109 41v16l6-3V38L77 17Z" fill="#461f39" stroke="none"/></svg>
+    <strong>See your design in AR</strong><p class="hint" id="startHint">Start with a demo or use your own object.</p>
+    <div class="quickActions"><button id="quickDemo" class="primary" disabled><svg viewBox="0 0 20 20" aria-hidden="true"><path fill="currentColor" d="M5 3v14l11-7Z"/></svg>Play demo</button>
+      <div class="pair"><button id="quickCam"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="1" y="5" width="12" height="10" rx="2"/><path d="m13 8 6-3v10l-6-3Z"/></svg>Use camera</button><button id="quickPhoto"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2" y="2" width="16" height="16" rx="2"/><circle cx="7" cy="7" r="1.5"/><path d="m3 16 5-5 2 2 4-5 4 5"/></svg>Open photo</button></div></div>
   </div><canvas id="view" aria-label="Live frame and target selection area" hidden></canvas>
     <video id="liveVideo" autoplay muted playsinline hidden aria-label="Live webcam"></video><canvas id="glOverlay" hidden aria-hidden="true"></canvas>
     <div id="busyOverlay" class="busyOverlay" aria-hidden="true" hidden><span class="spinner"></span><strong id="busyMessage"></strong></div>
   </div>
-  <div class="stageTools" id="boxTools" hidden><p>Drag a box over your object → then click Lock &amp; Track</p><div class="row"><button id="quickLock" class="primary" disabled>Lock &amp; Track Object</button><button id="redraw">Redraw</button><span class="hint" id="boxInfo">Minimum 32 × 32 px</span></div></div>
-  <dl class="meter"><div><dt>State</dt><dd id="state">WAITING</dd></div><div><dt>Redraw / fresh pose Hz</dt><dd><span id="fps">—</span> / <span id="poseRate">—</span></dd></div><div><dt>Track / Occl / GPU ms</dt><dd id="times">— / — / —</dd></div><div><dt>Occlusion</dt><dd id="fraction">—</dd></div><div><dt>Painted px</dt><dd id="painted">—</dd></div></dl>
+  <div class="stageTools" id="boxTools" hidden><p>Draw a box around a detailed part of your object.</p><div class="row"><button id="quickLock" class="primary" disabled>Lock selection</button><button id="redraw">Redraw</button><span class="hint" id="boxInfo">Minimum 32 × 32 px</span></div></div>
+  <div class="row transport" id="transport" hidden><button id="play" class="primary" disabled>Play</button><button id="reset" disabled>Reset tracking</button><button id="snapshot" disabled><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v11m-4-4 4 4 4-4M3 13v4h14v-4"/></svg>Save PNG</button></div>
   <p id="notice" class="notice" role="status" aria-live="polite">Connecting to studio…</p>
+  <div class="row options"><label class="line"><input type="checkbox" id="occ" checked> Foreground mask</label><label class="line"><input type="checkbox" id="split"> Split view</label><a class="mobile" href="#controls">Scene &amp; design ↓</a></div>
+  <p class="hint" id="renderMode">Split compares unmasked left with masked right.</p>
+  <details id="guide"><summary>How to use Studio &amp; shortcuts</summary><div class="stack hint">
+    <p>Play a demo to try the current design. For a camera or photo, choose the surface and width, draw a box around a printed area, then lock it.</p>
+    <p>Generate a new design or pick a preset to apply it. Drag the preview to move it, scroll to resize, or hold Shift and scroll to rotate. You can also use Adjust placement.</p>
+    <p>Space: play or pause · R: reset tracking · O: mask · S: split view · Arrow keys: move 2 mm (Shift: 10 mm).</p>
+  </div></details>
+  <details><summary>Tracking details</summary><dl class="meter"><div><dt>Redraw / fresh pose Hz</dt><dd><span id="fps">—</span> / <span id="poseRate">—</span></dd></div><div><dt>Track / Occl / GPU ms</dt><dd id="times">— / — / —</dd></div><div><dt>Occlusion</dt><dd id="fraction">—</dd></div><div><dt>Painted px</dt><dd id="painted">—</dd></div></dl><button id="copyDiag">Copy diagnostics</button></details>
 </section>
 </main>
 <script>
@@ -101,11 +135,31 @@ let desiredRevision = -1, loadingMesh = false, refreshFrame = false, otherOcc = 
 const placementInputs = [...document.querySelectorAll('#placement input[type=range]')];
 let placementDue = null;
 let slide = null, wheelInput = null, wheelRemainder = 0;
-const notice = (text, error=false) => { $('notice').textContent = text; $('notice').classList.toggle('error',error); };
+let ordinaryNotice = $('notice').textContent, noticeError = false;
+function notice(text, error=false) {
+  ordinaryNotice=text; noticeError=error;
+  $('notice').classList.toggle('error',error);
+  syncNotice();
+}
+function syncNotice() {
+  const area=$('notice');
+  let text=ordinaryNotice;
+  if (!busy && !noticeError && active==='instant' && stream && playing && !selecting) {
+    const state=$('state').dataset.state;
+    if (state==='STALE') text='Tracking stale. Hold the camera steady.';
+    if (state==='LOST') text='Target lost. Bring it back into view.';
+  }
+  if (area.textContent!==text) area.textContent=text;
+}
+document.querySelector('header a').onclick = () => { $('guide').open = true; };
+function revealPreview() { $('viewport').scrollIntoView({block:'nearest'}); }
 function pressed(first, second, yes) { $(first).setAttribute('aria-pressed',String(yes)); $(second).setAttribute('aria-pressed',String(!yes)); }
 function sync() {
   screenEl.classList.toggle('placeable', !!active && !selecting); syncLayers();
+  syncNotice();
   $('busyOverlay').hidden = !busy; $('boxTools').hidden = !selecting;
+  $('transport').hidden = !active; $('play').hidden = !!stillImage;
+  $('cameraTools').hidden = !stream; $('lock').hidden = !selecting;
   $('generate').disabled = busy || (designSource === 'picture' && !designFile) || (designSource === 'mesh' && !meshFile);
   $('designFile').disabled = $('meshFile').disabled = busy;
   for (const chip of $('presets').children) chip.disabled = busy;
@@ -113,7 +167,7 @@ function sync() {
   $('quickCam').disabled = $('quickPhoto').disabled = $('startCam').disabled = $('openStill').disabled = $('webTab').disabled = $('cadTab').disabled = busy;
   $('switchCam').disabled = $('stopCam').disabled = busy || !stream?.active;
   $('quickLock').disabled = $('lock').disabled = busy || !selecting || !box || !!anchor;
-  $('reset').disabled = busy || !active; $('play').disabled = busy || (!active && !$('clips').value) || (active === 'instant' && !stream);
+  $('reset').disabled = busy || !active; $('play').disabled = busy || selecting || (!active && !$('clips').value) || (active === 'instant' && !stream);
   $('play').textContent = playing ? 'Pause' : !active && $('clips').value ? 'Play demo' : 'Play'; $('redraw').disabled = busy;
 }
 $('snapshot').onclick = () => {
@@ -223,7 +277,7 @@ function syncLayers() {
     next ? 'Fast pose-only preview: no foreground mask or target depth.' :
     stream && lastAsset?.mode==='decal_2d' ? 'Server rendering keeps the decal on the target surface.' :
     stream && $('occ').checked ? 'Masked server rendering. Turn off the mask for fast pose-only preview (no mask or target depth).' :
-    'Split compares unmasked left with masked right.';
+    'The mask keeps objects in front of your design. Split view compares both versions.';
   if(native && !next){
     // Pose-only requests discard the server snapshot. Never expose an older
     // composite while the first new server frame is still in flight.
@@ -231,8 +285,7 @@ function syncLayers() {
     if(!selecting && playing && active==='instant' && cameraClock){
       // No presentation may follow the switch. Keep the video, not its pose.
       const stale=!lastTelemetry || cameraStalled();
-      clearMeter(); $('frameNo').textContent='—';
-      if(stale)showState('STALE');
+      clearMeter(stale ? 'STALE' : 'WAITING'); $('frameNo').textContent='—';
       previewCamera();
     } else if(!selecting)ctx.clearRect(0,0,view.width,view.height);
   }
@@ -274,7 +327,7 @@ async function ensureMesh(revision) {
   finally { loadingMesh=false; if(native && renderer.revision<desiredRevision)void ensureMesh(desiredRevision); }
 }
 function expirePose() {
-  sample=null; clearMeter(); showState('STALE');
+  sample=null; clearMeter('STALE');
   $('snapshot').disabled=true;
   $('frameNo').textContent='—';
   if(native)renderer.draw(null,null);
@@ -311,7 +364,8 @@ function showAsset(a) {
   $('preview').src = 'data:image/png;base64,' + (isModel ? a.preview_3d_b64 : a.preview_b64);
   $('preview').alt = isModel ? 'Lit isometric view of the current mesh' : 'Current decal artwork'; $('preview').hidden = false;
   $('assetTitle').textContent = a.prompt || a.filename || 'Design picture';
-  $('mesh').textContent = `${a.verts.toLocaleString()} verts · ${a.faces.toLocaleString()} tris`;
+  $('mesh').textContent = `${isModel ? '3D model' : 'Flat decal'} · ${Math.round(a.size_m*1000)} mm`;
+  $('mesh').title = `${a.verts.toLocaleString()} vertices · ${a.faces.toLocaleString()} triangles`;
   for (const link of document.querySelectorAll('[data-fmt]')) {
     const fmt = link.dataset.fmt, ok = fmt === 'png' || a.mode === 'model_3d';
     if (ok) link.href = '/api/export?format=' + fmt; else link.removeAttribute('href');
@@ -323,8 +377,10 @@ function showAssetMode() {
   pressed('model','decal',isModel); $('decal').disabled = isMesh; $('depth').disabled = isMesh || !isModel;
 }
 const designSources = ['prompt','picture','mesh'];
+$('prompt').onkeydown = e => { if (e.key==='Enter' && !e.isComposing && !e.repeat) $('generate').click(); };
 function designTab(name) {
   designSource = name;
+  $('generate').textContent = name==='prompt' ? 'Generate design' : 'Apply changes';
   $('providerLabel').hidden = name !== 'prompt';
   for (const id of designSources) {
     $(id+'Tab').setAttribute('aria-pressed',String(id === name)); $(id+'Pane').hidden = id !== name;
@@ -409,7 +465,7 @@ $('generate').onclick = () => action('Generating design…',async () => {
   if(wasNative!==native)refreshFrame=true;
   if (native) void ensureMesh(result.revision);
   else if (!wasNative && active && result.frame) await display(result.frame,epoch,false);
-  notice(active ? 'Design applied to the active target.' : selecting ? 'Design ready. Lock your selection to see it.' : 'Design ready. Try a demo, webcam or photo in the viewport.');
+  notice(active ? 'Design applied. Drag the preview to reposition it.' : selecting ? 'Design ready. Lock your selection to see it.' : 'Design ready. Choose a scene to see it in AR.');
 });
 function pause(finishComposite=false) {
   if (finishComposite && !native && cameraStalled()) expirePose();
@@ -458,14 +514,16 @@ function stopCamera() {
   if(stream){stream.getTracks().forEach(t=>t.stop()); $('occ').checked=otherOcc;}
   video.srcObject=null; stream=null; }
 function showState(state='WAITING', source='none', age=null) {
-  const badge=$('state'); badge.dataset.state=state; badge.dataset.source=source;
+  const badge=$('state'), changed=badge.dataset.state!==state;
+  badge.dataset.state=state; badge.dataset.source=source;
   badge.textContent=source==='coasting' && Number.isInteger(age) ? `${state} (+${age}f)` : state;
+  if (changed) syncNotice();
 }
 function resetRates() {
   lastDisplay=0; displayIntervals.length=poseTimes.length=0;
   $('fps').textContent=$('poseRate').textContent='—';
 }
-function clearMeter() { lastTelemetry = null; showState(); resetRates(); for (const id of ['times','fraction','painted']) $(id).textContent = '—'; }
+function clearMeter(state) { lastTelemetry = null; showState(state); resetRates(); for (const id of ['times','fraction','painted']) $(id).textContent = '—'; }
 function clearTarget() {
   pause(); stopCamera(); active = stillImage = box = anchor = null; selecting = frozen = false; frameRendered = false;
   refreshFrame=false;
@@ -476,7 +534,7 @@ function clearTarget() {
 function targetTab(web) {
   if ($('webPane').hidden === !web) return;
   clearTarget(); pressed('webTab','cadTab',web); $('webPane').hidden = !web; $('cadPane').hidden = web;
-  notice(web ? 'Start the camera or upload a frame.' : 'Select a cached clip.');
+  notice(web ? 'Start the camera or open a photo.' : 'Choose a clip and press Play selected clip.');
 }
 $('cadTab').onclick = () => targetTab(false); $('webTab').onclick = () => targetTab(true);
 function startDemo() { $('cadTab').click(); $('loadCad').click(); }
@@ -484,6 +542,7 @@ $('quickDemo').onclick = startDemo;
 $('quickCam').onclick = () => { $('webTab').click(); $('startCam').click(); };
 $('quickPhoto').onclick = () => { $('webTab').click(); $('openStill').click(); };
 function showCanvas(w,h) {
+  if (view.hidden || view.width !== w || view.height !== h) screenEl.style.setProperty('--ratio',w/h);
   if (view.width !== w || view.height !== h) { view.width=w; view.height=h; }
   view.hidden = false; $('empty').hidden = true;
 }
@@ -535,11 +594,11 @@ function updateMeter(t, advance=true) {
   $('times').textContent=[t.track_ms,t.occlusion_ms,t.composite_ms].map(v=>Number.isFinite(v) ? v.toFixed(1) : '—').join(' / ');
   $('fraction').textContent=Number.isFinite(t.occluded_fraction) ? (100*t.occluded_fraction).toFixed(1)+'%' : '—';
   $('painted').textContent=t.painted_pixels?.toLocaleString() ?? '—';
-  $('frameNo').textContent = t.n_frames ? `Frame ${t.frame_index+1} / ${t.n_frames}` : `Camera frame ${t.frame_index}`;
+  $('frameNo').textContent = t.n_frames ? `Frame ${t.frame_index+1} / ${t.n_frames}` : stillImage ? 'Photo' : `Camera frame ${t.frame_index}`;
 }
 $('loadCad').onclick = () => action('Loading 3D target… This may take a few seconds the first time.',async () => {
   clearTarget(); const data = await api('session/cad',{alias:$('clips').value,enable_occlusion:$('occ').checked,compare_split:$('split').checked,async_mode:$('asyncReloc').checked});
-  await display(data,epoch); active = 'cad'; playing = true; notice('Playing cached clip.');
+  await display(data,epoch); active = 'cad'; playing = true; notice('Drag to move the design. Scroll to resize.'); revealPreview();
 });
 function capture() {
   const img = stillImage || video;
@@ -556,19 +615,20 @@ function capture() {
 }
 function paintSelection() {
   showCanvas(source.width,source.height); ctx.drawImage(source,0,0);
-  if (box) { const [x,y,r,b] = box; ctx.fillStyle = '#bbeb9b24'; ctx.fillRect(x,y,r-x,b-y); ctx.strokeStyle = '#bbeb9b'; ctx.lineWidth = 3; ctx.strokeRect(x,y,r-x,b-y); }
+  if (box) { const [x,y,r,b] = box; ctx.fillStyle = '#65e0c124'; ctx.fillRect(x,y,r-x,b-y); ctx.strokeStyle = '#65e0c1'; ctx.lineWidth = 3; ctx.strokeRect(x,y,r-x,b-y); }
 }
 function beginSelection() {
   capture(); epoch++; frameRendered=false;
   playing=refreshFrame=false; clearMeter();
   selecting=true; frozen=!!stillImage; box=anchor=null; active=null;
   view.classList.add('selecting'); $('frameNo').textContent='Target selection';
-  $('boxInfo').textContent='Minimum 32 × 32 px'; paintSelection(); sync(); notice('Choose a textured part of the object. The frame freezes as you draw.');
+  $('boxInfo').textContent='Minimum 32 × 32 px'; paintSelection(); sync(); notice('Choose Flat or Cylinder and check the object width before locking.'); revealPreview();
 }
 async function openCamera(constraints) {
   clearTarget();
   if (!navigator.mediaDevices?.getUserMedia) throw Error('Camera access requires localhost or HTTPS. You can upload a frame instead.');
-  stream = await navigator.mediaDevices.getUserMedia({video:{width:{ideal:960},height:{ideal:540},frameRate:{ideal:60},...constraints},audio:false});
+  try { stream = await navigator.mediaDevices.getUserMedia({video:{width:{ideal:960},height:{ideal:540},frameRate:{ideal:60},...constraints},audio:false}); }
+  catch (e) { throw Error(e.name==='NotAllowedError' ? 'Camera access blocked. Allow camera access in your browser or open a photo.' : `Could not start the camera. Try opening a photo. ${e.message}`); }
   otherOcc=$('occ').checked; $('occ').checked=true;
   try { video.srcObject=stream; watchCamera(); await video.play(); beginSelection(); } catch (e) { clearTarget(); throw e; }
 }
@@ -582,7 +642,7 @@ $('switchCam').onclick = () => action('Switching camera…',async () => {
   const nextId = cameras[(i+1) % cameras.length]?.deviceId;
   const nextFacing = (current.facingMode || facingMode) === 'environment' ? 'user' : 'environment';
   try { await openCamera(nextId ? {deviceId:{exact:nextId}} : {facingMode:{exact:nextFacing}}); facingMode=nextFacing; }
-  catch (e) { notice(`Could not switch camera: ${e.message}. Use Start Webcam to reconnect.`,true); }
+  catch { notice('Could not switch cameras. Use Start camera to reconnect.',true); }
 });
 $('openStill').onclick = () => $('still').click();
 $('still').onchange = e => { const file = e.target.files[0]; e.target.value=''; if (file) action('Opening frame…',async () => {
@@ -644,7 +704,7 @@ $('quickLock').onclick = $('lock').onclick = () => action('Building instant targ
     timestamp_s:stream?capturedAt/1000:undefined,enable_occlusion:$('occ').checked,compare_split:$('split').checked});
   if (stream && video.paused) await video.play();
   selecting=false; view.classList.remove('selecting'); frameId=0;
-  active='instant'; await display(data,epoch); playing=!!stream; notice(playing ? 'Tracking camera frames.' : 'Tracking the uploaded frame.');
+  active='instant'; await display(data,epoch); playing=!!stream; notice('Drag the design to move it, or use Adjust placement.'); revealPreview();
 });
 $('play').onclick = () => { if (!active) { startDemo(); return; } if (playing) { pause(true); if(native)refreshFrame=true; } else { if(stream)void video.play(); playing=true; if(!native && cameraStalled())expirePose(); lastDisplay=0; displayIntervals.length=0; sync(); } notice(playing ? 'Playing.' : 'Paused.'); };
 $('occ').onchange=$('split').onchange=()=>{if(active==='instant'){epoch++; frameRendered=false; refreshFrame=true;} sync();};
@@ -748,7 +808,8 @@ action('Connecting to studio…',async () => {
   if (placementDue===null) { for (const input of placementInputs) input.value=data.placement[input.id]; showPlacement(); }
   for (const c of data.clips) $('clips').add(new Option(`${c.name} · ${c.n_frames} frames`,c.alias));
   if (!data.clips.length) { $('clips').add(new Option('No cached targets','')); $('clips').disabled=true; $('startHint').textContent='No demo clips are cached. Use your webcam or choose a photo.'; }
-  notice(data.clips.length ? 'Ready. Choose a target to preview your design.' : 'No cached CAD clips. Use Live Webcam or upload a frame.');
+  if (!data.clips.length) { $('quickDemo').hidden=true; targetTab(true); }
+  notice(data.clips.length ? 'Your design is ready. You can change it while the demo plays.' : 'Use the camera or open a photo to get started.');
 }); requestAnimationFrame(tick);
 </script>
 </body>
