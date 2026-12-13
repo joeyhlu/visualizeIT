@@ -705,9 +705,21 @@ class LiveARSession:
                 # processing latency cannot extend its validity.
                 self._last_occlusion_s = self._last_timestamp_s
                 self._first_timed_loss_s = None
+                if foreground_mask is not None and foreground_mask.any():
+                    # Keep current measurements out of estimator history. Both
+                    # overhang guards and later repaints need the same evidence.
+                    hard = estimated.occluder_mask | foreground_mask
+                    alpha = estimated.visibility_alpha.copy()
+                    alpha[foreground_mask] = 0.
+                    cad = estimated.cad_mask
+                    # Nonuniform expansion can shrink native coverage. Report
+                    # the conservative maximum so supplied evidence cannot
+                    # lift an automatic work-scale veto on model overhang.
+                    native_fraction = np.count_nonzero(hard & cad) / np.count_nonzero(cad)
+                    fraction = max(estimated.occluded_fraction, native_fraction)
+                    estimated = replace(estimated, occluder_mask=hard, visibility_alpha=alpha,
+                                        occluded_fraction=fraction, visible_fraction=1. - fraction)
                 visibility = estimated.overlay_visibility(raised=self.allow_model_overhang)
-                if foreground_mask is not None:
-                    visibility[foreground_mask] = 0.
             occluded_fraction = float(estimated.occluded_fraction)
         if not rejected and not renderable and self._occlusion_gap_frames is not None:
             self._occlusion_gap_frames += 1

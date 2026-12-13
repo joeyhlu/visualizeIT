@@ -518,6 +518,113 @@ class LivePipelineTests(unittest.TestCase):
             repaint = frame.occlusion_result.overlay_visibility(raised=session.allow_model_overhang)
             np.testing.assert_array_equal(repaint, live)
 
+    def _supplied_session(self):
+        rgb = np.zeros((64, 80, 3), np.uint8)
+        cad = np.zeros(rgb.shape[:2], bool)
+        cad[12:52, 20:60] = True
+        automatic = np.zeros_like(cad)
+        automatic[22:42, 30:38] = True
+        alpha = cad.astype(np.float32)
+        alpha[30, 44] = .45
+        estimate = OcclusionResult(alpha, automatic, cad, .9, .1, False, 0.,
+                                   contact_margin_px=4)
+        overlay, occluder, comp = mock.Mock(), mock.Mock(), mock.Mock()
+        overlay.step.return_value = mock.Mock(render_pose=np.eye(4), alpha=1., measured_pose=None)
+        occluder.estimate.return_value = estimate
+        comp.composite.return_value = (rgb, 0)
+        session = LiveARSession(
+            verts=np.eye(3), uvs=[], faces=[[0, 1, 2]], texture_rgb=[], tracker=mock.Mock(),
+            relocalizer=None, fast_tracker=None, overlay=overlay, scorer=None, occluder=occluder,
+            compositor=comp, model_points=[], fps_hint=30, async_mode=False,
+            enable_occlusion=True, asset_mounts=(SurfaceMount(np.zeros(3), *np.eye(3)),),
+            asset=mock.Mock(mode="model_3d"),
+        )
+        self.addCleanup(session.close)
+        return session, rgb, estimate
+
+    def test_supplied_mask_retained_union_and_reuse(self):
+        session, rgb, estimate = self._supplied_session()
+        mask = np.zeros_like(estimate.cad_mask)
+        mask[22:42, 34:42] = True  # half overlaps automatic foreground
+        mask[:, 72:] = True  # exterior evidence must not count toward CAD coverage
+        expected = estimate.occluder_mask | mask
+        original = estimate.overlay_visibility(raised=True)
+        mask.flags.writeable = False
+        frame = session.step(rgb, np.eye(3), 0, foreground_mask=mask)
+        live = session.compositor.composite.call_args.kwargs["visibility_alpha"]
+        self.assertFalse(live[expected].any())
+        self.assertEqual(live[30, 44], original[30, 44])
+        mask.flags.writeable = True
+        mask.fill(False)
+        result = frame.occlusion_result
+        np.testing.assert_array_equal(result.overlay_visibility(raised=True), live)
+        np.testing.assert_array_equal(result.occluder_mask, expected)
+        self.assertFalse(result.overlay_visibility(raised=False)[expected].any())
+        self.assertAlmostEqual(frame.occluded_fraction, .15)
+        self.assertAlmostEqual(result.occluded_fraction, .15)
+        self.assertAlmostEqual(result.visible_fraction, .85)
+        for i, supplied in enumerate((None, mask), 1):
+            later = session.step(rgb, np.eye(3), i, foreground_mask=supplied)
+            self.assertIs(later.occlusion_result, estimate)
+            self.assertEqual(later.occluded_fraction, .1)
+            np.testing.assert_array_equal(estimate.overlay_visibility(raised=True), original)
+        mask.fill(True)
+        self.assertIsNone(session.step(rgb, np.eye(3), 3, enable_occlusion=False,
+                                       foreground_mask=mask).occlusion_result)
+
+    def test_supplied_mask_rim_contact(self):
+        session, rgb, estimate = self._supplied_session()
+        mask = np.zeros_like(estimate.cad_mask)
+        mask[30, 59] = True
+        frame = session.step(rgb, np.eye(3), 0, foreground_mask=mask)
+        live = session.compositor.composite.call_args.kwargs["visibility_alpha"]
+        self.assertEqual(live[30, 62], 0.)
+        self.assertEqual(live[30, 64], 1.)
+        self.assertEqual(live[30, 58], 1.)
+        np.testing.assert_array_equal(frame.occlusion_result.overlay_visibility(raised=True), live)
+
+    def test_supplied_mask_preserves_work_scale_overhang_veto(self):
+        session, _, _ = self._supplied_session()
+        rgb = np.zeros((161, 161, 3), np.uint8)
+        cad = np.zeros(rgb.shape[:2], bool)
+        cad[72:89, 72:89] = True
+        work = np.zeros((8, 8), bool)
+        work[:, 3:5] = True
+        # Nonuniform expansion: the extra native column is clear, so
+        # 16/64 at working scale becomes only 68/289 at camera scale.
+        widths = [3, 2, 2, 2, 2, 2, 2, 2]
+        hard = np.zeros_like(cad)
+        hard[72:89, 72:89] = work.repeat(widths, axis=0).repeat(widths, axis=1)
+        alpha = (cad & ~hard).astype(np.float32)
+        self.assertGreater(alpha[cad].mean(), .75)
+        estimate = OcclusionResult(alpha, hard, cad, 1. - work.mean(), work.mean(), False, 0.)
+        session.occluder.estimate.return_value = estimate
+        session.step(rgb, np.eye(3), 0)
+        before = session.compositor.composite.call_args.kwargs["visibility_alpha"].copy()
+        self.assertFalse(before[~cad].any())
+        supplied = hard.copy()  # complete overlap plus a remote exterior pixel
+        supplied[5, 5] = True
+        frame = session.step(rgb, np.eye(3), 1, foreground_mask=supplied)
+        live = session.compositor.composite.call_args.kwargs["visibility_alpha"]
+        self.assertFalse((live > before).any())
+        result = frame.occlusion_result
+        np.testing.assert_array_equal(result.occluder_mask, supplied)
+        np.testing.assert_array_equal(result.overlay_visibility(raised=True), live)
+        self.assertEqual(frame.occluded_fraction, .25)
+        self.assertEqual(result.occluded_fraction, .25)
+        self.assertEqual(result.visible_fraction, .75)
+
+    def test_supplied_mask_heavy_cover(self):
+        session, rgb, estimate = self._supplied_session()
+        mask = estimate.cad_mask.copy()
+        mask[:, 52:] = False
+        frame = session.step(rgb, np.eye(3), 0, foreground_mask=mask)
+        live = session.compositor.composite.call_args.kwargs["visibility_alpha"]
+        self.assertFalse(live[~estimate.cad_mask].any())
+        self.assertEqual(live[30, 55], 1.)
+        self.assertAlmostEqual(frame.occluded_fraction, .8)
+        np.testing.assert_array_equal(frame.occlusion_result.overlay_visibility(raised=True), live)
+
     def test_model_lighting_routing(self):
         self._check_lighting_routing(GpuModelOverlayCompositor)
 
@@ -622,19 +729,29 @@ class LivePipelineTests(unittest.TestCase):
             np.testing.assert_array_equal(tracker.update.call_args.kwargs["exclude_mask"], current)
             self.assertTrue(session.step(rgb, K, 1).composited_rgb[80, 108].any())
             self.assertNotIn("exclude_mask", tracker.update.call_args.kwargs)
+            current[:, 54:57] = True
+            current[78:83, 99] = True
+            split = session.step(rgb, K, 2, foreground_mask=current, compare_split=True)
+            self.assertTrue(split.composited_rgb[80, 55].any())
+            self.assertFalse(split.composited_rgb[80, 108].any())
+            self.assertFalse(split.composited_rgb[80, 103].any())  # guarded, not supplied
+            self.assertTrue(split.composited_rgb[55, 103].any())
+            self.assertFalse(split.occlusion_result.overlay_visibility(raised=True)[current].any())
             estimate.pose_suspect = True
-            self.assertEqual(session.step(rgb, K, 2).painted_pixels, 0)
+            invalid = session.step(rgb, K, 3, foreground_mask=current)
+            self.assertEqual(invalid.painted_pixels, 0)
+            self.assertIs(invalid.occlusion_result, estimate)
             estimate.pose_suspect = False
             estimate.reason = "silhouette_too_small"
-            self.assertEqual(session.step(rgb, K, 3).painted_pixels, 0)
+            self.assertEqual(session.step(rgb, K, 4).painted_pixels, 0)
             estimate.reason = None
             session.set_placement(PlacementConfig(offset_u_m=.2))
-            self.assertEqual(session.step(rgb, K, 4, enable_occlusion=False).painted_pixels, 0)
+            self.assertEqual(session.step(rgb, K, 5, enable_occlusion=False).painted_pixels, 0)
             session.set_placement(PlacementConfig(offset_u_m=.08))
             for opacity in (255, 128, 0):
                 art[..., 3] = opacity
                 session.set_asset(GeneratedAsset("decal_2d", "image", None, art, size_m=.12))
-                out = session.step(rgb, K, 5, enable_occlusion=False).composited_rgb
+                out = session.step(rgb, K, 6, enable_occlusion=False).composited_rgb
                 self.assertFalse(out[~coverage].any())
                 if opacity == 255:
                     opaque = out[80, 65].astype(float)
