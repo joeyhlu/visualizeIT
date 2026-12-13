@@ -117,6 +117,48 @@ def _unmasked_pixels(pixels: np.ndarray, exclude_mask: np.ndarray) -> np.ndarray
     return keep
 
 
+def _visible_support(gray, pixels, exclude_mask):
+    """Require local current-image contrast, not just an allowed window center.
+
+    LK and descriptor windows can straddle an exclusion. Compare only visible
+    samples around the visible center, so the mask boundary itself cannot add
+    contrast. A narrow exposed strip can still supply texture along its length.
+    """
+    x, y = np.rint(pixels).astype(np.intp).T
+    h, w = gray.shape
+    keep = (0 <= x) & (x < w) & (0 <= y) & (y < h)
+    keep[keep] = exclude_mask[y[keep], x[keep]] == 0
+    if not keep.any():
+        return keep
+    # Match the base LK window. Only gather queried patches, even for a
+    # scattered global search; never build full-frame contrast maps.
+    radius = 10
+    size = 2 * radius + 1
+    ids = np.flatnonzero(keep)
+    x, y = x[ids], y[ids]
+    left, top = max(0, x.min()-radius), max(0, y.min()-radius)
+    right, bottom = min(w, x.max()+radius+1), min(h, y.max()+radius+1)
+    roi = exclude_mask[top:bottom, left:right]
+    if not roi.any():
+        return keep
+    # Dilation selects windows for inspection; it never rejects a center.
+    mask = roi.view(np.uint8) if roi.dtype in (np.bool_, np.uint8) else (roi != 0).view(np.uint8)
+    near = cv2.dilate(mask, np.ones((size, size), np.uint8))[y-top, x-left] != 0
+    if not near.any():
+        return keep
+    # Repeating edge pixels leaves extrema unchanged, including on images
+    # smaller than one window. Every window includes its visible center.
+    offsets = np.arange(-radius, radius + 1)
+    rows = np.clip(y[near, None] + offsets, 0, h-1)[:, :, None]
+    cols = np.clip(x[near, None] + offsets, 0, w-1)[:, None, :]
+    hidden = exclude_mask[rows, cols]
+    values = gray[rows, cols]
+    high = np.where(hidden, 0, values).max(axis=(1, 2))
+    low = np.where(hidden, 255, values).min(axis=(1, 2))
+    keep[ids[near]] = high - low >= 8
+    return keep
+
+
 class PredictiveRigidTracker(FastRigidTracker):
     """Motion-predicted rigid tracker with resolution-scaled gates, flow-first
     fusion, and bounded private temporal grace retention.
@@ -162,6 +204,7 @@ class PredictiveRigidTracker(FastRigidTracker):
         self._verified_frame_id: int | None = None
         self._verified_timestamp_s: float | None = None
         self._elapsed_since_verified_s = 0.
+        self._mixed_velocity_floor_s = 0.
         self._global_orb = cv2.ORB_create(nfeatures=min(3000, self.feature_limit * 2), nlevels=self.feature_levels)
         if initial_pose is not None:
             if isinstance(initial_pose, tuple):
@@ -183,6 +226,7 @@ class PredictiveRigidTracker(FastRigidTracker):
         self._verified_frame_id = None
         self._verified_timestamp_s = None
         self._elapsed_since_verified_s = 0.
+        self._mixed_velocity_floor_s = 0.
 
     def seed_external_pose(
         self, gray: np.ndarray, pixels: np.ndarray, points: np.ndarray,
@@ -230,7 +274,7 @@ class PredictiveRigidTracker(FastRigidTracker):
         if exclude_mask is not None:
             # Check returned centers in full-resolution coordinates too, independent of octave rounding.
             centers = np.asarray([kp.pt for kp in features]) + [x0, y0]
-            keep = np.flatnonzero(_unmasked_pixels(centers, exclude_mask))
+            keep = np.flatnonzero(_visible_support(gray, centers, exclude_mask))
             if len(keep) < 2:
                 return np.empty((0, 2)), np.empty((0, 3))
             features = [features[i] for i in keep]
@@ -298,17 +342,24 @@ class PredictiveRigidTracker(FastRigidTracker):
 
         frame_gap = 1 if self._last_frame_id is None else frame_number - self._last_frame_id
         dt = frame_gap / self.fps_hint
+        exhausted_interval = False
         if timestamp_s is not None and self._last_timestamp_s is not None:
             dt = timestamp_s - self._last_timestamp_s
             if self._last_timestamp_frame_id is not None:
                 # Nominal time for intervening untimed frames was already spent.
-                dt -= (self._last_frame_id - self._last_timestamp_frame_id) / self.fps_hint
+                spent = (self._last_frame_id - self._last_timestamp_frame_id) / self.fps_hint
+                dt -= spent
+                # A dropout didn't move the verified pose's time origin. Only
+                # re-anchor if the untimed observation itself was verified.
+                if spent > 0 and self._verified_frame_id == self._last_frame_id:
+                    exhausted_interval = dt < 1e-4
+                    self._mixed_velocity_floor_s = 1.0 / self.fps_hint
             dt = max(dt, 1e-4)
+        # Untimed steps add nominal time to any measured capture gaps. Only
+        # two capture timestamps can replace that accumulated interval.
         gap_dt = self._elapsed_since_verified_s + dt
         if timestamp_s is not None and self._verified_timestamp_s is not None:
             gap_dt = timestamp_s - self._verified_timestamp_s
-        elif timestamp_s is None and self._verified_frame_id is not None:
-            gap_dt = (frame_number - self._verified_frame_id) / self.fps_hint
         if gap_dt > (self.max_grace_frames + 1) / self.fps_hint + 1e-9:
             self.reset_temporal()
         self._last_frame_id = frame_number
@@ -351,7 +402,7 @@ class PredictiveRigidTracker(FastRigidTracker):
                     gray, initial_pixels=initial_pixels, fb_threshold=fb_thr, max_level=max_level,
                 )
                 if exclude_mask is not None:
-                    keep = _unmasked_pixels(pixels, exclude_mask)
+                    keep = _visible_support(gray, pixels, exclude_mask)
                     return pixels[keep], points[keep]
                 return pixels, points
 
@@ -520,7 +571,13 @@ class PredictiveRigidTracker(FastRigidTracker):
             self._last_inliers = int(result.statistics.get('inliers', len(ret_pt)))
             self.search_failures = 0
             self.search_pixels = ret_px.copy()
-            self.motion.update(result.rotation, result.translation, dt=gap_dt)
+            if exhausted_interval:
+                self.motion.reset()
+            # A miss carries the derivative floor to the next verified pose,
+            # without stretching the elapsed time used by predict or expiry.
+            velocity_dt = max(gap_dt, self._mixed_velocity_floor_s)
+            self._mixed_velocity_floor_s = 0.
+            self.motion.update(result.rotation, result.translation, dt=velocity_dt)
             self._verified_frame_id = frame_number
             self._verified_timestamp_s = timestamp_s
             self._elapsed_since_verified_s = 0.

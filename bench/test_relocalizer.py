@@ -30,6 +30,278 @@ from .vision import cv2
 
 
 class RelocalizerTests(unittest.TestCase):
+    def test_masked_window_texture_alone_cannot_measure_box(self):
+        K = np.array([[540., 0., 240.], [0., 540., 180.], [0., 0., 1.]])
+        verts, faces = box_mesh()
+        pose = rigid(rot_y(32.) @ rot_x(18.), [0., 0., .4])
+        ref, _, obj = render_box(verts, faces, K, pose, 480, 360)
+        ref[~obj] = 128
+        bank = MultiViewRelocalizer.from_posed_images([ref], [pose], [K], verts, faces, masks=[obj])
+        x = np.arange(obj.shape[1])
+        for primed, shift in ((False, 48), (True, 7)):
+            mask = np.roll(obj & ((x - 130) % 8 < 5), shift, axis=1)
+            for visible in (False, True):
+                image = np.roll(ref, shift, axis=1)
+                if not visible:
+                    image[~mask] = 128
+                    # Unrelated visible contrast far from the matched object.
+                    image[:40, :40] = np.random.default_rng(17).integers(
+                        256, size=image[:40, :40].shape, dtype=np.uint8)
+                with self.subTest(primed=primed, visible=visible), HybridRelocalizingTracker(
+                        PredictiveRigidTracker([], [], verts), bank, verts, faces) as tracker:
+                    if primed:
+                        for fid in (0, 1):
+                            self.assertEqual(tracker.update(ref, K, fid).state, 'tracking')
+                    result = tracker.update(image, K, 2, exclude_mask=mask)
+                    self.assertEqual(result.state, 'tracking' if visible else 'lost')
+                    if visible:
+                        uv = K @ result.translation
+                        self.assertAlmostEqual(uv[0] / uv[2], 240 + shift, delta=2.)
+                    else:
+                        self.assertIsNone(result.translation)
+
+    def test_shortlist_and_matching_share_supported_global_and_prior_queries(self):
+        gray = np.full((240, 400), 128, np.uint8)
+        mask = np.zeros_like(gray, bool)
+        mask[:, 200] = True
+        gray[mask] = 0  # This edge is not visible evidence at x=201.
+        gray[::2, 189] = 255  # Visible contrast at x=194 but not x=201.
+        K = np.array([[400., 0., 201.], [0., 400., 120.], [0., 0., 1.]])
+        model = np.array([[-.04, -.04, 0.], [.04, .04, 0.]])
+        prior = np.eye(3), np.array([0., 0., .4])
+        px = np.column_stack((np.tile([201., 194., 240.], 16), np.arange(48) + 90.))
+        desc = np.eye(48, 128, dtype=np.float32)
+        views = [ReferenceView(str(i), np.zeros((48, 3)), desc, np.array([0., 0., -1.]))
+                 for i in range(16)]
+        reloc = MultiViewRelocalizer(views, model)
+
+        def extract(image, **kwargs):
+            origin = (0, 0) if image.shape == gray.shape else (129, 48)
+            return px - origin, desc.copy()
+
+        with patch('bench.relocalizer.extract_rootsift', side_effect=extract), \
+                patch.object(reloc, '_shortlist', wraps=reloc._shortlist) as shortlist, \
+                patch.object(reloc, '_match_view', return_value=(np.empty((0, 2)), np.empty((0, 3)))) as match:
+            reloc.relocalize(gray, K, prior_pose=prior, recent_loss=True, exclude_mask=mask)
+        # Remote flat centers at x=240 must survive, just as without a mask.
+        keep = px[:, 0] != 201
+        self.assertEqual(shortlist.call_count, 2)
+        for call in shortlist.call_args_list:
+            np.testing.assert_array_equal(call.args[0], desc[keep])
+        self.assertGreater(match.call_count, 16)
+        for call in match.call_args_list:
+            np.testing.assert_array_equal(call.args[0], px[keep])
+            np.testing.assert_array_equal(call.args[1], desc[keep])
+
+    def test_global_and_prior_queries_filter_native_rounded_centers_before_matching(self):
+        gray = np.zeros((240, 400), np.uint8)
+        gray[::2, 202] = 255
+        K = np.array([[400., 0., 201.], [0., 400., 120.], [0., 0., 1.]])
+        mask = np.zeros_like(gray)
+        mask[:, 200] = 255
+        model = np.array([[-.04, -.04, 0.], [.04, .04, 0.]])
+        desc = np.zeros((32, 128), np.float32)
+        desc[:, 0] = np.arange(32)
+        views = [ReferenceView(str(i), np.zeros((32, 3)), desc, np.array([0., 0., -1.]))
+                 for i in range(16)]
+        reloc = MultiViewRelocalizer(views, model, use_shortlist=False)
+        prior = np.eye(3), np.array([0., 0., .4])
+        px = np.column_stack((np.tile([200.5, 201.25], 16), np.arange(32) + 100.))
+
+        def extract(image, mask=None, **kwargs):
+            # Deliberately return excluded features as well, including a tie
+            # whose rounding changes under the crop's odd horizontal offset.
+            origin = np.array([0, 0]) if image.shape == gray.shape else np.array([129, 48])
+            np.testing.assert_array_equal(mask, np.broadcast_to(
+                np.arange(image.shape[1]) + origin[0] != 200, image.shape))
+            return px - origin, desc.copy()
+
+        for recent in (False, True):
+            with self.subTest(recent=recent), patch('bench.relocalizer.extract_rootsift', side_effect=extract) as query, \
+                    patch.object(reloc, '_match_view', return_value=(np.empty((0, 2)), np.empty((0, 3)))) as match:
+                reloc.relocalize(gray, K, prior_pose=prior, recent_loss=recent, exclude_mask=mask)
+                self.assertCountEqual([call.args[0].shape for call in query.call_args_list],
+                                      [gray.shape, (144, 144)])
+                self.assertGreaterEqual(match.call_count, 32)
+                for call in match.call_args_list:
+                    np.testing.assert_array_equal(call.args[0], px[1::2])
+                    np.testing.assert_array_equal(call.args[1], desc[1::2])
+
+    def test_legacy_solver_receives_redacted_copy_without_new_keyword(self):
+        gray = np.full((40, 40), 80, np.uint8)
+        mask = np.zeros_like(gray)
+        mask[:, 20:] = 255
+
+        def solve(image, K, *, prior_pose):
+            np.testing.assert_array_equal(image, np.where(mask, 0, gray))
+            return RelocalizationResult(False, None, None, 0, None, False)
+
+        verts, faces = box_mesh()
+        fast = PredictiveRigidTracker([], [], verts)
+        with HybridRelocalizingTracker(fast, Mock(relocalize=solve), verts, faces) as hybrid:
+            self.assertEqual(hybrid.update(gray, np.eye(3), 1, exclude_mask=mask).state, 'lost')
+        self.assertTrue(np.all(gray == 80))
+
+    def test_hybrid_timestamp_rejection_allows_descriptor_retry_and_reset(self):
+        verts, faces = box_mesh()
+        fast = PredictiveRigidTracker([], [], verts)
+        reloc = Mock()
+        reloc.relocalize.return_value = RelocalizationResult(
+            True, np.eye(3), np.array([0., 0., .4]), 15, .3, False)
+        gray, K = np.zeros((40, 40), np.uint8), np.eye(3)
+        with HybridRelocalizingTracker(fast, reloc, verts, faces) as hybrid, \
+                patch.object(hybrid, '_seed_fast_from_pose', return_value=0) as seed:
+            self.assertEqual(hybrid.update(gray, K, 0, timestamp_s=5.).state, 'tracking')
+            for stamp in (4., 5., math.nan, math.inf, -math.inf):
+                with self.subTest(stamp=stamp):
+                    result = hybrid.update(gray, K, 1, timestamp_s=stamp)
+                    self.assertEqual((result.state, result.reason), ('lost', 'out_of_order_frame'))
+            self.assertEqual((hybrid._last_frame_id, hybrid._step_count), (0, 1))
+            reloc.relocalize.assert_called_once()
+            seed.assert_called_once()
+            self.assertEqual(hybrid.update(gray, K, 1, timestamp_s=5.03).state, 'tracking')
+            hybrid.reset()
+            self.assertEqual(hybrid.update(gray, K, 0, timestamp_s=math.nan).reason, 'out_of_order_frame')
+            self.assertEqual(hybrid.update(gray, K, 0, timestamp_s=1.).state, 'tracking')
+
+    def test_hybrid_timestamp_rejection_leaves_pending_async_work_and_ring_untouched(self):
+        verts, faces = box_mesh()
+        fast = PredictiveRigidTracker([], [], verts)
+        gray, K = np.arange(64, dtype=np.uint8).reshape(8, 8), np.eye(3)
+        with HybridRelocalizingTracker(fast, Mock(), verts, faces, async_mode=True) as hybrid:
+            runner = hybrid._async_runner = Mock()
+            runner.poll.return_value = None
+            runner.submit.side_effect = [True, False, False]
+            self.assertEqual(hybrid.update(gray, K, 0, timestamp_s=5.).state, 'lost')
+            self.assertEqual(hybrid.update(gray, K, 1).state, 'lost')
+            pending = hybrid._async_input
+            runner.reset_mock()
+            for mask in (None, np.zeros((1, 1), bool)):
+                result = hybrid.update(gray, K, 2, timestamp_s=5., exclude_mask=mask)
+                self.assertEqual(result.reason, 'out_of_order_frame')
+            self.assertEqual(runner.mock_calls, [])
+            self.assertIs(hybrid._async_input, pending)
+            self.assertEqual([frame[0] for frame in hybrid._frame_ring], [0, 1])
+            self.assertEqual(list(hybrid._timestamps), [5., None])
+            self.assertEqual(hybrid.update(gray, K, 2, timestamp_s=5.03).state, 'lost')
+            runner.poll.assert_called_once()
+
+    def test_hybrid_async_active_lock_remeasures_after_gap_with_current_mask(self):
+        from .instant_target import InstantSurfaceTarget
+        from .test_instant_target import _texture
+
+        image = _texture(360, 480)
+        shifted = np.roll(image, 3, axis=1)
+        K = np.array([[416., 0., 240.], [0., 416., 180.], [0., 0., 1.]])
+        for excluded in (False, True):
+            with self.subTest(excluded=excluded), InstantSurfaceTarget.from_snapshot(
+                    image, K, (150, 70, 330, 290), shape='cylinder', physical_width_m=.10,
+                    async_mode=True) as target:
+                hybrid = target.hybrid
+                runner = hybrid._async_runner = Mock()
+                runner.poll.return_value = None
+                runner.submit.return_value = True
+                for fid in (0, 1):
+                    self.assertEqual(hybrid.update(image, K, fid, timestamp_s=fid/30).state, 'tracking')
+                iteration = hybrid.fast.iteration
+                mask = np.full(image.shape[:2], excluded, bool)
+                result = hybrid.update(shifted, K, 2, timestamp_s=2., exclude_mask=mask)
+                runner.invalidate.assert_called_once()
+                if excluded:
+                    self.assertEqual(result.state, 'lost')
+                    self.assertIsNone(result.translation)
+                    np.testing.assert_array_equal(runner.submit.call_args.kwargs['exclude_mask'], mask)
+                else:
+                    self.assertEqual(result.state, 'tracking')
+                    self.assertGreater(result.statistics['freshInliers'], 0)
+                    self.assertEqual(result.statistics['flowInliers'], 0)
+                    self.assertEqual(hybrid.fast.iteration, iteration + 1)
+
+    def test_hybrid_async_capture_gap_breaks_bridge_but_not_continuous_delay(self):
+        verts, faces = box_mesh()
+        rng = np.random.default_rng(42)
+        gray = rng.integers(0, 256, (120, 160), dtype=np.uint8)
+        K = np.array([[300., 0., 80.], [0., 300., 60.], [0., 0., 1.]])
+        R, t = np.eye(3), np.array([0., 0., .4])
+        points = rng.uniform(-.045, .045, (80, 3))
+        pixels, _ = PredictiveRigidTracker._project(points, K, (R, t))
+        rel = RelocalizationResult(True, R, t, len(points), .1, False, pixels=pixels, points_3d=points)
+        for gap in (None, 5, 10):
+            fast = PredictiveRigidTracker([], [], verts)
+            with self.subTest(gap=gap), HybridRelocalizingTracker(
+                    fast, Mock(), verts, faces, async_mode=True, async_submit_interval=20) as hybrid:
+                runner = hybrid._async_runner = Mock()
+                runner.submit.return_value = True
+                # A late stale delivery must not consume the replacement query's metadata.
+                ready = {10: (0, rel)}
+                if gap is not None:
+                    ready[gap + 10] = (gap, rel)
+                runner.poll.side_effect = lambda *, current_frame_id, **kw: ready.get(current_frame_id)
+                for fid in range(max(ready) + 1):
+                    stamp = fid / 30 + (2. if gap is not None and fid >= gap else 0.)
+                    result = hybrid.update(gray, K, fid, timestamp_s=stamp)
+                    if fid < max(ready):
+                        self.assertEqual(result.state, 'lost')
+                self.assertEqual(result.statistics['asyncCatchupMethod'], 'lk_bridge')
+                self.assertEqual(result.statistics['asyncLagFrames'], 10)
+                self.assertEqual([call.args[0] for call in runner.submit.call_args_list],
+                                 [0] if gap is None else [0, gap])
+
+    def test_hybrid_async_untimed_source_keeps_previous_capture_clock(self):
+        verts, faces = box_mesh()
+        gray = np.arange(64, dtype=np.uint8).reshape(8, 8)
+        K = np.eye(3)
+        rel = RelocalizationResult(True, K, np.array([0., 0., .4]), 20, .1, False)
+        for elapsed, stalled in ((2/30, False), (2., True)):
+            fast = PredictiveRigidTracker([], [], verts)
+            with self.subTest(elapsed=elapsed), HybridRelocalizingTracker(
+                    fast, Mock(), verts, faces, async_mode=True, max_catchup_frames=2) as hybrid, \
+                    patch.object(hybrid, '_arbitrate', return_value=(rel, False)) as vote, \
+                    patch.object(hybrid, '_catch_up', return_value=None):
+                runner = hybrid._async_runner = Mock()
+                runner.submit.return_value = True
+                runner.poll.side_effect = [None, None, (1, rel)]
+                hybrid.update(np.zeros_like(gray), K, 0, timestamp_s=5.)
+                hybrid.update(gray, K, 1)
+                hybrid._twin_tracks.append(Mock())
+                hybrid._challenger = Mock()
+                mask = gray > 50
+                hybrid.update(gray, K, 2, timestamp_s=5. + elapsed, exclude_mask=mask)
+                if stalled:
+                    vote.assert_not_called()
+                    self.assertFalse(hybrid._twin_tracks)
+                    self.assertIsNone(hybrid._challenger)
+                    self.assertEqual(runner.submit.call_args.args[0], 2)
+                    np.testing.assert_array_equal(runner.submit.call_args.kwargs['exclude_mask'], mask)
+                else:
+                    vote.assert_called_once()
+
+    def test_hybrid_async_query_owns_source_exclusion_mask(self):
+        entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+        observed = []
+
+        def solve(gray, K, *, prior_pose, exclude_mask=None):
+            entered.set()
+            release.wait(4.)
+            observed.append(None if exclude_mask is None else exclude_mask.copy())
+            finished.set()
+            return RelocalizationResult(False, None, None, 0, None, False)
+
+        verts, faces = box_mesh()
+        fast = PredictiveRigidTracker([], [], verts)
+        gray = np.tile(np.arange(64, dtype=np.uint8), (64, 1))
+        mask = gray > 31
+        with HybridRelocalizingTracker(fast, Mock(relocalize=solve), verts, faces, async_mode=True) as hybrid:
+            try:
+                hybrid.update(gray, np.eye(3), 1, exclude_mask=mask)
+                self.assertTrue(entered.wait(4.))
+                mask[:] = False
+                hybrid.update(gray, np.eye(3), 2, exclude_mask=mask)
+            finally:
+                release.set()
+            self.assertTrue(finished.wait(4.))
+            np.testing.assert_array_equal(observed[0], gray > 31)
+
     def arbitrate(self, angles_counts, **kwargs):
         # Inject candidates at the PnP boundary; leave real clustering/arbitration in place.
         count = max(30, max(n for _, n in angles_counts))
@@ -44,7 +316,9 @@ class RelocalizerTests(unittest.TestCase):
         with patch('bench.relocalizer.extract_rootsift', return_value=(px, desc)), \
              patch.object(reloc, '_match_view', return_value=(px, pt)), \
              patch.object(reloc, '_solve_hypothesis', side_effect=hyps + [None]):
-            return reloc.relocalize(np.zeros((40, 40), np.uint8), np.eye(3), **kwargs)
+            gray = np.zeros((40, 40), np.uint8)
+            gray[::2, 1] = 255
+            return reloc.relocalize(gray, np.eye(3), **kwargs)
 
     def test_innovation_veto_including_lone_symmetric_flip(self):
         prior = np.eye(3), np.array([0., 0., .4])
@@ -125,6 +399,67 @@ class RelocalizerTests(unittest.TestCase):
             self.assertLess(math.degrees(ang), 4.)
             self.assertLess(np.linalg.norm(result.translation - truth[:3, 3]), .01)
 
+    def test_masked_direct_and_sync_votes_ignore_cached_legacy_appearance(self):
+        rgb = np.zeros((40, 40, 3), np.uint8)
+        mask = np.zeros((40, 40), bool)
+        mask[10:20] = True
+        pair = [(0, 100), (180, 100)]
+
+        class Legacy:
+            def score_pose(self, image, K, R, t):
+                return R[0, 0] * .4 + .5, 0., 0.
+
+        class Aware:
+            def score_pose(self, image, K, R, t, *, exclude_mask=None):
+                np.testing.assert_array_equal(exclude_mask, mask)
+                return .5, 0., 0.
+
+        def direct(scorer, excluded):
+            return self.arbitrate(pair, rgb_image=rgb, appearance_scorer=scorer, exclude_mask=excluded)
+
+        self.assertEqual([h.appearance_score for h in direct(Aware(), mask).hypotheses], [.5, .5])
+        self.assertEqual([h.appearance_score for h in direct(Legacy(), mask).hypotheses], [None, None])
+        for scorer in (Aware(), Legacy()):
+            reloc = Mock()
+            with HybridRelocalizingTracker(Mock(previous_gray=None), reloc, *box_mesh(),
+                                           appearance_scorer=scorer) as hybrid:
+                for fid in range(3):
+                    cached = direct(Legacy(), np.zeros_like(mask))
+                    self.assertGreater(cached.hypotheses[0].appearance_score, .8)
+                    reloc.relocalize.return_value = cached
+                    self.assertEqual(hybrid.update(rgb, np.eye(3), fid, exclude_mask=mask).state, 'lost')
+
+    def test_masked_async_vote_ownership_and_audit_prior(self):
+        seen = []
+
+        class Scorer:
+            def score_pose(self, image, K, R, t, *, exclude_mask=None):
+                seen.append((image[0, 0, 0], np.flatnonzero(exclude_mask).tolist(), threading.get_ident()))
+                return .5, 0., 0.
+
+        tie = self.arbitrate([(0, 100), (180, 100)])
+        runner = Mock()
+        runner.poll.side_effect = [None, None, (0, tie)]
+        runner.submit.side_effect = [True, False, False]
+        verts, faces = box_mesh()
+        with HybridRelocalizingTracker(PredictiveRigidTracker([], [], verts), Mock(), verts, faces,
+                                       appearance_scorer=Scorer(), async_mode=True) as hybrid:
+            hybrid._async_runner = runner
+            rgb = np.random.default_rng(2).integers(0, 256, (40, 40, 3), dtype=np.uint8)
+            mask = np.zeros((40, 40), bool)
+            with patch.object(hybrid, '_bridge_pose_lk', side_effect=lambda h, frames: replace(h)):
+                for fid in range(3):
+                    rgb[0, 0] = fid
+                    mask.fill(False)
+                    mask.flat[fid+1] = True
+                    hybrid.update(rgb, np.eye(3), fid, exclude_mask=mask)
+            self.assertEqual(seen, [(i, [i+1], threading.get_ident()) for i in range(3) for _ in range(2)])
+            prior = np.eye(3), np.array([0., 0., .4])
+            for pair in [[(180, 150)], [(180, 150), (0, 100)]]:
+                seen.clear()
+                hybrid._audit(self.arbitrate(pair), prior, rgb, np.eye(3), 2, exclude_mask=mask)
+                self.assertEqual(seen, [(2, [3], threading.get_ident())]*2)
+
     def test_twin_votes_follow_pose_not_rank_and_single_frame_cannot_lock(self):
         rgb = np.zeros((40, 40, 3), np.uint8)
         scorer = Mock()
@@ -149,6 +484,43 @@ class RelocalizerTests(unittest.TestCase):
                 np.testing.assert_allclose(res.rotation, np.eye(3))
                 self.assertEqual(res.statistics['inliers'], 115)
                 self.assertTrue(hybrid._had_symmetry_competitor)
+
+    def test_hybrid_sync_twin_votes_restart_only_after_capture_gap(self):
+        rgb = np.zeros((40, 40, 3), np.uint8)
+        scorer = Mock()
+        scorer.score_pose.side_effect = lambda image, K, R, t: ((.88 if R[0, 0] > 0 else .20), .1, .2)
+        tie = self.arbitrate([(180, 151), (0, 115)], rgb_image=rgb, appearance_scorer=scorer)
+        self.assertTrue(tie.ambiguous)
+        verts, faces = box_mesh()
+        for stamps in ((0., .033, .066), (0., .25, .50), (0., .033, 2., 2.033, 2.066),
+                       (0., None, 2., 2.033, 2.066)):
+            reloc = Mock()
+            reloc.relocalize.return_value = tie
+            fast = PredictiveRigidTracker([], [], verts)
+            with self.subTest(stamps=stamps), HybridRelocalizingTracker(
+                    fast, reloc, verts, faces, appearance_scorer=scorer) as hybrid:
+                for fid, stamp in enumerate(stamps):
+                    result = hybrid.update(rgb, np.eye(3), fid, timestamp_s=stamp)
+                    self.assertEqual(result.state, 'tracking' if fid == len(stamps)-1 else 'lost')
+
+    def test_hybrid_sync_gap_expires_untimed_prior_but_preserves_short_prior(self):
+        verts, faces = box_mesh()
+        gray = np.zeros((40, 40), np.uint8)
+        found = RelocalizationResult(True, np.eye(3), np.array([0., 0., .4]), 23, .3, False)
+        lost = RelocalizationResult(False, None, None, 0, None, False)
+        for middle, end, fresh in ((None, 2., False), (.033, 2., False), (None, .066, True),
+                                   (.033, .33, True), (.033, .45, False)):
+            reloc = Mock()
+            reloc.relocalize.side_effect = [lost, found, lost]
+            fast = PredictiveRigidTracker([], [], verts)
+            with self.subTest(middle=middle, end=end), HybridRelocalizingTracker(
+                    fast, reloc, verts, faces) as hybrid:
+                for fid, stamp in enumerate((0., middle, end)):
+                    hybrid.update(gray, np.eye(3), fid, timestamp_s=stamp)
+                prior = reloc.relocalize.call_args.kwargs['prior_pose']
+                self.assertEqual(prior is not None, fresh)
+                if not fresh:
+                    self.assertEqual(hybrid._lock_support, 0)
 
     def test_shortlist_fresh_prior_and_failure_only_full_scan(self):
         rng = np.random.default_rng(42)
@@ -415,6 +787,37 @@ class RelocalizerTests(unittest.TestCase):
                         self.assertEqual(result.statistics['asyncCatchupHops'], len(expected))
                         self.assertEqual(result.statistics['asyncCatchupStride'], stride)
 
+    def test_async_replay_stride_visits_only_nonempty_intermediate_masks(self):
+        verts, faces = box_mesh()
+        gray = np.arange(64, dtype=np.uint8).reshape(8, 8)
+        R, t = np.eye(3), np.array([0., 0., .4])
+        rel = RelocalizationResult(True, R, t, 20, .5, False)
+        for covered, expected in ((0, [2, 4]), (1, [1, 2, 4]), (8, [1, 1])):
+            fast = PredictiveRigidTracker([], [], verts)
+            mask = np.zeros_like(gray, bool)
+            mask[:, :covered] = True
+            calls = []
+
+            def track(replay, gray, K, fid, *, exclude_mask=None):
+                calls.append(fid)
+                if fid == 1:
+                    np.testing.assert_array_equal(exclude_mask, mask)
+                    if exclude_mask.all():
+                        return TrackingResult(fid, 'lost', 'covered', None, None, {})
+                return TrackingResult(fid, 'tracking', None, R, t, {})
+
+            with self.subTest(covered=covered), HybridRelocalizingTracker(
+                    fast, Mock(), verts, faces, async_mode=True) as hybrid, \
+                    patch.object(hybrid, '_seed_fast_from_pose', return_value=20), \
+                    patch.object(PredictiveRigidTracker, 'update', autospec=True, side_effect=track):
+                runner = hybrid._async_runner = Mock()
+                runner.submit.side_effect = lambda fid, *args, **kw: fid == 0
+                runner.poll.side_effect = [None] * 4 + [(0, rel)]
+                for fid in range(5):
+                    result = hybrid.update(gray, R, fid, exclude_mask=mask if fid == 1 else None)
+                self.assertEqual(result.state, 'lost' if covered == 8 else 'tracking')
+                self.assertEqual(calls, expected)
+
     def test_async_replay_retains_and_uses_each_frames_exclusion_mask(self):
         verts, faces = box_mesh()
         fast = PredictiveRigidTracker([], [], verts)
@@ -457,6 +860,9 @@ class RelocalizerTests(unittest.TestCase):
             self.assertEqual(result.statistics['seededSurfaceTracks'], 14)
             self.assertEqual(replay.call_count, 30)
             self.assertEqual(hybrid._replenish_without_anchor, 0)
+            self.assertIsNot(hybrid.fast, fast)
+            self.assertEqual(hybrid.update(gray, np.eye(3), 31, timestamp_s=1.).reason, 'out_of_order_frame')
+            self.assertEqual(replay.call_count, 30)
 
     def test_seed_mask_excludes_concavity(self):
         # L-shaped object facing the camera, with a large uncovered upper-right corner.
@@ -656,6 +1062,7 @@ class RelocalizerTests(unittest.TestCase):
             for frame, stamp, fresh in [(11, 1.1, True), (12, 1.5, False), (26, None, False)]:
                 self.assertEqual(hybrid.update(gray, np.eye(3), frame, timestamp_s=stamp).state, 'lost')
                 self.assertEqual(reloc.relocalize.call_args.kwargs['prior_pose'] is not None, fresh)
+            self.assertEqual(hybrid.update(gray, np.eye(3), 27, timestamp_s=1.4).reason, 'out_of_order_frame')
 
     def test_rootsift_extraction_and_surface_lifting_matches_known_pose(self):
         K = np.array([[500.0, 0.0, 320.0], [0.0, 500.0, 240.0], [0.0, 0.0, 1.0]])

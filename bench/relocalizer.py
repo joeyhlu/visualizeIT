@@ -25,7 +25,7 @@ from typing import Any
 
 import numpy as np
 
-from .fast_tracker import PredictiveRigidTracker, _spatial_grid_subsample, _unmasked_pixels
+from .fast_tracker import PredictiveRigidTracker, _spatial_grid_subsample, _unmasked_pixels, _visible_support
 from .motion_model import _project_so3, make_pose
 from .tracker import RigidTracker, TrackingResult, _support_nonplanarity
 from .vision import cv2
@@ -55,6 +55,25 @@ def extract_rootsift(
     desc = np.sqrt(np.maximum(desc / l1, 0.0)).astype(np.float32)
     pixels = np.asarray([kp.pt for kp in kps], dtype=np.float64).reshape(-1, 2)
     return pixels, desc
+
+
+def _query_rootsift(gray, max_features, exclude_mask, crop=None):
+    """Filter once in native coordinates before shortlisting or matching."""
+    roi = np.s_[:, :]
+    if crop is not None:
+        lo, hi = crop
+        roi = np.s_[lo[1]:hi[1], lo[0]:hi[0]]
+    kwargs = {}
+    if exclude_mask is not None:
+        kwargs['mask'] = exclude_mask[roi] == 0
+    px, desc = extract_rootsift(gray[roi], max_features=max_features, **kwargs)
+    if crop is not None:
+        px = px + lo
+    if exclude_mask is not None:
+        # Crop-local rounding can disagree at half pixels after an odd offset.
+        keep = _visible_support(gray, px, exclude_mask)
+        px, desc = px[keep], desc[keep]
+    return px, desc
 
 
 def _pose_diff(R1: np.ndarray, t1: np.ndarray, R2: np.ndarray, t2: np.ndarray) -> tuple[float, float]:
@@ -201,14 +220,31 @@ class RelocalizationResult:
     inlier_ratio: float = 0.0
 
 
-def _score_candidates(hypotheses, rgb, K, scorer):
+def _appearance_score(rgb, K, pose, scorer, exclude_mask):
     if rgb is None or scorer is None:
-        return
+        return None
+    kwargs = {}
+    if exclude_mask is not None:
+        # A legacy scorer (including one that silently ignores **kwargs)
+        # cannot supply independent evidence on a masked observation.
+        try:
+            param = inspect.signature(scorer.score_pose).parameters.get('exclude_mask')
+        except (TypeError, ValueError):
+            return None
+        if param is None or param.kind not in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY):
+            return None
+        kwargs['exclude_mask'] = exclude_mask
+    score = float(scorer.score_pose(rgb, K, *pose, **kwargs)[0])
+    return score if math.isfinite(score) and score > -1. else None
+
+
+def _score_candidates(hypotheses, rgb, K, scorer, exclude_mask=None):
+    if exclude_mask is not None and not np.any(exclude_mask):
+        exclude_mask = None
     for h in hypotheses:
-        if h.appearance_score is None:
-            score = float(scorer.score_pose(rgb, K, h.rotation, h.translation)[0])
-            if math.isfinite(score) and score > -1.:  # -1 is the empty-render sentinel
-                h.appearance_score = score
+        # Cached scores carry no mask provenance.
+        if exclude_mask is not None or h.appearance_score is None:
+            h.appearance_score = _appearance_score(rgb, K, (h.rotation, h.translation), scorer, exclude_mask)
 
 
 class MultiViewRelocalizer:
@@ -338,7 +374,8 @@ class MultiViewRelocalizer:
         pt = view.points_3d[[m.trainIdx for m in ms]]
         return px, pt
 
-    def _prior_crop_hypotheses(self, gray, K, prior, nearest, reproj_thr, scale, *, check_rivals=False):
+    def _prior_crop_hypotheses(self, gray, K, prior, nearest, reproj_thr, scale, *, check_rivals=False,
+                               exclude_mask=None):
         """Try the recent object's region when strong background corners starved the full-frame query."""
         uv, z = PredictiveRigidTracker._project(self.model, K, prior)
         if np.any(z <= .03) or not np.isfinite(uv).all():
@@ -349,10 +386,9 @@ class MultiViewRelocalizer:
         hi = np.minimum(gray.shape[::-1], np.ceil(uv.max(axis=0) + padding)).astype(int)
         if np.min(hi - lo) < 32 or np.prod(hi - lo) > .6 * gray.size:
             return []
-        px, desc = extract_rootsift(gray[lo[1]:hi[1], lo[0]:hi[0]], max_features=self.max_query_features)
+        px, desc = _query_rootsift(gray, self.max_query_features, exclude_mask, (lo, hi))
         if len(px) < self.min_inliers:
             return []
-        px += lo  # still in native pixel units; K and all PnP thresholds are unchanged
         groups = []
         candidates = list(nearest)
         if check_rivals:
@@ -512,9 +548,15 @@ class MultiViewRelocalizer:
         appearance_scorer: Any | None = None,
         fallback_full_scan: bool | None = None,
         recent_loss: bool = False,
+        exclude_mask: np.ndarray | None = None,
     ) -> RelocalizationResult:
         t0 = time.perf_counter()
         gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+        if exclude_mask is not None:
+            exclude_mask = np.asarray(exclude_mask)
+            if exclude_mask.shape != gray.shape:
+                raise ValueError('exclude_mask must match the image height and width.')
+        mask_kw = {} if exclude_mask is None else {'exclude_mask': exclude_mask}
         K = np.asarray(K, dtype=np.float64).reshape(3, 3)
         h = gray.shape[0]
         scale = max(1.0, h / 720.0)
@@ -531,17 +573,17 @@ class MultiViewRelocalizer:
         local = None
         if recent_loss and prior_pose is not None and len(self.views) >= 16:
             local = self._prior_crop_hypotheses(gray, K, prior_pose, by_direction[:16], reproj_thr, scale,
-                                                check_rivals=True)
+                                                check_rivals=True, **mask_kw)
             if local:
                 result = self._select_hypothesis(local.copy(), t0, scale, prior_pose, max_prior_deg, max_prior_m,
-                                                 rgb_image, K, appearance_scorer)
+                                                 rgb_image, K, appearance_scorer, exclude_mask)
                 if result.success and len(result.hypotheses) == 1:
                     ang, dist = _pose_diff(result.rotation, result.translation, *prior_pose)
                     if (result.inlier_ratio >= .30 and result.median_reproj_px <= 1.5 * scale
                             and ang <= math.radians(min(25., max_prior_deg)) and dist <= min(.075, max_prior_m)):
                         return result
 
-        q_px, q_desc = extract_rootsift(gray, max_features=self.max_query_features)
+        q_px, q_desc = _query_rootsift(gray, self.max_query_features, exclude_mask)
         if len(q_desc) < self.min_inliers:
             return RelocalizationResult(False, None, None, 0, None, False,
                                         elapsed_ms=(time.perf_counter() - t0) * 1000.0,
@@ -588,7 +630,7 @@ class MultiViewRelocalizer:
                 raw_hyps = scan(i for i in range(len(self.views)) if i not in already)
         if (not raw_hyps or local) and prior_pose is not None and len(self.views) >= 16:
             if local is None:
-                local = self._prior_crop_hypotheses(gray, K, prior_pose, by_direction[:16], reproj_thr, scale)
+                local = self._prior_crop_hypotheses(gray, K, prior_pose, by_direction[:16], reproj_thr, scale, **mask_kw)
             raw_hyps.extend(local)
         if not raw_hyps:
             return RelocalizationResult(False, None, None, 0, None, False,
@@ -597,10 +639,10 @@ class MultiViewRelocalizer:
 
         rgb = rgb_image if rgb_image is not None else (image if image.ndim == 3 else None)
         return self._select_hypothesis(raw_hyps, t0, scale, prior_pose, max_prior_deg, max_prior_m,
-                                       rgb, K, appearance_scorer)
+                                       rgb, K, appearance_scorer, exclude_mask)
 
     def _select_hypothesis(self, raw_hyps, t0, scale, prior_pose, max_prior_deg, max_prior_m,
-                           rgb, K, appearance_scorer):
+                           rgb, K, appearance_scorer, exclude_mask=None):
         # Stage 2: deduplicate in SE(3), keeping strongest representative per pose cluster.
         raw_hyps.sort(key=lambda h_i: (-h_i.inliers, h_i.median_reproj_px))
         clusters: list[PoseHypothesis] = []
@@ -643,7 +685,8 @@ class MultiViewRelocalizer:
                     second.inliers >= max(self.min_inliers + 8, int(.60 * chosen.inliers)))
             if twin or second.inliers >= int(.78 * chosen.inliers):
                 _score_candidates(clusters[:2], rgb, K,
-                                  self.appearance_scorer if appearance_scorer is None else appearance_scorer)
+                                  self.appearance_scorer if appearance_scorer is None else appearance_scorer,
+                                  exclude_mask)
                 return reject('ambiguous_symmetry_tie', ambiguous=True)
 
         if prior_pose is None and self._noisy_shallow(chosen, scale):
@@ -705,6 +748,24 @@ def seed_dense_surface_tracks(
     return px[ok], pts3d[ok]
 
 
+def _relocalize_observation(relocalizer, gray, K, prior, exclude_mask, kwargs):
+    solve = relocalizer.relocalize
+    if exclude_mask is not None:
+        params = inspect.signature(solve).parameters
+        if 'exclude_mask' in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            kwargs['exclude_mask'] = exclude_mask
+        else:
+            # Legacy custom solvers have no detector-mask API. Do not pass
+            # excluded texture to them or retry after an internal TypeError.
+            hidden = exclude_mask != 0
+            gray = gray.copy()
+            gray[hidden] = 0
+            if 'rgb_image' in kwargs:
+                kwargs['rgb_image'] = kwargs['rgb_image'].copy()
+                kwargs['rgb_image'][hidden] = 0
+    return solve(gray, K, prior_pose=prior, **kwargs)
+
+
 class AsyncRelocalizerRunner:
     """Background relocalizer with a single-slot mailbox per direction.
 
@@ -719,7 +780,8 @@ class AsyncRelocalizerRunner:
         self.relocalizer = relocalizer
         self._ready = threading.Condition()
         self._generation = 0
-        self._pending: tuple[int, int, float, np.ndarray, np.ndarray, tuple[np.ndarray, np.ndarray] | None, bool] | None = None
+        self._pending: tuple[int, int, float, np.ndarray, np.ndarray, tuple[np.ndarray, np.ndarray] | None,
+                             bool, np.ndarray | None] | None = None
         self._latest_result: tuple[int, int, float, RelocalizationResult] | None = None
         self._stop = False
         self._active = False
@@ -735,10 +797,10 @@ class AsyncRelocalizerRunner:
                 job = self._pending
                 self._pending = None
                 self._active = True
-            generation, fid, submitted, gray, K, prior, recent_loss = job
+            generation, fid, submitted, gray, K, prior, recent_loss, exclude_mask = job
             try:
                 kw = {'recent_loss': True} if recent_loss else {}
-                res = self.relocalizer.relocalize(gray, K, prior_pose=prior, **kw)
+                res = _relocalize_observation(self.relocalizer, gray, K, prior, exclude_mask, kw)
             except Exception as exc:
                 res = RelocalizationResult(False, None, None, 0, None, False,
                                            reason=f'worker_error:{type(exc).__name__}')
@@ -749,7 +811,8 @@ class AsyncRelocalizerRunner:
 
     def submit(self, frame_id: int, gray: np.ndarray, K: np.ndarray,
                prior_pose: tuple[np.ndarray, np.ndarray] | None = None, *,
-               submitted_time_s: float | None = None, only_if_idle: bool = False, recent_loss: bool = False) -> bool:
+               submitted_time_s: float | None = None, only_if_idle: bool = False, recent_loss: bool = False,
+               exclude_mask: np.ndarray | None = None) -> bool:
         with self._ready:
             if self._stop:
                 raise RuntimeError('Relocalizer runner is closed')
@@ -758,7 +821,8 @@ class AsyncRelocalizerRunner:
             submitted = time.monotonic() if submitted_time_s is None else float(submitted_time_s)
             prior = None if prior_pose is None else (prior_pose[0].copy(), prior_pose[1].copy())
             self._pending = (self._generation, int(frame_id), submitted, gray.copy(),
-                             np.asarray(K, dtype=np.float64).copy(), prior, recent_loss)
+                             np.asarray(K, dtype=np.float64).copy(), prior, recent_loss,
+                             None if exclude_mask is None else np.asarray(exclude_mask).copy())
             self._ready.notify()
             return True
 
@@ -888,6 +952,9 @@ class HybridRelocalizingTracker:
         self._last_reloc_iter = -999
         self._last_pose: tuple[np.ndarray, np.ndarray] | None = None
         self._last_frame_id: int | None = None
+        # Stream ordering survives pose expiry, untimed frames and fast tracker swaps.
+        self._last_timestamp_s: float | None = None
+        self._last_timestamp_frame_id: int | None = None
         self._last_pose_step = 0
         self._last_pose_frame_id: int | None = None
         self._last_pose_time_s: float | None = None
@@ -920,11 +987,13 @@ class HybridRelocalizingTracker:
         if self._async_runner is not None:
             self._async_runner.invalidate()
         self.fast.reset_temporal()
+        self.fast.iteration = 0  # Restart periodic descriptor refresh only for a new stream.
         self.fast._last_frame_id = self.fast._last_timestamp_s = self.fast._last_timestamp_frame_id = None
         self._frame_ring.clear()
         self._timestamps.clear()
         self._async_input = self._last_async_blackout = self._last_submit = None
         self._last_frame_id = self._last_pose_frame_id = self._last_pose_time_s = self._last_pose = None
+        self._last_timestamp_s = self._last_timestamp_frame_id = None
         self._step_count = self._last_pose_step = self._lock_support = self._replenish_without_anchor = 0
         self._last_reloc_iter = -999
         self._twin_tracks.clear()
@@ -945,9 +1014,9 @@ class HybridRelocalizingTracker:
     def __exit__(self, *_):
         self.close()
 
-    def _vote_twins(self, rel, frame_id, rgb, K, *, appearance_only=False):
+    def _vote_twins(self, rel, frame_id, rgb, K, *, appearance_only=False, exclude_mask=None):
         hyps = rel.hypotheses[:2]
-        _score_candidates(hyps, rgb, K, self.appearance_scorer)
+        _score_candidates(hyps, rgb, K, self.appearance_scorer, exclude_mask)
         tracks = []
         unmatched = list(self._twin_tracks)
         # Match by pose, never by the changing rank of SIFT support.
@@ -975,7 +1044,7 @@ class HybridRelocalizingTracker:
             track.consecutive_wins = track.consecutive_wins + 1 if i == win and abs(ranks[0]-ranks[1]) > .01 else 0
         return _choose(rel, hyps[win]) if tracks[win].consecutive_wins >= 3 else rel
 
-    def _audit(self, rel, prior, rgb, K, frame_id):
+    def _audit(self, rel, prior, rgb, K, frame_id, *, exclude_mask=None):
         """Compare current-image PnP support, not unrelated historical LK counts."""
         incumbent = challenger = None
         for h in sorted(rel.hypotheses, key=lambda x: -x.inliers):
@@ -988,9 +1057,12 @@ class HybridRelocalizingTracker:
         if challenger is not None and challenger.inliers >= max(24, int(1.35*incumbent_support)):
             better = True
             if self.appearance_scorer is not None and rgb is not None:
-                _score_candidates([challenger] + ([incumbent] if incumbent else []), rgb, K, self.appearance_scorer)
+                if exclude_mask is not None and not np.any(exclude_mask):
+                    exclude_mask = None
+                _score_candidates([challenger] + ([incumbent] if incumbent else []), rgb, K,
+                                  self.appearance_scorer, exclude_mask)
                 score = (incumbent.appearance_score if incumbent else
-                         float(self.appearance_scorer.score_pose(rgb, K, *prior)[0]))
+                         _appearance_score(rgb, K, prior, self.appearance_scorer, exclude_mask))
                 better = (score is not None and score > -1. and challenger.appearance_score is not None
                           and challenger.appearance_score > score)
             if better:
@@ -1006,9 +1078,9 @@ class HybridRelocalizingTracker:
         self._challenger = None
         return None
 
-    def _arbitrate(self, rel, prior, rgb, K, frame_id, *, lost):
+    def _arbitrate(self, rel, prior, rgb, K, frame_id, *, lost, exclude_mask=None):
         if prior is not None:
-            reversal = self._audit(rel, prior, rgb, K, frame_id)
+            reversal = self._audit(rel, prior, rgb, K, frame_id, exclude_mask=exclude_mask)
             if reversal is not None:
                 self._twin_tracks.clear()
                 return reversal, True
@@ -1020,7 +1092,7 @@ class HybridRelocalizingTracker:
             # A conjugate cannot bypass the stricter repeated audit via this path.
             if prior is None or all(a <= math.radians(50.) and d <= .25 for a, d in (
                     _pose_diff(h.rotation, h.translation, *prior) for h in rel.hypotheses[:2])):
-                return self._vote_twins(rel, frame_id, rgb, K), False
+                return self._vote_twins(rel, frame_id, rgb, K, exclude_mask=exclude_mask), False
         self._twin_tracks.clear()
         return rel, False
 
@@ -1132,6 +1204,47 @@ class HybridRelocalizingTracker:
             kw['exclude_mask'] = exclude_mask
         return tracker.update(gray, K, frame_id, **kw)
 
+    def _capture_gap(self, frame_id, timestamp_s):
+        """Detect a gap between observations, not the total age of a worker job."""
+        if self._last_frame_id is None:
+            return False
+        # Legacy trackers may not expose the predictive tracker's clock policy.
+        fps = getattr(self.fast, 'fps_hint', None)
+        grace = getattr(self.fast, 'max_grace_frames', None)
+        if not isinstance(fps, (int, float)) or fps <= 0:
+            fps = 30.
+        if not isinstance(grace, (int, float)):
+            grace = 4
+        budget = (grace + 1) / fps
+        if not self.async_mode:
+            # A direct descriptor query can still use a fresh pose after LK
+            # grace expires. Don't discard votes on ordinary slow captures.
+            budget = max(budget, self.max_prior_age_s)
+        dt = (frame_id - self._last_frame_id) / fps
+        if timestamp_s is not None and self._last_timestamp_s is not None:
+            # Intervening untimed frames already spent nominal time. Keep the
+            # clock even if the last timed frame predates the query or ring.
+            spent = (self._last_frame_id - self._last_timestamp_frame_id) / fps
+            dt = timestamp_s - self._last_timestamp_s - spent
+        return dt > budget + 1e-9
+
+    def _break_continuity(self):
+        if self._async_runner is not None:
+            self._async_runner.invalidate()
+        self._frame_ring.clear()
+        self._timestamps.clear()
+        self._async_input = self._last_submit = None
+        self._last_reloc_iter = self._step_count - self.reloc_cooldown
+        self._twin_tracks.clear()
+        self._challenger = None
+        self._had_symmetry_competitor = False
+        self._last_pose = self._last_pose_frame_id = self._last_pose_time_s = None
+        self._lock_support = self._replenish_without_anchor = 0
+        # An untimed replay seed may not carry the previous capture clock.
+        reset_temporal = getattr(self.fast, 'reset_temporal', None)
+        if reset_temporal is not None:
+            reset_temporal()
+
     def _catchup_frames(self, source_id, frame_id):
         if self._last_async_blackout is not None and source_id <= self._last_async_blackout:
             return []
@@ -1161,7 +1274,7 @@ class HybridRelocalizingTracker:
         keep = (z > .03) & (err <= 3.5 * scale)
         keep &= (px >= 0).all(axis=1) & (px < [gray.shape[1], gray.shape[0]]).all(axis=1)
         if mask is not None:
-            keep[keep] = _unmasked_pixels(px[keep], mask)
+            keep[keep] = _visible_support(gray, px[keep], mask)
         if keep.sum() < max(12, .5 * len(px)) or np.median(err[keep]) > 2.45 * scale:
             return None
         px, pt = px[keep], pt[keep]
@@ -1198,7 +1311,7 @@ class HybridRelocalizingTracker:
             px, pt = RigidTracker.flow(flow, gray[y:bottom, x:right], fb_threshold=1., max_level=3)
             px = px + origin
             if mask is not None:
-                keep = _unmasked_pixels(px, mask)
+                keep = _visible_support(gray, px, mask)
                 px, pt = px[keep], pt[keep]
             if len(pt) < max(12, .32 * n_source):
                 return None
@@ -1269,8 +1382,8 @@ class HybridRelocalizingTracker:
             if any(h is None for h in hypotheses):
                 return None
             current = replace(rel, hypotheses=hypotheses)
-            fid, _, K, _, _ = frames[end]
-            vote = self._vote_twins(current, fid, image, K, appearance_only=True)
+            fid, _, K, mask, _ = frames[end]
+            vote = self._vote_twins(current, fid, image, K, appearance_only=True, exclude_mask=mask)
         if not _accepted(vote):
             return None
         return self._install_bridge(vote, frames, t_catch, rel.elapsed_ms)
@@ -1302,9 +1415,11 @@ class HybridRelocalizingTracker:
         strides = (stride, 1) if not can_bridge and stride > 1 and len(tail) <= 10 else (stride,)
         hops_run = 0
         for used_stride in strides:
-            schedule = tail[used_stride - 1::used_stride]
-            if not schedule or schedule[-1][0] != frame_id:
-                schedule.append(tail[-1])
+            # A stride must not jump over evidence that the object was
+            # occluded. Inspect only masks on otherwise skipped observations.
+            schedule = [frame for hop, frame in enumerate(tail, 1)
+                        if hop % used_stride == 0 or frame[0] == frame_id
+                        or (frame[3] is not None and frame[3].any())]
 
             # Start each attempt from the independently verified source; never change the live lock.
             replay = copy(self.fast)
@@ -1353,28 +1468,37 @@ class HybridRelocalizingTracker:
                timestamp_s: float | None = None, exclude_mask: np.ndarray | None = None) -> TrackingResult:
         if self._closed:
             raise RuntimeError('Hybrid tracker is closed')
-        if self._last_frame_id is not None and frame_id <= self._last_frame_id:
+        if ((self._last_frame_id is not None and frame_id <= self._last_frame_id)
+                or (timestamp_s is not None and (
+                    not math.isfinite(timestamp_s)
+                    or (self._last_timestamp_s is not None and timestamp_s <= self._last_timestamp_s)))):
             return TrackingResult(frame_id, 'lost', 'out_of_order_frame', None, None,
                                   {'poseSource': 'none', 'inliers': 0})
         if exclude_mask is not None:
             exclude_mask = np.asarray(exclude_mask)
             if exclude_mask.shape != rgb.shape[:2]:
                 raise ValueError('exclude_mask must match the image height and width.')
+        # Preserve an active lock's chance to remeasure from current descriptors
+        # even when a gap discards all temporal support before fast.update.
+        try_fast = (
+            self.fast.previous_gray is not None
+            and self.fast.previous_pixels is not None
+            and len(self.fast.previous_pixels) >= 12
+        )
+        if self._capture_gap(frame_id, timestamp_s):
+            self._break_continuity()
         self._last_frame_id = frame_id
+        if timestamp_s is not None:
+            self._last_timestamp_s = timestamp_s
+            self._last_timestamp_frame_id = frame_id
         rgb_image = rgb if rgb.ndim == 3 else None
         gray = rgb if rgb_image is None else cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
         K = np.asarray(K, dtype=np.float64).reshape(3, 3)
         self._step_count += 1
 
-        # 1. If fast tracker has an active track (or is within private grace), try fast path first.
-        has_fast_state = (
-            self.fast.previous_gray is not None
-            and self.fast.previous_pixels is not None
-            and len(self.fast.previous_pixels) >= 12
-        )
         fast_res: TrackingResult | None = None
         tracked = False
-        if has_fast_state:
+        if try_fast:
             fast_res = self._track_frame(self.fast, gray, K, frame_id, timestamp_s, exclude_mask)
             if fast_res.state == "tracking" and fast_res.rotation is not None and fast_res.translation is not None:
                 self._remember_pose(fast_res.rotation, fast_res.translation, frame_id, timestamp_s)
@@ -1399,14 +1523,14 @@ class HybridRelocalizingTracker:
                 self._async_runner = AsyncRelocalizerRunner(self.relocalizer)
             runner = self._async_runner
             ready = runner.poll(current_frame_id=frame_id, max_age_frames=self.async_max_age_frames)
-            if ready is not None:
+            if ready is not None and ready[0] == self._last_submit and self._async_input is not None:
                 source, rel = ready
                 source_rgb, source_prior, previous_rgb = self._async_input
                 self._async_input = None
                 frames = self._catchup_frames(source, frame_id)
                 if frames and (not tracked or source_prior is not None):
                     choice, reversal = self._arbitrate(rel, source_prior, source_rgb, frames[0][2], source,
-                                                       lost=not tracked)
+                                                       lost=not tracked, exclude_mask=frames[0][3])
                     current = None
                     if (not tracked and self._twin_tracks and rel.ambiguous and len(rel.hypotheses) >= 2
                             and self.appearance_scorer is not None and rgb_image is not None and len(frames) > 1):
@@ -1426,6 +1550,8 @@ class HybridRelocalizingTracker:
             quick = (not tracked and prior is not None and isinstance(self.relocalizer, MultiViewRelocalizer)
                      and len(self.relocalizer.views) >= 16)
             submit_kw = {'recent_loss': True} if quick else {}
+            if exclude_mask is not None:
+                submit_kw['exclude_mask'] = exclude_mask
             if check and interval_ok and not is_blackout and runner.submit(frame_id, gray, K, prior, only_if_idle=True, **submit_kw):
                 self._async_input = (rgb_image.copy() if self.appearance_scorer is not None and rgb_image is not None
                                      else None, prior, None)
@@ -1438,8 +1564,9 @@ class HybridRelocalizingTracker:
                 kwargs['rgb_image'] = rgb_image
                 if self.appearance_scorer is not None:
                     kwargs['appearance_scorer'] = self.appearance_scorer
-            rel = self.relocalizer.relocalize(gray, K, prior_pose=prior, **kwargs)
-            rel, reversal = self._arbitrate(rel, prior, rgb_image, K, frame_id, lost=not tracked)
+            rel = _relocalize_observation(self.relocalizer, gray, K, prior, exclude_mask, kwargs)
+            rel, reversal = self._arbitrate(rel, prior, rgb_image, K, frame_id, lost=not tracked,
+                                            exclude_mask=exclude_mask)
             if _accepted(rel) and (not tracked or reversal):
                 seeded = self._seed_fast_from_pose(gray, K, rel, frame_id, timestamp_s, exclude_mask=exclude_mask)
                 self._replenish_without_anchor = 0
