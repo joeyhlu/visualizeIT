@@ -62,7 +62,7 @@ summary{padding:5px 0}summary:hover,header a:hover{color:var(--ink)}details[open
       <p class="hint" id="prepareHint">Analyze tracking first, then scrub or change speed without retracking.</p>
       <details><summary>Clip settings</summary><label class="line"><input type="checkbox" id="asyncReloc"> Recover tracking in the background</label><p class="hint">For immediate playback only. Fast turns can take longer to track again.</p></details></div>
     <div id="webPane" class="stack" hidden><div class="pair"><button id="startCam">Start camera</button><button id="openStill">Open photo</button><input id="still" type="file" accept="image/jpeg,image/png,image/webp" hidden></div>
-      <div class="pair" id="cameraTools" hidden><button id="switchCam" disabled>Switch camera</button><button id="stopCam" disabled>Stop camera</button></div>
+      <fieldset id="engineChoice" class="line" style="border:0;margin:0;padding:0"><legend class="hint" style="padding:0">Tracking engine for next camera lock</legend><label class="line"><input type="radio" name="trackEngine" value="v2" checked> V2 (default)</label> <label class="line"><input type="radio" name="trackEngine" value="classic"> Classic</label></fieldset><p class="hint" id="trackFeedback" aria-live="off" hidden></p><div class="pair" id="cameraTools" hidden><button id="switchCam" disabled>Switch camera</button><button id="stopCam" disabled>Stop camera</button></div>
       <div class="pair"><label class="field">Surface<select id="shape"><option value="planar">Flat</option><option value="cylinder">Cylinder</option></select></label><label class="field">Object width (cm)<input id="physical" type="number" min="0.1" max="1000" step="0.1" value="14"></label></div>
       <button id="lock" class="primary" hidden disabled>Lock selection</button>
     </div>
@@ -541,16 +541,28 @@ function stopCamera() {
   if(stream){stream.getTracks().forEach(t=>t.stop()); $('occ').checked=otherOcc;}
   video.srcObject=null; stream=null; }
 function showState(state='WAITING', source='none', age=null) {
+  if (state==='STALE' || state==='WAITING') showTrackFeedback(null);
   const badge=$('state'), changed=badge.dataset.state!==state;
   badge.dataset.state=state; badge.dataset.source=source;
   badge.textContent=source==='coasting' && Number.isInteger(age) ? `${state} (+${age}f)` : state;
   if (changed) syncNotice();
 }
+// Reports only the current live reply; hidden when there is none.
+function showTrackFeedback(t) {
+  const el=$('trackFeedback'), eng=t?.tracking_engine;
+  if (!stream || active!=='instant' || (eng!=='v2' && eng!=='classic')) { el.hidden=true; el.textContent=''; return; }
+  const pts=Number.isInteger(t.tracking_inliers) ? t.tracking_inliers : null, views=Number.isInteger(t.tracking_views) ? t.tracking_views : null;
+  const m=typeof t.tracking_method==='string' ? t.tracking_method.replace(/_/g,' ') : 'unknown';
+  let text='Current lock: '+(eng==='v2'?'V2':'Classic');
+  if (t.tracking_method==='none' || pts===0) text+='. Bring the selected surface back into view or select again.';
+  else text+=' · '+m+(pts!==null?' · '+pts+' points':'')+(views?' · '+views+' learned view'+(views===1?'':'s'):'');
+  el.textContent=text; el.hidden=false;
+}
 function resetRates() {
   lastDisplay=0; displayIntervals.length=poseTimes.length=0;
   $('fps').textContent=$('poseRate').textContent='—';
 }
-function clearMeter(state) { lastTelemetry = null; $('cachedPose').hidden=true; showState(state); resetRates(); for (const id of ['times','fraction','painted']) $(id).textContent = '—'; }
+function clearMeter(state) { lastTelemetry = null; showTrackFeedback(null); $('cachedPose').hidden=true; showState(state); resetRates(); for (const id of ['times','fraction','painted']) $(id).textContent = '—'; }
 function clearTarget() {
   if(prepared)void api('session/prepare_cancel',{prepare_id:prepared.prepare_id}).catch(()=>{});
   releaseFrames(); visibleSeq=null;
@@ -624,7 +636,7 @@ function updateMeter(t, advance=true) {
     poseTimes.push(now); if(poseTimes.length>9)poseTimes.shift();
     if(now>poseTimes[0])$('poseRate').textContent=(1000*(poseTimes.length-1)/(now-poseTimes[0])).toFixed(1);
   } else if (advance || !playing) { poseTimes.length=0; $('poseRate').textContent=playing?'0':'—'; }
-  lastTelemetry=t;
+  lastTelemetry=t; showTrackFeedback(t);
   showState(t.display_state,t.tracking_source,t.pose_age);
   $('times').textContent=[t.track_ms,t.occlusion_ms,t.composite_ms].map(v=>Number.isFinite(v) ? v.toFixed(1) : '—').join(' / ');
   $('fraction').textContent=Number.isFinite(t.occluded_fraction) ? (100*t.occluded_fraction).toFixed(1)+'%' : '—';
@@ -885,7 +897,7 @@ $('reselect').onclick = () => action('Resuming camera…', async () => {
 const jpeg = () => source.toDataURL('image/jpeg',.9).split(',')[1];
 $('quickLock').onclick = $('lock').onclick = () => action('Building instant target…',async () => {
   const data=await api('session/instant',{image_b64:jpeg(),bbox_xyxy:box,shape:$('shape').value,physical_width_m:+$('physical').value/100,fov_deg:60,
-    timestamp_s:stream?capturedAt/1000:undefined,live_camera:!!stream,enable_occlusion:$('occ').checked,compare_split:$('split').checked});
+    timestamp_s:stream?capturedAt/1000:undefined,live_camera:!!stream,...(stream?{tracking_engine:document.querySelector('input[name=trackEngine]:checked')?.value==='classic'?'classic':'v2'}:{}),enable_occlusion:$('occ').checked,compare_split:$('split').checked});
   if (stream && video.paused) await video.play();
   selecting=false; view.classList.remove('selecting'); frameId=0;
   active='instant';

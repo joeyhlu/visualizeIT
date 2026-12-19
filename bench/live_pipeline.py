@@ -493,6 +493,7 @@ class LiveARSession:
         async_mode: bool = False,
         placement: PlacementConfig | None = None,
         live_coverage: bool = False,
+        tracking_engine: str = "classic",
     ) -> "LiveARSession":
         placement = PlacementConfig() if placement is None else placement
         if not isinstance(placement, PlacementConfig):
@@ -500,7 +501,7 @@ class LiveARSession:
         target = InstantSurfaceTarget.from_snapshot(
             snapshot_rgb, K, bbox_xyxy, physical_width_m=physical_width_m,
             shape=shape, fps_hint=fps_hint, async_mode=async_mode,
-            live_coverage=live_coverage,
+            live_coverage=live_coverage, tracking_engine=tracking_engine,
         )
         occluder = None
         compositor = None

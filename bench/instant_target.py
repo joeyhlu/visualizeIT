@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 
 from .cad_onboarding import _TexturedRenderer
+from .camera_tracking import CameraTracking
 from .fast_tracker import PredictiveRigidTracker, _unmasked_pixels
 from .gpu_model_overlay import SurfaceMount
 from .motion_model import OverlayPolicy, OverlayStateMachine
@@ -307,7 +308,9 @@ class InstantSurfaceTarget:
                       physical_width_m: float = .12, shape: str = 'planar',
                       fps_hint: float = 30., async_mode: bool = False,
                       max_query_features: int = 1800,
-                      live_coverage: bool = False) -> 'InstantSurfaceTarget':
+                      live_coverage: bool = False, tracking_engine: str = 'classic') -> 'InstantSurfaceTarget':
+        if tracking_engine not in ('classic', 'v2') or (tracking_engine == 'v2' and async_mode):
+            raise ValueError('Camera V2 requires synchronous tracking; choose v2 or classic')
         rgb = np.asarray(rgb)
         K = np.asarray(K, dtype=np.float64)
         if rgb.ndim != 3 or rgb.shape[2] != 3 or rgb.dtype != np.uint8:
@@ -350,6 +353,11 @@ class InstantSurfaceTarget:
         obj._last_timestamp_frame_id = None
         obj._closed = False
         obj.overlay = OverlayStateMachine(OverlayPolicy())
+        obj.camera = CameraTracking() if tracking_engine == 'v2' else None
+        obj.tracking_metrics = {}
+        obj._cyl_prev_masked = False
+        if obj.camera is not None:
+            obj.overlay.policy = replace(obj.overlay.policy, allow_unmeasured_render=False)
         obj.first_planar_policy = None
         gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
         mask = np.zeros((h, w), np.uint8)
@@ -389,7 +397,7 @@ class InstantSurfaceTarget:
             obj._anchor_plane = np.linalg.inv(K @ np.column_stack((pose[:3, :2], t))) @ np.array(
                 [[1., 0., center[0]], [0., 1., center[1]], [0., 0., 1.]])
             obj._prepare_cylinder_artwork()
-        live_bank = bool(live_coverage) and shape == 'cylinder'
+        live_bank = (bool(live_coverage) or obj.camera is not None) and shape == 'cylinder'
         views = _synthesize_views(obj.verts, obj.uvs, obj.faces, obj.texture_rgb,
                                   rgb, obj._bbox, K, pose,
                                   live_coverage=live_bank)
@@ -538,7 +546,7 @@ class InstantSurfaceTarget:
                 return proposal
         matcher = cv2.BFMatcher(cv2.NORM_L2)
         if not (reverse and self._reverse_eligible(exclude_mask)):
-            return None
+            return self._view_fit(gray, K, query_px, query_desc, exclude_mask, reverse)
         # Live miss only: ask each LOCK descriptor for its two nearest live features
         # (reference->live), keeping the same ratio and one match per coordinate on
         # both sides. Same solver and visibility gate; downstream identity gates apply.
@@ -566,7 +574,16 @@ class InstantSurfaceTarget:
             proposal = self._planar_solve(q, pts, K, prune=True)
             if proposal is not None and self._visible_print(gray, K, proposal, exclude_mask):
                 return proposal
+        return self._view_fit(gray, K, query_px, query_desc, exclude_mask, reverse)
+
+    def _view_fit(self, gray, K, px, desc, mask, reverse):
+        # Only a missing primary solution can consult measured camera views.
+        if (self.camera is not None and reverse and mask is None and self._chain_adjacent
+                and not self._identity_disputed and not self._prev_excluded
+                and not self.overlay.policy.allow_unmeasured_render):
+            return self.camera.planar_fit(self, gray, K, px, desc)
         return None
+
     def _chain_allowed(self, gray, exclude_mask):
         """Live, timed, consecutive, unmasked continuation of an established track."""
         return not (not len(self._prev_px) or self._prev_K is None or self._identity_disputed
@@ -1255,9 +1272,10 @@ class InstantSurfaceTarget:
                                 self.relocalizer.max_query_features)
         self._prev_px = pixels.copy()
         self._prev_obj = pts.copy()
-        return TrackingResult(frame_id, 'tracking', None, R, t,
-                              {'inliers': len(pts), 'medianReprojectionErrorPixels': median,
-                               'poseSource': 'planar_ippe'})
+        stats = {'inliers': len(pts), 'medianReprojectionErrorPixels': median, 'poseSource': 'planar_ippe'}
+        if self.camera is not None and self.camera.proposal is result:
+            stats['viewRecovery'] = True
+        return TrackingResult(frame_id, 'tracking', None, R, t, stats)
 
     def _grazing_flow_extrapolates(self, result, K):
         """Only an observed, one-sided flow fit can contradict the anchor."""
@@ -1429,6 +1447,17 @@ class InstantSurfaceTarget:
         refined[:2] += np.linalg.solve(K[:2, :2], delta * t[2])
         return TrackingResult(result.frame_id, result.state, result.reason, R, refined,
                               dict(result.statistics, anchorCorrelation=peak, anchorOffsetPixels=delta.tolist()))
+
+    def _flow_retry_eligible(self, mask, frame_id, timestamp_s, dt):
+        # Synchronous live measured adjacent timed update, unmasked now and before.
+        return bool(self.camera is not None and not self.overlay.policy.allow_unmeasured_render and not self.hybrid.async_mode
+                    and mask is None and not getattr(self, '_cyl_prev_masked', False)
+                    and not self._flow_gap and not self._identity_disputed
+                    and self._anchor_conflicts == 0 and timestamp_s is not None
+                    and self._last_frame_id is not None and self._last_frame_id + 1 == frame_id
+                    and self._last_timestamp is not None
+                    and self._last_timestamp_frame_id == self._last_frame_id
+                    and 0 < dt <= .25 and self.overlay.state == 'TRACKING')
 
     def _guard_cylinder_support(self, rgb, gray, K, result, support, gap, frame_id, timestamp_s, dt, mask):
         """One-time fresh descriptor reseed when flow support collapses and the print disagrees.
@@ -1783,6 +1812,8 @@ class InstantSurfaceTarget:
             raise ValueError('timestamp_s must be finite')
         gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
         frame_gap = 1 if self._last_frame_id is None else frame_id - self._last_frame_id
+        if self.camera is not None:
+            self.camera.proposal = None
         dt = frame_gap / self._fps_hint
         mixed_velocity_floor_s = 0.
         if timestamp_s is not None and self._last_timestamp is not None:
@@ -1838,7 +1869,24 @@ class InstantSurfaceTarget:
                     and np.array_equal(rgb, self._snapshot_rgb)):
                 self.hybrid.fast.reset_temporal()
             support = self.hybrid.fast._last_inliers
-            result = self.hybrid.update(rgb, K, frame_id, timestamp_s=timestamp_s, **options)
+            fast = self.hybrid.fast
+            fast.flow_retry_check = None
+            if self._flow_retry_eligible(exclude_mask, frame_id, timestamp_s, dt):
+                fast.flow_retry_check = lambda r, alt=False: (
+                    self._cylinder_recovery_agrees(gray, K, r, None)
+                    and not (alt and self._cylinder_artwork_conflicts(rgb, K, r, None)))
+                fast.surface_flow = lambda: self.camera.surface_flow(self, gray, K)
+            if (self.camera is not None and self.camera.views and timestamp_s is not None
+                    and exclude_mask is None and not self._cyl_prev_masked and not self._anchor_conflicts
+                    and not self._identity_disputed and not self.overlay.policy.allow_unmeasured_render):
+                self.relocalizer.view_fallback = lambda *args: self.camera.cylinder_fit(self, rgb, gray, *args)
+            try:
+                result = self.hybrid.update(rgb, K, frame_id, timestamp_s=timestamp_s, **options)
+            finally:
+                fast.flow_retry_check = None
+                fast.surface_flow = None
+                self.relocalizer.view_fallback = None
+            self._cyl_prev_masked = exclude_mask is not None and bool(exclude_mask.any())
             if result.state == 'tracking':
                 prior_conflicts = self._anchor_conflicts
                 gap = self._flow_gap
@@ -1888,6 +1936,9 @@ class InstantSurfaceTarget:
                         self._flow_gap = False
                         result = self._guard_cylinder_support(
                             rgb, gray, K, result, support, gap, frame_id, timestamp_s, dt, exclude_mask)
+                        if result.state == 'tracking' and result.statistics.get('flowRetry'):
+                            # Narrow-window repair: a later collapse the print rejects fails closed.
+                            self._reanchored = True
             else:
                 self._mark_cylinder_gap()
         if result.reason == 'out_of_order_frame':
@@ -1902,6 +1953,19 @@ class InstantSurfaceTarget:
                                   model_points=self.verts, dt=dt, gray=gray,
                                   exclude_mask=exclude_mask,
                                   mixed_velocity_floor_s=mixed_velocity_floor_s)
+        if self.camera is not None:
+            self.camera.observe(self, rgb, gray, K, result, frame, timestamp_s, exclude_mask)
+        stats = result.statistics
+        measured = frame.measured_pose is not None
+        method = stats.get('poseSource', 'none')
+        if stats.get('viewRecovery'):
+            method = 'learned_view'
+        elif stats.get('flowRetry'):
+            method = 'surface_flow' if stats.get('surfaceFlow') else 'narrow_flow'
+        self.tracking_metrics = dict(tracking_engine='v2' if self.camera is not None else 'classic',
+                                     tracking_method=method if measured else 'none',
+                                     tracking_inliers=int(stats.get('inliers', 0)) if measured else 0,
+                                     tracking_views=len(self.camera.views) if self.camera is not None else 0)
         return result, frame
 
     def reset(self):
@@ -1909,9 +1973,13 @@ class InstantSurfaceTarget:
             raise RuntimeError('instant target is closed')
         self.overlay.reset()
         self.hybrid.reset()
+        if self.camera is not None:
+            self.camera = CameraTracking()
+        self.tracking_metrics = {}
         self._last_frame_id = self._last_timestamp = self._last_timestamp_frame_id = None
         self._anchor_conflicts = 0
         self._identity_disputed = self._flow_gap = self._reanchored = False
+        self._cyl_prev_masked = False
         self._chain_streak = 0
         self._chain_run = 0
         self._chain_adjacent = False

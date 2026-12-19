@@ -2542,5 +2542,293 @@ class TestPrevQueryRows(unittest.TestCase):
         np.testing.assert_array_equal(rows[1], mdesc)
 
 
+class TestFlowRetryOptIn(unittest.TestCase):
+    """Small-window flow retry: scoped to live synchronous unmasked adjacent updates."""
+
+    def _target(self):
+        K = np.array([[400., 0, 200.], [0, 400., 160.], [0, 0, 1.]])
+        source = cv2.GaussianBlur(_texture(320, 400), (0, 0), .7)
+        target = InstantSurfaceTarget.from_snapshot(source, K, (152, 112, 248, 208), shape='cylinder',
+                                                    tracking_engine='v2')
+        self.addCleanup(target.close)
+        self.assertEqual(target.update(source, K, 0, timestamp_s=0.)[0].state, 'tracking')
+        return target, source, K
+
+    def _seen(self, target, image, K, frame, stamp, mask=None):
+        from unittest.mock import patch
+        from .tracker import TrackingResult
+        seen = []
+
+        def fake(*a, **kw):
+            seen.append(target.hybrid.fast.flow_retry_check)
+            return TrackingResult(frame, 'lost', 'x', None, None, {})
+        with patch.object(target.hybrid, 'update', side_effect=fake):
+            target.update(image, K, frame, timestamp_s=stamp, exclude_mask=mask)
+        self.assertIsNone(target.hybrid.fast.flow_retry_check)  # never left installed
+        return seen[0]
+
+    def test_callback_only_for_scoped_updates(self):
+        from dataclasses import replace
+
+        def fresh(**state):
+            target, img, K = self._target()
+            target._last_frame_id, target._last_timestamp, target._last_timestamp_frame_id = 1, .033, 1
+            for name, value in state.items():
+                setattr(target, name, value)
+            return target, img, K
+
+        def seen(frame=2, stamp=.066, mask=None, untimed=False, **state):
+            target, img, K = fresh(**state)
+            return self._seen(target, img, K, frame, None if untimed else stamp, mask)
+        self.assertIsNotNone(seen())  # baseline: eligible
+        mask = np.zeros((320, 400), bool)
+        mask[:5] = True
+        negatives = {
+            'skipped id': seen(frame=3, stamp=.1),
+            'slow step': seen(stamp=1.),
+            'untimed': seen(untimed=True),
+            'mask now': seen(mask=mask),
+            'previous mask': seen(_cyl_prev_masked=True),
+            'flow gap': seen(_flow_gap=True),
+            'disputed': seen(_identity_disputed=True),
+            'anchor conflict': seen(_anchor_conflicts=1),
+        }
+        for name, cb in negatives.items():
+            self.assertIsNone(cb, name)
+        target, img, K = fresh()
+        target.overlay.policy = replace(target.overlay.policy, allow_unmeasured_render=True)
+        self.assertIsNone(self._seen(target, img, K, 2, .066), 'default policy')
+        target, img, K = fresh()
+        target.hybrid.async_mode = True
+        self.assertIsNone(self._seen(target, img, K, 2, .066), 'async')
+        target, img, K = fresh()
+        target._last_timestamp_frame_id = 0  # previous step was untimed
+        self.assertIsNone(self._seen(target, img, K, 2, .066), 'mixed timing')
+        target, img, K = fresh()
+        target.overlay.reset()
+        self.assertIsNone(self._seen(target, img, K, 2, .066), 'not tracking')
+
+    def test_transformed_flow_measures_rotated_print_without_descriptor_refresh(self):
+        from unittest.mock import patch
+        from .tracker import RigidTracker
+        target, img, K = self._target()
+        fast = target.hybrid.fast
+        warp = cv2.getRotationMatrix2D((200., 160.), -15., 1.)
+        warp[:, 2] += (43., 14.)
+        moved = cv2.warpAffine(img, warp, (400, 320))
+        # Suppress the two primary matching paths, leaving warped LK, PnP,
+        # the print check and all overlay gates active.
+        empty = np.empty((0, 2)), np.empty((0, 3))
+        age = fast._frames_since_fresh_anchor
+        with patch.object(fast, '_match_verified', return_value=empty), \
+                patch.object(RigidTracker, 'flow', return_value=empty):
+            result, frame = target.update(moved, K, 1, timestamp_s=.06)
+        self.assertEqual(target.tracking_metrics['tracking_method'], 'surface_flow')
+        self.assertGreaterEqual(result.statistics['flowInliers'], 24)
+        self.assertEqual(result.statistics['freshInliers'], 0)
+        self.assertEqual(fast._frames_since_fresh_anchor, age+1)
+        self.assertEqual(frame.display_state, 'TRACKING')
+        center = K @ frame.measured_pose[:3, 3]
+        np.testing.assert_allclose(center[:2]/center[2], (243, 174), atol=2)
+        self.assertAlmostEqual(math.atan2(result.rotation[1, 0], result.rotation[0, 0]),
+                               math.radians(15), delta=.04)
+        self.assertIsNone(fast.surface_flow)
+        self.assertIsNone(fast.flow_retry_check)
+        self.assertFalse(target.camera.views)
+
+    def test_callback_cleanup_on_update_error(self):
+        from unittest.mock import patch
+        target, img, K = self._target()
+        fast = target.hybrid.fast
+        with patch.object(target.hybrid, 'update', side_effect=RuntimeError('failed frame')):
+            with self.assertRaisesRegex(RuntimeError, 'failed frame'):
+                target.update(img, K, 1, timestamp_s=.06)
+        self.assertIsNone(fast.surface_flow)
+        self.assertIsNone(fast.flow_retry_check)
+        self.assertIsNone(target.relocalizer.view_fallback)
+
+    def test_retry_requires_confirmation_and_stronger_support(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from .tracker import RigidTracker
+        target, img, K = self._target()
+        fast = target.hybrid.fast
+        wins = []
+
+        def flow(self_, g, *a, **kw):
+            win = kw.get('win_size', 21)
+            wins.append(win)
+            n = 41 if win == 11 else 19
+            return np.zeros((n, 2)) + 100., np.zeros((n, 3))
+
+        def solve(px, pt, k, fid, **kw):
+            res = SimpleNamespace(state='tracking', rotation=np.eye(3), translation=np.array([0., 0., .5]),
+                                  statistics=dict(inliers=len(px), medianReprojectionErrorPixels=.9,
+                                                  featureCoverage=.5))
+            return res, px, pt
+
+        def run(check, last=45):
+            wins.clear()
+            fast._last_inliers = last
+            fast.flow_retry_check = check
+            fast.iteration = 1
+            fast._last_frame_id = fast._last_timestamp_s = fast._verified_timestamp_s = None
+            fast._last_timestamp_frame_id = fast._verified_frame_id = None
+            fast._elapsed_since_verified_s = 0.
+            fast.grace_age = 0
+            fast.motion.update(np.eye(3), np.array([0., 0., .5]), dt=.033)
+            fast.previous_gray = np.zeros(img.shape[:2], np.uint8)
+            fast.previous_pixels = np.zeros((45, 2)) + 100.
+            fast.previous_points = np.zeros((45, 3))
+            with patch.object(RigidTracker, 'flow', flow), patch.object(fast, 'solve', solve), \
+                    patch.object(fast, '_match_verified', return_value=(np.empty((0, 2)), np.empty((0, 3)))):
+                result = fast.update(img, K, 500 + run.n, timestamp_s=50. + run.n)
+            run.n += 1
+            return result
+        run.n = 0
+        self.assertEqual(run(None).statistics['inliers'], 19)  # default: unchanged
+        self.assertNotIn(11, wins)
+        self.assertEqual(run(lambda r, *a: True).statistics['inliers'], 19)  # already corroborated
+        self.assertNotIn(11, wins)
+        self.assertEqual(run(lambda r, *a: False).statistics['inliers'], 19)  # no confirmation
+        self.assertIn(11, wins)
+        # Confirm only the stronger candidate; weak prior support never opts in.
+        age = fast._frames_since_fresh_anchor
+        self.assertEqual(run(lambda r, *a: r.statistics['inliers'] >= 24).statistics['inliers'], 41)
+        self.assertEqual(fast._frames_since_fresh_anchor, age+1)
+        self.assertEqual(run(lambda r, *a: r.statistics['inliers'] >= 24, last=20).statistics['inliers'], 19)
+        self.assertNotIn(11, wins)
+        fast.flow_retry_check = None
+
+    def test_accepted_retry_fails_closed_on_next_collapse(self):
+        from unittest.mock import patch
+        from .relocalizer import RelocalizationResult
+        from .tracker import TrackingResult
+        target, img, K = self._target()
+        target.hybrid.fast._last_inliers = 41
+        R, t = target.initial_pose[:3, :3], target.initial_pose[:3, 3]
+        none = RelocalizationResult(False, None, None, 0, None, False)
+
+        def step(image, frame, stats):
+            tracked = TrackingResult(frame, 'tracking', None, R.copy(), t.copy(), dict(stats))
+            with patch.object(target.hybrid, 'update', return_value=tracked), \
+                    patch.object(target.relocalizer, 'relocalize', return_value=none):
+                return target.update(image, K, frame, timestamp_s=frame * .033)[0]
+        base = {'poseSource': 'tracked', 'freshInliers': 0}
+        self.assertFalse(target._reanchored)
+        res = step(img, 1, dict(base, flowInliers=41, inliers=41, flowRetry=True))
+        self.assertEqual(res.state, 'tracking')
+        self.assertTrue(target._reanchored)
+        self.assertEqual(res.statistics['freshInliers'], 0)
+        # Second collapse on an unrelated print is rejected, not painted.
+        other = np.ascontiguousarray(img[::-1])
+        lost = step(other, 2, dict(base, flowInliers=21, inliers=21))
+        self.assertEqual((lost.state, lost.reason), ('lost', 'support_failed_recheck'))
+        self.assertFalse(target._reanchored)
+        # An ordinary flow result never arms the recheck.
+        target2, img2, K = self._target()
+        target = target2
+        step(img2, 1, dict(base, flowInliers=41, inliers=41))
+        self.assertFalse(target._reanchored)
+
+    def test_alternative_checked_against_artwork_conflict(self):
+        from unittest.mock import patch
+        from .tracker import TrackingResult
+        target, img, K = self._target()
+        cb = self._seen(target, img, K, 1, .033)
+        R, t = target.initial_pose[:3, :3], target.initial_pose[:3, 3]
+        res = TrackingResult(3, 'tracking', None, R, t, {})
+        with patch.object(target, '_cylinder_recovery_agrees', return_value=True), \
+                patch.object(target, '_cylinder_artwork_conflicts', return_value=True) as conflict:
+            self.assertTrue(cb(res))  # original corroboration: print agreement only
+            conflict.assert_not_called()
+            self.assertFalse(cb(res, True))  # alternative: artwork conflict rejects
+            conflict.assert_called_once()
+        with patch.object(target, '_cylinder_recovery_agrees', return_value=True), \
+                patch.object(target, '_cylinder_artwork_conflicts', return_value=False):
+            self.assertTrue(cb(res, True))
+
+
+class TestCameraViews(unittest.TestCase):
+    def setUp(self):
+        self.K = np.array([[400., 0, 200.], [0, 400., 160.], [0, 0, 1.]])
+        self.lock = cv2.GaussianBlur(_texture(320, 400), (0, 0), .8)
+        self.target = InstantSurfaceTarget.from_snapshot(self.lock, self.K, (104, 80, 296, 240),
+                                                         tracking_engine='v2')
+        self.addCleanup(self.target.close)
+
+    def view(self, yaw):
+        pose = self.target.initial_pose
+        p = _pose(yaw=yaw, depth=pose[2, 3])
+        H = self.K @ p[:3, [0, 1, 3]] @ np.linalg.inv(self.K @ pose[:3, [0, 1, 3]])
+        return cv2.warpPerspective(self.lock, H, (400, 320))
+
+    def test_verified_view_can_relock_after_loss_without_original_descriptors(self):
+        from unittest.mock import patch
+        target = self.target
+        for i, yaw in enumerate((0, 5, 10, 15, 20, 20, 20)):
+            image = self.view(yaw)
+            res, frame = target.update(image, self.K, i, timestamp_s=1.+i*.06)
+            self.assertEqual(frame.display_state, 'TRACKING')
+        self.assertEqual(len(target.camera.views), 1)
+        self.assertEqual(target.tracking_metrics['tracking_views'], 1)
+        before = target.camera.views[0]
+        # Remove just the original descriptor bank to isolate the learned
+        # path. The immutable registration image and identity tests stay live.
+        with patch.object(target.relocalizer, 'views', []):
+            black = np.zeros_like(image)
+            self.assertIsNone(target.update(black, self.K, 7, timestamp_s=1.42)[1].render_pose)
+            for i in (8, 9, 10):
+                res, frame = target.update(image, self.K, i, timestamp_s=1.+i*.06)
+                if i == 8:
+                    self.assertIsNone(frame.render_pose)
+                    self.assertTrue(res.statistics.get('viewRecovery'), res)
+            self.assertEqual(frame.display_state, 'TRACKING')
+            center = self.K @ frame.measured_pose[:3, 3]
+            np.testing.assert_allclose(center[:2]/center[2], (200, 160), atol=2)
+            self.assertIs(target.camera.views[0], before)
+        target.reset()
+        self.assertFalse(target.camera.views)
+        self.assertFalse(target.tracking_metrics)
+
+    def test_masks_or_missing_times_cannot_teach_views(self):
+        for i, yaw in enumerate((0, 6, 12, 18, 22, 22, 22)):
+            mask = np.zeros(self.lock.shape[:2], bool)
+            mask[:8] = True
+            self.target.update(self.view(yaw), self.K, i, timestamp_s=i*.06, exclude_mask=mask)
+        for i in range(7, 11):
+            self.target.update(self.view(22), self.K, i)
+        self.assertFalse(self.target.camera.views)
+
+    def test_cylinder_relock_after_blackout_requires_confirmation(self):
+        from unittest.mock import patch
+        K = np.array([[440., 0, 200.], [0, 440., 160.], [0, 0, 1.]])
+        lock = np.full((320, 400, 3), 36, np.uint8)
+        lock[80:240, 104:296] = cv2.GaussianBlur(_texture(160, 192), (0, 0), .65)
+        with InstantSurfaceTarget.from_snapshot(lock, K, (104, 80, 296, 240), shape='cylinder',
+                                                 tracking_engine='v2') as target, \
+                _TexturedRenderer(target.verts, target.uvs, target.faces, target.texture_rgb) as gpu:
+            for i, yaw in enumerate((0, 5, 10, 15, 20, 20, 20)):
+                pose = _pose(yaw=yaw, depth=target.initial_pose[2, 3])
+                rgba = gpu._render(K, pose[:3, :3], pose[:3, 3], (400, 320), (400, 320))
+                image = np.ascontiguousarray(rgba[:, :, :3])
+                target.update(image if i else lock, K, i, timestamp_s=i*.06)
+            self.assertEqual(len(target.camera.views), 1)
+            with patch.object(target.relocalizer, 'views', []):
+                for i in range(7, 13):
+                    _, frame = target.update(np.zeros_like(image), K, i, timestamp_s=i*.06)
+                    self.assertIsNone(frame.render_pose)
+                    self.assertEqual(target.tracking_metrics['tracking_method'], 'none')
+                _, frame = target.update(image, K, 13, timestamp_s=.78)
+                self.assertEqual(target.tracking_metrics['tracking_method'], 'learned_view')
+                self.assertEqual(frame.display_state, 'RECOVERING')
+                self.assertIsNone(frame.render_pose)
+                self.assertIsNone(target.relocalizer.view_fallback)
+                _, frame = target.update(image, K, 14, timestamp_s=.84)
+                self.assertEqual(frame.display_state, 'TRACKING')
+                center = K @ frame.render_pose[:3, 3]
+                np.testing.assert_allclose(center[:2]/center[2], (200, 160), atol=2)
+
+
 if __name__ == '__main__':
     unittest.main()

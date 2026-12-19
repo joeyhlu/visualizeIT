@@ -385,6 +385,33 @@ class TestStudioServer(unittest.TestCase):
                         self.engine.reset_session()
                         self.assertEqual(observe(genuine, 0), ('tracking', 'measured', True))
 
+    def test_camera_engine_is_locked_and_reports_only_current_evidence(self):
+        from .test_instant_target import _texture
+        self.serve()
+        image = _texture(240, 320)
+        lock = dict(image_b64=image_b64(image), bbox_xyxy=[80, 40, 240, 200], timestamp_s=1.)
+        packet = base64.b64decode(image_b64(image, 'JPEG'))
+        black = base64.b64decode(image_b64(np.zeros_like(image), 'JPEG'))
+        for settings, expected in [({}, 'classic'), ({'live_camera': True, 'tracking_engine': 'classic'}, 'classic'),
+                                   ({'live_camera': True}, 'v2'), ({'live_camera': True, 'tracking_engine': 'v2'}, 'v2')]:
+            first = self.api('session/instant', dict(lock, **settings))['telemetry']
+            self.assertEqual(first['tracking_engine'], expected)
+            self.assertEqual(first['tracking_views'], 0)
+            pose = self.engine.track_pose_bin(packet, 1, timestamp_s=1.033)
+            self.assertEqual((pose['tracking_engine'], pose['tracking_method']), (expected, 'planar_ippe'))
+            self.assertGreaterEqual(pose['tracking_inliers'], 12)
+            if settings:
+                lost = self.engine.step_live_frame_bin(black, 2, timestamp_s=1.066).telemetry
+                self.assertEqual(lost['tracking_engine'], expected)
+                self.assertEqual((lost['tracking_method'], lost['tracking_inliers'], lost['painted_pixels']),
+                                 ('none', 0, 0))
+        for settings in [{'tracking_engine': 'v2'}, {'live_camera': True, 'tracking_engine': 'unknown'},
+                         {'live_camera': True, 'tracking_engine': True}]:
+            with self.assertRaises(HTTPError) as cm:
+                self.api('session/instant', dict(lock, **settings))
+            self.assertEqual(cm.exception.code, 400)
+        self.assertEqual(self.engine.track_pose_bin(packet, 3, timestamp_s=1.1)['tracking_engine'], 'v2')
+
     def test_live_camera_never_renders_unmeasured_prediction(self):
         from .studio_server import _encode_jpeg
         from .test_instant_target import _texture

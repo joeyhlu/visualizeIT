@@ -566,6 +566,8 @@ class StudioEngine:
         t = {k: getattr(result, k) for k in ('display_state', 'measured_state', 'total_ms', 'track_ms',
                                              'occlusion_ms', 'composite_ms', 'occluded_fraction', 'painted_pixels')}
         t.update(self._observation(result, index))
+        if self._mode == 'instant':
+            t.update(self._session.tracker.tracking_metrics)
         self._index, self._pose_telemetry = index, None
         return self._publish_frame(result.composited_rgb, t)
 
@@ -822,17 +824,22 @@ class StudioEngine:
     @_on_gl_thread
     def start_instant_target(self, image_bytes: bytes, bbox_xyxy: list[int], *, shape='planar',
                              physical_width_m=.14, fov_deg=60., timestamp_s=None,
-                             enable_occlusion=True, compare_split=False, live_camera=False) -> dict:
+                             enable_occlusion=True, compare_split=False, live_camera=False,
+                             tracking_engine=None) -> dict:
         _validate_capture_time(timestamp_s)
         if type(live_camera) is not bool:
             raise ValueError('live_camera must be a boolean')
+        if tracking_engine is None:
+            tracking_engine = 'v2' if live_camera else 'classic'
+        if tracking_engine not in ('classic', 'v2') or (not live_camera and tracking_engine == 'v2'):
+            raise ValueError('Choose classic or v2 for a live camera; photos use classic')
         rgb = _decode(image_bytes)
         K = estimate_pinhole_K(rgb.shape[1], rgb.shape[0], fov_deg)
         self._drop_session()
         self._session = LiveARSession.from_instant_target(rgb, K, bbox_xyxy, shape=shape,
                                                           physical_width_m=physical_width_m, asset=self.current_asset,
                                                           placement=self._placement,
-                                                          live_coverage=live_camera)
+                                                          live_coverage=live_camera, tracking_engine=tracking_engine)
         if live_camera:
             # An unmeasured live frame has no evidence for a predicted pose. The
             # timing fields stay untouched (they are also the tracker's continuity
@@ -937,6 +944,7 @@ class StudioEngine:
                      pose=_rounded(state.render_pose, 6) if state.render_pose is not None else None,
                      K=_rounded(K, 5), image_size=[rgb.shape[1], rgb.shape[0]], revision=self._revision,
                      track_ms=round(track_ms, 3), total_ms=round((perf_counter() - start) * 1000, 3))
+        reply.update(self._session.tracker.tracking_metrics)
         self._still = self._previous_frame = self._latest_frame = None  # Browser owns the snapshot.
         self._pose_telemetry = dict(reply, **{k: observation[k] for k in ('frame_index', 'n_frames')})
         self._index = frame_id

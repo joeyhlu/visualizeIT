@@ -353,12 +353,21 @@ class RigidTracker:
                  if a.distance < .75*b.distance and mutual.get(a.trainIdx) == a.queryIdx]
         return np.array([features[p.trainIdx].pt for p in pairs]).reshape(-1, 2), self.reference[[p.queryIdx for p in pairs]]
 
-    def flow(self, gray, pixel_to_native=None, *, initial_pixels=None, fb_threshold=1., max_level=3):
-        if self.previous_gray is None or self.previous_pixels is None or not len(self.previous_pixels):
+    def flow(self, gray, pixel_to_native=None, *, initial_pixels=None, fb_threshold=1., max_level=3, win_size=21):
+        return self.flow_between(self.previous_gray, gray, self.previous_pixels, self.previous_points,
+                                 pixel_to_native=pixel_to_native, initial_pixels=initial_pixels,
+                                 fb_threshold=fb_threshold, max_level=max_level, win_size=win_size)
+
+    @staticmethod
+    def flow_between(previous, gray, pixels, anchors, *, pixel_to_native=None, initial_pixels=None,
+                     fb_threshold=1., max_level=3, win_size=21):
+        """Measure correspondences without modifying the retained frame or solver state."""
+        win_size = int(win_size)
+        if previous is None or pixels is None or not len(pixels):
             return np.empty((0, 2)), np.empty((0, 3))
-        if self.previous_points is None or len(self.previous_points) != len(self.previous_pixels):
+        if anchors is None or len(anchors) != len(pixels):
             return np.empty((0, 2)), np.empty((0, 3))
-        original = np.asarray(self.previous_pixels, dtype=np.float32).reshape(-1, 1, 2)
+        original = np.asarray(pixels, dtype=np.float32).reshape(-1, 1, 2)
         expected = len(original)
         fwd_init = None
         lk_flags = 0
@@ -370,12 +379,12 @@ class RigidTracker:
         try:
             if fwd_init is not None:
                 current, status, _ = cv2.calcOpticalFlowPyrLK(
-                    self.previous_gray, gray, original, fwd_init,
-                    winSize=(21, 21), maxLevel=int(max_level), flags=lk_flags)
+                    previous, gray, original, fwd_init,
+                    winSize=(win_size, win_size), maxLevel=int(max_level), flags=lk_flags)
             else:
                 current, status, _ = cv2.calcOpticalFlowPyrLK(
-                    self.previous_gray, gray, original, None,
-                    winSize=(21, 21), maxLevel=int(max_level))
+                    previous, gray, original, None,
+                    winSize=(win_size, win_size), maxLevel=int(max_level))
             if current is None or status is None: return np.empty((0, 2)), np.empty((0, 3))
             # Do not pass malformed forward output into the reverse LK call. Apart
             # from being unsafe for OpenCV, this makes the failure path deterministic
@@ -387,8 +396,8 @@ class RigidTracker:
             current = current.reshape(-1, 1, 2)
             # Do not bias the round-trip check toward the original locations.
             backward, reverse_status, _ = cv2.calcOpticalFlowPyrLK(
-                gray, self.previous_gray, current, None,
-                winSize=(21, 21), maxLevel=int(max_level), flags=0)
+                gray, previous, current, None,
+                winSize=(win_size, win_size), maxLevel=int(max_level), flags=0)
             if backward is None or reverse_status is None:
                 return np.empty((0, 2)), np.empty((0, 3))
             backward = np.asarray(backward)
@@ -408,7 +417,7 @@ class RigidTracker:
         good = (status == 1)&(reverse_status == 1)&(np.linalg.norm(round_trip, axis=1) <= float(fb_threshold))
         points = current.reshape(-1, 2)
         good &= (points[:, 0] >= 0)&(points[:, 1] >= 0)&(points[:, 0] < gray.shape[1])&(points[:, 1] < gray.shape[0])
-        return points[good], np.asarray(self.previous_points)[good]
+        return points[good], np.asarray(anchors)[good]
 
     def solve(self, pixels, points, k, frame_id, *, proposal_count=None,
               prior_pose=None, max_jump_rad=None, max_jump_m=None,

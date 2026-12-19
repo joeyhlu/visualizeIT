@@ -320,6 +320,7 @@ class MultiViewRelocalizer:
         self.min_inliers = int(min_inliers)
         self.top_k_views = int(top_k_views)
         self._matcher = cv2.BFMatcher(cv2.NORM_L2)
+        self.view_fallback = None
         self.use_shortlist = use_shortlist
         self.shortlist_views = max(1, int(shortlist_views))
         self.fallback_full_scan = fallback_full_scan
@@ -678,6 +679,10 @@ class MultiViewRelocalizer:
             if local is None:
                 local = self._prior_crop_hypotheses(gray, K, prior_pose, by_direction[:16], reproj_thr, scale, **mask_kw)
             raw_hyps.extend(local)
+        # The camera may offer verified real views only when the entire original
+        # bank failed. Do not displace a candidate or resolve an existing tie.
+        if not raw_hyps and self.view_fallback is not None and exclude_mask is None:
+            raw_hyps = self.view_fallback(q_px, q_desc, K, reproj_thr, scale)
         if not raw_hyps:
             return RelocalizationResult(False, None, None, 0, None, False,
                                         elapsed_ms=(time.perf_counter() - t0) * 1000.0,
@@ -1631,6 +1636,8 @@ class HybridRelocalizingTracker:
                     "seededSurfaceTracks": int(seeded),
                     "trackingConfidence": "relocalized_pnp_verified",
                 }
+                if rel.hypotheses and all(v.startswith('camera:') for v in rel.hypotheses[0].source_views):
+                    stats["viewRecovery"] = True
                 return TrackingResult(frame_id, "tracking", None, rel.rotation.copy(), rel.translation.copy(), stats)
 
         if tracked:

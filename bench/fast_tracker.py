@@ -65,7 +65,7 @@ class FastRigidTracker(RigidTracker):
         else:self.search_failures+=1
         return result
 
-    def flow(self,gray,pixel_to_native=None,*,initial_pixels=None,fb_threshold=1.,max_level=3):
+    def flow(self,gray,pixel_to_native=None,*,initial_pixels=None,fb_threshold=1.,max_level=3,win_size=21):
         if self.previous_pixels is not None and len(self.previous_pixels)>240 and initial_pixels is None:
             # Keep a spatially distributed subset instead of just the earliest corners.
             order=np.lexsort((self.previous_pixels[:,1],self.previous_pixels[:,0]))
@@ -73,7 +73,7 @@ class FastRigidTracker(RigidTracker):
             self.previous_pixels=self.previous_pixels[indices]
             self.previous_points=self.previous_points[indices]
         return super().flow(gray,pixel_to_native=pixel_to_native,initial_pixels=initial_pixels,
-                            fb_threshold=fb_threshold,max_level=max_level)
+                            fb_threshold=fb_threshold,max_level=max_level,win_size=win_size)
 
 
 def _spatial_grid_subsample(pixels: np.ndarray, cap: int, grid: int = 8) -> np.ndarray:
@@ -192,6 +192,9 @@ class PredictiveRigidTracker(FastRigidTracker):
         self.max_jump_m = float(max_jump_m)
         self.grace_age = 0
         self._last_inliers = 0
+        # Optional per-call opt-in (set by the owner): agreement check on a candidate result.
+        self.flow_retry_check = None
+        self.surface_flow = None
         if max_flow_only_frames is not None and (
                 not isinstance(max_flow_only_frames, (int, np.integer))
                 or isinstance(max_flow_only_frames, (bool, np.bool_)) or max_flow_only_frames <= 0):
@@ -544,6 +547,46 @@ class PredictiveRigidTracker(FastRigidTracker):
                     chosen = cand
                 else:
                     fresh_failure = pose_free(cand.reason, cand)
+
+        # Opt-in bounded retry, after ordinary ORB fusion so good fresh matches are never
+        # overridden: a sharp flow support drop that the owner's independent
+        # check does not corroborate may be a window-size artifact. Re-run flow once with
+        # a small window / shallow pyramid through the ordinary solver and guards, and keep
+        # it only with strictly stronger, independently confirmed support.
+        check = self.flow_retry_check
+        if (check is not None and chosen is not None and has_temporal and self._last_inliers >= 24
+                and chosen[0].statistics.get('freshInliers', 0) == 0
+                and chosen[0].statistics.get('flowInliers', 0) == len(chosen[2])
+                and len(chosen[2]) < 2 * self._last_inliers / 3 and not check(chosen[0])):
+            retry_px, retry_pt = super(FastRigidTracker, self).flow(
+                gray, initial_pixels=None, fb_threshold=fb_thr, max_level=1, win_size=11)
+            if exclude_mask is not None and len(retry_pt):
+                keep = _visible_support(gray, retry_px, exclude_mask)
+                retry_px, retry_pt = retry_px[keep], retry_pt[keep]
+            if len(retry_pt) >= 24:
+                alt = self.solve(retry_px, retry_pt, k, frame_id, **solve_kw)
+                if isinstance(alt, tuple):
+                    n_alt = len(alt[2])
+                    if (n_alt >= 24 and n_alt > len(chosen[2]) and 3 * n_alt >= 2 * self._last_inliers
+                            and flow_rejection(alt[0]) is None and check(alt[0], True)):
+                        alt[0].statistics.update(freshInliers=0, flowInliers=n_alt, flowRetry=True)
+                        chosen = alt
+
+        # When the ordinary solve failed, a registration of the previous print can
+        # supply a new LK search region. Never count these as descriptor matches.
+        if (chosen is None and check is not None and self.surface_flow is not None
+                and has_temporal and self._last_inliers >= 24 and exclude_mask is None):
+            for px, pt in self.surface_flow():
+                if len(pt) < 24:
+                    continue
+                alt = self.solve(px, pt, k, frame_id, **solve_kw)
+                if not isinstance(alt, tuple) or len(alt[2]) < 24 or flow_rejection(alt[0]) is not None:
+                    continue
+                if check(alt[0], True):
+                    alt[0].statistics.update(freshInliers=0, flowInliers=len(alt[2]),
+                                             flowRetry=True, surfaceFlow=True)
+                    chosen = alt
+                    break
 
         fresh_inliers = chosen[0].statistics['freshInliers'] if chosen is not None else 0
         if fresh_inliers >= 4:
