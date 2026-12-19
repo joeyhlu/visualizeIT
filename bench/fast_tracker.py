@@ -196,6 +196,7 @@ class PredictiveRigidTracker(FastRigidTracker):
         # Optional per-call opt-in (set by the owner): agreement check on a candidate result.
         self.flow_retry_check = None
         self.surface_flow = None
+        self.refit_oblique_flow = False
         if max_flow_only_frames is not None and (
                 not isinstance(max_flow_only_frames, (int, np.integer))
                 or isinstance(max_flow_only_frames, (bool, np.bool_)) or max_flow_only_frames <= 0):
@@ -586,21 +587,46 @@ class PredictiveRigidTracker(FastRigidTracker):
         if ((chosen is None or (collapsed and not self._external_seed))
                 and check is not None and self.surface_flow is not None
                 and has_temporal and self._last_inliers >= 24 and exclude_mask is None):
+            replacing = len(chosen[2]) if collapsed else 0
+
+            def supported(fit):
+                return (isinstance(fit, tuple) and len(fit[2]) >= 24
+                        and flow_rejection(fit[0]) is None
+                        and (not collapsed or (len(fit[2]) > replacing
+                                               and 3 * len(fit[2]) >= 2 * self._last_inliers)))
+
+            best = None
+            confirmed = None
             for px, pt in self.surface_flow():
                 if len(pt) < 24:
                     continue
                 alt = self.solve(px, pt, k, frame_id, **solve_kw)
-                if not isinstance(alt, tuple) or len(alt[2]) < 24 or flow_rejection(alt[0]) is not None:
-                    continue
-                if collapsed and (len(alt[2]) <= len(chosen[2]) or 3 * len(alt[2]) < 2 * self._last_inliers):
+                if not supported(alt):
                     continue
                 # Let the owner require stronger identity evidence when a
                 # transformed search would displace a measured solution.
-                if check(alt[0], True, len(chosen[2]) if collapsed else 0):
-                    alt[0].statistics.update(freshInliers=0, flowInliers=len(alt[2]),
-                                             flowRetry=True, surfaceFlow=True)
-                    chosen = alt
+                if check(alt[0], True, replacing):
+                    confirmed = alt
                     break
+                if collapsed and self.refit_oblique_flow and (best is None or len(alt[2]) > len(best[0][2])):
+                    best = alt, px, pt
+            # At steep angles a few tracks along the rim can bias the fit.
+            # Try one tighter consensus on the strongest measurement only
+            # after every ordinary proposal failed. Keep the full denominator,
+            # motion prior, support floor and independent print checks.
+            if confirmed is None and best is not None:
+                original, px, pt = best
+                tighter = dict(solve_kw, reproj_threshold=2. * scale)
+                alt = self.solve(px, pt, k, frame_id, **tighter)
+                if (supported(alt) and alt[0].statistics['medianReprojectionErrorPixels']
+                        < original[0].statistics['medianReprojectionErrorPixels']
+                        and check(alt[0], True, replacing)):
+                    alt[0].statistics['obliqueRefit'] = True
+                    confirmed = alt
+            if confirmed is not None:
+                confirmed[0].statistics.update(freshInliers=0, flowInliers=len(confirmed[2]),
+                                               flowRetry=True, surfaceFlow=True)
+                chosen = confirmed
 
         fresh_inliers = chosen[0].statistics['freshInliers'] if chosen is not None else 0
         if fresh_inliers >= 4:

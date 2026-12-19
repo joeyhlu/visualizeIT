@@ -787,6 +787,21 @@ class InstantSurfaceTarget:
         except AttributeError:  # no flow available: no scene evidence
             pass
         return bool(self._snapshot_agrees(gray, K, fit[1], fit[2], None))
+
+    def _planar_transfer_agrees(self, gray, K, fit, exclude_mask, reacquired):
+        """Guard a large translation when few tracks identify the previous panel."""
+        _, R, t, _, _ = fit
+        if len(self._prev_px) >= 24 or np.linalg.norm(self._last_pose[:3, 3] - t) < .1 * t[2]:
+            return True
+        # Two adjacent faces can share the same logo, pass the pose jump
+        # limit and overlap. Flow must still be in the same scene. A new
+        # descriptor fit also needs prior-face detail outside its inliers.
+        if (self._chain_adjacent and not self._prev_excluded and exclude_mask is None
+                and self._prev_gray.shape == gray.shape
+                and (not reacquired or self._chain_detail_agrees(gray, K, fit))):
+            return self._scene_continues(gray, K, fit)
+        return self._snapshot_agrees(gray, K, R, t, exclude_mask)
+
     def _implausible_step_ok(self, gray, K, R, t, exclude_mask, flow):
         """Live implausible step: same scene (and print, for descriptors) or a strong LOCK return.
 
@@ -1271,6 +1286,11 @@ class InstantSurfaceTarget:
             else:
                 self.overlay.reset()
                 result = None
+        if (result is not None and self.camera is not None and had_prev
+                and not self._planar_transfer_agrees(gray, K, result, exclude_mask, descriptor and not chained)):
+            self._identity_disputed = True
+            self.overlay.reset()
+            result = None
         if result is None:
             # Never run LK across a loss: repeated panels can support a
             # convincing stale homography. Reacquire from the snapshot.
@@ -1914,6 +1934,10 @@ class InstantSurfaceTarget:
             # at 1/15 s), reacquire the print just as after an observed loss.
             policy = self.overlay.policy
             horizon = max(policy.max_static_coast_s, policy.max_coast_s) + policy.fade_out_frames / 15.
+            # Timed V2 frames cannot inherit tracked points beyond the live
+            # freshness window, even when the presentation horizon is longer.
+            if self.camera is not None and timestamp_s is not None:
+                horizon = min(horizon, .25)
             interrupted = self._last_frame_id is not None and dt > horizon
             if interrupted:
                 self._prev_px = self._prev_px[:0]
@@ -1974,6 +1998,7 @@ class InstantSurfaceTarget:
 
                 fast.flow_retry_check = confirm_flow
                 fast.surface_flow = lambda: self.camera.surface_flow(self, gray, K)
+                fast.refit_oblique_flow = self.camera.oblique_repair
             if (self.camera is not None and self.camera.views and timestamp_s is not None
                     and exclude_mask is None and not self._cyl_prev_masked and not self._anchor_conflicts
                     and not self._identity_disputed and not self.overlay.policy.allow_unmeasured_render):
@@ -1983,6 +2008,7 @@ class InstantSurfaceTarget:
             finally:
                 fast.flow_retry_check = None
                 fast.surface_flow = None
+                fast.refit_oblique_flow = False
                 self.relocalizer.view_fallback = None
             self._cyl_prev_masked = exclude_mask is not None and bool(exclude_mask.any())
             if result.state == 'tracking':

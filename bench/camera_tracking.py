@@ -127,33 +127,45 @@ class CameraTracking:
                                                  target.verts, target.faces, max_corners=180)
         if len(old) < 24:
             return None
-        px, pts = RigidTracker.flow_between(target._prev_gray, gray, old, anchors, win_size=7)
-        fit = target._planar_solve(px, pts, K)
-        if (fit is None or fit[0] > 1.5 or not target._distinct_support(fit, 24)
-                or not target._plausible_step(*fit[1:3]) or target._planar_disjoint(K, *fit[1:4])):
-            return None
+        # A narrow window can follow just one edge of the print. Only if
+        # the two solves agree but the mount lacks surrounding support,
+        # remeasure from the original corners with a wider, shallower LK.
+        for win, level in ((7, 3), (11, 2)):
+            px, pts = RigidTracker.flow_between(target._prev_gray, gray, old, anchors,
+                                               win_size=win, max_level=level)
+            fit = target._planar_solve(px, pts, K)
+            if (fit is None or not 0 <= fit[0] <= 1.5 or not target._distinct_support(fit, 24)
+                    or not target._plausible_step(*fit[1:3]) or target._planar_disjoint(K, *fit[1:4])
+                    or not self._fits_agree(K, fit, chain)):
+                return None
+            center = K @ fit[2]
+            mount = center[:2] / center[2]
+            hull = cv2.convexHull(fit[3].astype(np.float32))
+            if cv2.pointPolygonTest(hull, (float(mount[0]), float(mount[1])), True) >= 2:
+                if not target._chain_detail_agrees(gray, K, fit):
+                    return None
+                self.dense_fit = fit
+                return fit
+        return None
+
+    @staticmethod
+    def _fits_agree(K, fit, chain):
         center = K @ fit[2]
         other = K @ chain[2]
         if not np.isfinite([center, other]).all() or min(center[2], other[2]) <= .03:
-            return None
-        mount = center[:2] / center[2]
-        hull = cv2.convexHull(fit[3].astype(np.float32))
-        if (cv2.pointPolygonTest(hull, (float(mount[0]), float(mount[1])), True) < 2
-                or np.linalg.norm(mount - other[:2] / other[2]) > 2):
-            return None
+            return False
+        if np.linalg.norm(center[:2] / center[2] - other[:2] / other[2]) > 2:
+            return False
         # Each solution must explain the other's measurements across the
         # print. A single shared logo at the center is insufficient.
         for pose, observations in ((fit, chain), (chain, fit)):
             projected = (observations[4] @ pose[1].T + pose[2]) @ K.T
             if not np.isfinite(projected).all() or (projected[:, 2] <= .03).any():
-                return None
+                return False
             error = np.linalg.norm(projected[:, :2] / projected[:, 2:] - observations[3], axis=1)
             if np.mean(error <= 2.5) < .8:
-                return None
-        if not target._chain_detail_agrees(gray, K, fit):
-            return None
-        self.dense_fit = fit
-        return fit
+                return False
+        return True
 
     def cylinder_fit(self, target, rgb, gray, pixels, descriptors, K, threshold, scale):
         """Send only verified candidates back through ordinary ambiguity and motion checks."""

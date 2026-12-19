@@ -2595,7 +2595,27 @@ class TestFlowRetryOptIn(unittest.TestCase):
         with patch.object(target.hybrid, 'update', side_effect=fake):
             target.update(image, K, frame, timestamp_s=stamp, exclude_mask=mask)
         self.assertIsNone(target.hybrid.fast.flow_retry_check)  # never left installed
+        self.assertFalse(target.hybrid.fast.refit_oblique_flow)
         return seen[0]
+
+    def test_oblique_retry_scope_cleared_even_on_error(self):
+        from unittest.mock import patch
+        target, image, K = self._target()
+        fast = target.hybrid.fast
+        target._last_frame_id = target._last_timestamp_frame_id = 1
+        target._last_timestamp = .033
+        target.camera.oblique_repair = True
+
+        def interrupt(*args, **kwargs):
+            self.assertTrue(fast.refit_oblique_flow)
+            raise RuntimeError('interrupted')
+
+        with patch.object(target.hybrid, 'update', side_effect=interrupt):
+            with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+                target.update(image, K, 2, timestamp_s=.066)
+        self.assertFalse(fast.refit_oblique_flow)
+        self.assertIsNone(fast.flow_retry_check)
+        self.assertIsNone(fast.surface_flow)
 
     def test_callback_only_for_scoped_updates(self):
         from dataclasses import replace
@@ -2782,6 +2802,73 @@ class TestFlowRetryOptIn(unittest.TestCase):
             self.assertEqual(result.statistics['inliers'], expected)
         fast.surface_flow = None
         fast.flow_retry_check = None
+
+    def test_oblique_refit_rechecks_strongest_proposal_once_and_keeps_prior(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from .tracker import RigidTracker
+        target, img, K = self._target()
+        fast = target.hybrid.fast
+
+        def tracks(n):
+            return np.full((n, 2), 100.), np.zeros((n, 3))
+
+        proposals = [tracks(n) for n in (32, 40, 35)]
+        fast.surface_flow = lambda: iter(proposals)
+
+        def run(*, enable=True, inliers=30, error=.7, confirm=True, ordinary=False):
+            fast.refit_oblique_flow = enable
+            fast._last_inliers = 45
+            fast.iteration = 1
+            fast._external_seed = False
+            fast.motion.update(np.eye(3), np.array([0., 0., .5]), dt=.033)
+            fast.previous_gray = np.zeros(img.shape[:2], np.uint8)
+            fast.previous_pixels, fast.previous_points = tracks(45)
+            age = fast._frames_since_fresh_anchor
+            original, refits = [], []
+
+            def solve(px, pt, k, fid, **kw):
+                tight = kw['reproj_threshold'] == 2.
+                if tight:
+                    self.assertIs(px, proposals[1][0])
+                    self.assertIs(pt, proposals[1][1])
+                    self.assertEqual(len(original), 3)
+                    for key in ('prior_pose', 'max_jump_rad', 'max_jump_m'):
+                        self.assertIsNotNone(kw[key])
+                        self.assertIs(kw[key], original[1][key])
+                    refits.append(kw)
+                elif len(pt) >= 24:
+                    original.append(kw)
+                n = inliers if tight else len(pt)
+                stats = dict(inliers=n, medianReprojectionErrorPixels=error if tight else .9,
+                             featureCoverage=.5)
+                res = SimpleNamespace(state='tracking', rotation=np.eye(3), translation=np.array([0., 0., .5]),
+                                      statistics=stats)
+                return res, px[:n], pt[:n]
+
+            def confirm_print(result, *args):
+                return args == (True, 19) and (confirm if refits else ordinary)
+
+            fast.flow_retry_check = confirm_print
+            with patch.object(RigidTracker, 'flow', return_value=tracks(19)), \
+                    patch.object(fast, 'solve', side_effect=solve), \
+                    patch.object(fast, '_match_verified', return_value=tracks(0)):
+                result = fast.update(img, K, run.i, timestamp_s=.033*run.i)
+            run.i += 1
+            self.assertEqual(len(refits), int(enable and not ordinary))
+            self.assertEqual(fast._frames_since_fresh_anchor, age + 1)
+            self.assertEqual(result.statistics['freshInliers'], 0)
+            return result.statistics
+
+        run.i = 1
+        for args in (dict(enable=False), dict(inliers=29), dict(error=.9), dict(confirm=False)):
+            stats = run(**args)
+            self.assertEqual(stats['inliers'], 19)
+            self.assertNotIn('flowRetry', stats)
+        self.assertEqual(run(ordinary=True)['inliers'], 32)
+        stats = run()
+        self.assertTrue(stats['obliqueRefit'] and stats['flowRetry'] and stats['surfaceFlow'])
+        self.assertEqual(stats['flowInliers'], 30)
 
     def test_accepted_retry_fails_closed_on_next_collapse(self):
         from unittest.mock import patch
@@ -2974,6 +3061,100 @@ class TestCameraViews(unittest.TestCase):
         H = self.K @ p[:3, [0, 1, 3]] @ np.linalg.inv(self.K @ pose[:3, [0, 1, 3]])
         return cv2.warpPerspective(self.lock, H, (400, 320))
 
+    def test_planar_capture_gap_expires_v2_flow_at_live_deadline(self):
+        from unittest.mock import patch
+        t, K = self.target, self.K
+        twin = self.lock.copy()
+        twin[80:120, 104:296] = 255 - twin[80:120, 104:296]
+        for dt, image in ((.25, self.lock), (.251, twin), (.251, self.lock)):
+            with self.subTest(dt=dt, original=image is self.lock):
+                t.reset()
+                for i in range(3):
+                    t.update(self.lock, K, i, timestamp_s=i / 16)
+                with patch.object(t, '_planar_acquire', wraps=t._planar_acquire) as acquire:
+                    result, frame = t.update(image, K, 3, timestamp_s=.125 + dt)
+                self.assertEqual(acquire.called, dt > .25)
+                self.assertEqual(t._chain_adjacent, dt <= .25)
+                self.assertEqual(result.state, 'tracking' if image is self.lock else 'lost')
+                self.assertEqual(frame.render_pose is not None, image is self.lock)
+
+    def test_sparse_planar_transfer_checks_scene_and_independent_print(self):
+        from unittest.mock import patch
+        t, K = self.target, self.K
+        for i in range(3):
+            t.update(self.lock, K, i, timestamp_s=i / 20)
+        self.assertGreaterEqual(len(t._prev_px), 24)
+        t._prev_px = t._prev_px[:24]
+        t._prev_obj = t._prev_obj[:24]
+        R = t._last_pose[:3, :3]
+        tr = t._last_pose[:3, 3].copy()
+        tr[0] += .12 * tr[2]
+        fit = (.3, R, tr, t._prev_px[:18] + [48, 0], t._prev_obj[:18])
+        self.assertTrue(t._plausible_step(R, tr))
+        gray = t._prev_gray
+        with patch.object(t, '_snapshot_agrees', return_value=False) as original, \
+                patch.object(t, '_chain_detail_agrees', return_value=False) as detail, \
+                patch.object(t, '_scene_continues', return_value=True) as scene:
+            # At 24 prior tracks, or below the displacement threshold,
+            # the usual pose and identity gates suffice.
+            self.assertTrue(t._planar_transfer_agrees(gray, K, fit, None, True))
+            t._prev_px = t._prev_px[:23]
+            t._prev_obj = t._prev_obj[:23]
+            small = (.3, R, t._last_pose[:3, 3], t._prev_px[:18], t._prev_obj[:18])
+            self.assertTrue(t._planar_transfer_agrees(gray, K, small, None, True))
+            original.assert_not_called()
+            scene.assert_not_called()
+            detail.assert_not_called()
+            self.assertTrue(t._planar_transfer_agrees(gray, K, fit, None, False))
+            self.assertFalse(t._planar_transfer_agrees(gray, K, fit, None, True))
+            detail.return_value = True
+            self.assertTrue(t._planar_transfer_agrees(gray, K, fit, None, True))
+            scene.return_value = False
+            for reacquired in (False, True):
+                self.assertFalse(t._planar_transfer_agrees(gray, K, fit, None, reacquired))
+            scene.return_value = True
+            detail.reset_mock()
+            self.assertFalse(t._planar_transfer_agrees(gray[:-1], K, fit, None, True))
+            mask = np.zeros_like(gray, bool)
+            self.assertFalse(t._planar_transfer_agrees(gray, K, fit, mask, True))
+            t._prev_excluded = True
+            self.assertFalse(t._planar_transfer_agrees(gray, K, fit, None, True))
+            t._prev_excluded = False
+            t._chain_adjacent = False
+            self.assertFalse(t._planar_transfer_agrees(gray, K, fit, None, True))
+            original.return_value = True
+            self.assertTrue(t._planar_transfer_agrees(gray, K, fit, mask, True))
+            detail.assert_not_called()
+
+    def test_rejected_panel_transfer_clears_tracks_and_cannot_teach_gallery(self):
+        from unittest.mock import patch
+        t, K = self.target, self.K
+        for i in range(3):
+            t.update(self.lock, K, i, timestamp_s=i / 20)
+        prior = t._last_pose.copy()
+        t._prev_px = t._prev_px[:20]
+        t._prev_obj = t._prev_obj[:20]
+        tr = prior[:3, 3].copy()
+        tr[0] += .12 * tr[2]
+        fit = (.3, prior[:3, :3], tr, t._prev_px + [48, 0], t._prev_obj)
+        with patch.object(t, '_planar_solve', return_value=None), \
+                patch.object(t, '_planar_chain', return_value=None), \
+                patch.object(t, '_planar_acquire', return_value=fit), \
+                patch.object(t, '_planar_disjoint', return_value=False), \
+                patch.object(t, '_competing_face', return_value=False), \
+                patch.object(t, '_scene_continues', return_value=True), \
+                patch.object(t, '_chain_detail_agrees', return_value=False), \
+                patch.object(t, '_snapshot_agrees', return_value=False):
+            result, frame = t.update(self.lock, K, 3, timestamp_s=.15)
+        self.assertEqual(result.state, 'lost')
+        self.assertIsNone(frame.render_pose)
+        self.assertIsNone(frame.measured_pose)
+        self.assertTrue(t._identity_disputed)
+        self.assertEqual(len(t._prev_px), 0)
+        self.assertIsNone(t._prev_query)
+        self.assertIsNone(t.camera._last_good)
+        np.testing.assert_array_equal(t._last_pose, prior)
+
     def test_cold_planar_search_retries_on_time_change_mask_and_return(self):
         from unittest.mock import patch
         t, K = self.target, self.K
@@ -3042,7 +3223,8 @@ class TestCameraViews(unittest.TestCase):
         for bad in (short, repeated, inconsistent):
             self.assertIsNone(check(proposal=bad))
             self.assertIsNone(check(measured=bad))
-        self.assertIsNone(check(measured=(1.51, *chain[1:])))
+        for error in (1.51, -.1, float('nan')):
+            self.assertIsNone(check(measured=(error, *chain[1:])))
         self.assertIsNone(check(detail=False))
         self.assertIsNone(t.camera.dense_fit)
         self.assertIs(check(), chain)
@@ -3051,6 +3233,46 @@ class TestCameraViews(unittest.TestCase):
         res, _ = t.update(self.lock, K, 3, timestamp_s=.18)
         self.assertNotIn('denseFlow', res.statistics)
         self.assertIsNone(t.camera.dense_fit)
+
+    def test_wider_planar_flow_only_retries_uncovered_mount(self):
+        from unittest.mock import patch
+        from .tracker import RigidTracker
+        t, K = self.target, self.K
+        for i in range(3):
+            t.update(self.lock, K, i, timestamp_s=i*.06)
+        t._prev_px, t._prev_obj = t._prev_px[:16], t._prev_obj[:16]
+        pose, gray = t._last_pose, t._prev_gray
+
+        def fit(xs):
+            px = np.array([(x, y) for x in xs for y in range(120, 201, 20)], float)
+            return .3, pose[:3, :3], pose[:3, 3], px, instant_target._planar_points(px, K, pose)
+
+        chain = fit(range(140, 261, 24))
+        edge = fit(range(210, 261, 10))
+        inconsistent = (*chain[:3], chain[3] + 5., chain[4])
+
+        def attempt(*fits, detail=True):
+            t.camera.dense_fit = None
+            with patch.object(RigidTracker, 'flow_between', return_value=chain[3:]) as flow, \
+                    patch.object(t, '_planar_solve', side_effect=fits), \
+                    patch.object(t, '_chain_detail_agrees', return_value=detail) as verify:
+                result = t.camera.dense_planar_flow(t, gray, K, chain)
+            self.assertEqual([call.kwargs for call in flow.call_args_list],
+                             [dict(win_size=7, max_level=3), dict(win_size=11, max_level=2)][:len(fits)])
+            for call in flow.call_args_list:
+                for arg, seed in zip(call.args, flow.call_args_list[0].args, strict=True):
+                    self.assertIs(arg, seed)
+            self.assertEqual(verify.call_count, int(fits[-1] is chain))
+            self.assertIs(result, t.camera.dense_fit)
+            return result
+
+        self.assertIs(attempt(chain), chain)
+        self.assertIsNone(attempt(chain, detail=False))
+        self.assertIsNone(attempt(inconsistent))
+        for second in (None, edge, inconsistent):
+            self.assertIsNone(attempt(edge, second))
+        self.assertIsNone(attempt(edge, chain, detail=False))
+        self.assertIs(attempt(edge, chain), chain)
 
     def test_dense_planar_recovery_spends_chain_budget_and_respects_rival_veto(self):
         from unittest.mock import patch
