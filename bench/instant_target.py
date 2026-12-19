@@ -1127,6 +1127,26 @@ class InstantSurfaceTarget:
             return candidate
         return tracked
 
+    def _repair_planar_jump(self, gray, K, tracked, flow, points, exclude_mask):
+        """Challenge a sudden, poorly supported jump using the previous print."""
+        if (self.camera is None or exclude_mask is not None or 3 * len(tracked[3]) >= len(self._prev_px)
+                or not self._chain_allowed(gray, exclude_mask) or self._plausible_step(*tracked[1:3])):
+            return None
+        # Missing texture isn't evidence against flow. Require a contradiction
+        # on detail outside the fitted keypoints before trying a second solve.
+        scores = self._chain_detail_scores(gray, K, tracked, 8)
+        if scores is None or not len(scores) or not (scores.max() <= .5 and np.median(scores) < 0):
+            return None
+        cached = self._query_cache
+        proposal = self._planar_chain(gray, K, exclude_mask)
+        if (proposal is None or len(proposal[3]) < 2 * len(tracked[3]) or proposal[0] >= tracked[0]
+                or self._planar_disjoint(K, *proposal[1:4])
+                or not self._scene_continues(gray, K, proposal)
+                or self._competing_face(gray, K, proposal, flow, points, exclude_mask)):
+            self._query_cache = cached
+            return None
+        return proposal
+
     def _account_planar_loss(self, result, dt):
         """Track how long the print has been continuously observed as lost.
 
@@ -1151,6 +1171,7 @@ class InstantSurfaceTarget:
 
     def _planar_update(self, gray, K, frame_id, exclude_mask=None):
         result = None
+        repair = None
         flow = points = None
         chained = False
         descriptor = False
@@ -1175,6 +1196,11 @@ class InstantSurfaceTarget:
             tracked = result
             result = self._check_planar_extrapolation(gray, K, result, flow, points, exclude_mask)
             descriptor = result is not tracked
+            if not descriptor:
+                repair = self._repair_planar_jump(gray, K, tracked, flow, points, exclude_mask)
+                if repair is not None:
+                    result = repair
+                    descriptor = chained = True
         else:
             descriptor = True
             result = None
@@ -1273,6 +1299,8 @@ class InstantSurfaceTarget:
         self._prev_px = pixels.copy()
         self._prev_obj = pts.copy()
         stats = {'inliers': len(pts), 'medianReprojectionErrorPixels': median, 'poseSource': 'planar_ippe'}
+        if repair is not None:
+            stats['planarRepair'] = True
         if self.camera is not None and self.camera.proposal is result:
             stats['viewRecovery'] = True
         return TrackingResult(frame_id, 'tracking', None, R, t, stats)
@@ -1320,6 +1348,8 @@ class InstantSurfaceTarget:
         """Purge rejected evidence without restarting the stream's descriptor cadence."""
         self.overlay.reset()
         self._reanchored = False
+        if self.camera is not None:
+            self.camera.oblique_repair = False
         iteration = self.hybrid.fast.iteration
         self.hybrid.reset()  # Discard flow, pose prior and pending async generation.
         self.hybrid.fast.iteration = iteration
@@ -1493,6 +1523,42 @@ class InstantSurfaceTarget:
                 self._reject_cylinder_lock()
                 return TrackingResult(frame_id, 'lost', 'support_failed_recheck', None, None, stats)
             return result
+        return self._install_cylinder_pose(gray, K, fresh, candidate, timestamp_s)
+
+    def _refresh_oblique_tracks(self, rgb, gray, K, result, support, timestamp_s):
+        """Refresh still-confirmed flow before foreshortening hides the central print."""
+        stats = result.statistics
+        age = self.hybrid.fast._frames_since_fresh_anchor
+        # Give normal ORB a full cycle first. Bound the independent searches
+        # to one per three frames, only on stable, print-confirmed flow.
+        if (age < 6 or age % 3 or self._anchor_conflicts or 'anchorOffsetPixels' in stats
+                or stats.get('poseSource') != 'tracked' or stats.get('flowRetry')
+                or stats.get('freshInliers') != 0 or stats.get('flowInliers', 0) < max(24, 2*support/3)):
+            return result
+        fresh = self.relocalizer.relocalize(gray, K)
+        if (not _accepted(fresh) or len(fresh.hypotheses) != 1 or fresh.inliers < 16
+                or not fresh.inlier_ratio >= .5):
+            return result
+        R, t = fresh.rotation, fresh.translation
+        scale = max(1., gray.shape[0] / 720.)
+        # The broad artwork audit is unreliable here. Require a single
+        # independent solve on the original bank, the same mount location,
+        # and a second check of the original print at that solve.
+        if (not np.isfinite(R).all() or not np.isfinite(t).all() or t[2] <= 0
+                or R[:, 2] @ t < .4 * np.linalg.norm(t)
+                or np.trace(result.rotation.T @ R) < 1 + 2*math.cos(math.radians(20))
+                or abs(t[2] - result.translation[2]) > .1 * result.translation[2]
+                or np.linalg.norm(K[:2] @ (t/t[2] - result.translation/result.translation[2])) > 2*scale
+                or self._fresh_geometry(fresh, K, R, t, scale) is None
+                or len(np.unique(np.rint(fresh.pixels), axis=0)) < 16
+                or not self._cylinder_recovery_agrees(gray, K, fresh, None)
+                or self._cylinder_artwork_conflicts(rgb, K, fresh, None)):
+            return result
+        candidate = self._descriptor_result(fresh, result.frame_id)
+        return self._install_cylinder_pose(gray, K, fresh, candidate, timestamp_s)
+
+    def _install_cylinder_pose(self, gray, K, fresh, candidate, timestamp_s):
+        frame_id = candidate.frame_id
         hybrid = self.hybrid  # the same synchronous reinit a hybrid relocalization performs
         hybrid._seed_fast_from_pose(gray, K, fresh, frame_id, timestamp_s)
         hybrid._remember_pose(candidate.rotation, candidate.translation, frame_id, timestamp_s)
@@ -1626,6 +1692,11 @@ class InstantSurfaceTarget:
                 or np.trace(result.rotation.T @ R) <= 2. or abs(result.translation[2] - t[2]) > .35 * result.translation[2]
                 or R[:, 2] @ t / np.linalg.norm(t) < .7):
             return None
+        return self._descriptor_result(fresh, frame_id)
+
+    @staticmethod
+    def _descriptor_result(fresh, frame_id):
+        R, t = np.asarray(fresh.rotation, np.float64), np.asarray(fresh.translation, np.float64).reshape(3)
         stats = {'correspondences': int(fresh.correspondences), 'inliers': int(fresh.inliers),
                  'inlierRatio': float(fresh.inlier_ratio),
                  'medianReprojectionErrorPixels': fresh.median_reproj_px,
@@ -1682,11 +1753,16 @@ class InstantSurfaceTarget:
             return None
         return np.indices((4, 4))[1-axis].ravel() == (3 if median[axis] > 0 else 0)
 
+    @staticmethod
+    def _oblique_cylinder(result):
+        t = result.translation
+        return result.rotation[:, 2] @ t < .7 * np.linalg.norm(t)
+
     def _cylinder_artwork_conflicts(self, rgb, K, result, exclude_mask, *, band=None):
         """Veto a partial logo match only when the surrounding print contradicts it."""
         R, t = result.rotation, result.translation
         # Avoid an identity veto on strongly foreshortened views.
-        if R[:, 2] @ t < .7 * np.linalg.norm(t):
+        if self._oblique_cylinder(result):
             return False
         cam = self._artwork_points @ R.T + t
         # Convexity makes front-facing facets self-occlusion free.
@@ -1871,10 +1947,18 @@ class InstantSurfaceTarget:
             support = self.hybrid.fast._last_inliers
             fast = self.hybrid.fast
             fast.flow_retry_check = None
-            if self._flow_retry_eligible(exclude_mask, frame_id, timestamp_s, dt):
-                fast.flow_retry_check = lambda r, alt=False: (
-                    self._cylinder_recovery_agrees(gray, K, r, None)
-                    and not (alt and self._cylinder_artwork_conflicts(rgb, K, r, None)))
+            retry_eligible = self._flow_retry_eligible(exclude_mask, frame_id, timestamp_s, dt)
+            if retry_eligible:
+                def confirm_flow(r, alt=False, replacing=0):
+                    # Protect a supported fit where the artwork audit is unavailable.
+                    # After an oblique repair, unconfirmed flow already has to be
+                    # rejected; a new print-confirmed solve can still rescue it.
+                    if replacing >= 24 and not self.camera.oblique_repair and self._oblique_cylinder(r):
+                        return False
+                    return (self._cylinder_recovery_agrees(gray, K, r, None)
+                            and not (alt and self._cylinder_artwork_conflicts(rgb, K, r, None)))
+
+                fast.flow_retry_check = confirm_flow
                 fast.surface_flow = lambda: self.camera.surface_flow(self, gray, K)
             if (self.camera is not None and self.camera.views and timestamp_s is not None
                     and exclude_mask is None and not self._cyl_prev_masked and not self._anchor_conflicts
@@ -1926,6 +2010,13 @@ class InstantSurfaceTarget:
                         # Weak descriptor reacquisition after a live gap needs
                         # current print support, not just a fresh pose fit.
                         reason = 'cylinder_reacquire_unsupported'
+                    # At a steep angle the artwork check cannot corroborate a
+                    # repair. Even a large cluster of later LK inliers can slide
+                    # around the rim. Keep checking the original print until a
+                    # fresh acquisition replaces those tracks.
+                    if (not reason and self.camera is not None and self.camera.oblique_repair
+                            and not acquired and not self._cylinder_recovery_agrees(gray, K, result, exclude_mask)):
+                        reason = 'cylinder_repair_unverified'
                     if reason:
                         # A rejected pose cannot establish or resolve a conflict.
                         # Apply the gap rule to the last accepted evidence.
@@ -1936,9 +2027,17 @@ class InstantSurfaceTarget:
                         self._flow_gap = False
                         result = self._guard_cylinder_support(
                             rgb, gray, K, result, support, gap, frame_id, timestamp_s, dt, exclude_mask)
-                        if result.state == 'tracking' and result.statistics.get('flowRetry'):
-                            # Narrow-window repair: a later collapse the print rejects fails closed.
-                            self._reanchored = True
+                        if result.state == 'tracking' and self.camera is not None:
+                            if retry_eligible and self.camera.oblique_repair and not acquired:
+                                result = self._refresh_oblique_tracks(rgb, gray, K, result, support, timestamp_s)
+                            if acquired or result.statistics.get('anchorFreshPose'):
+                                self.camera.oblique_repair = False
+                            if result.statistics.get('flowRetry'):
+                                self._reanchored = True
+                                # Another flow-only correction can face the camera
+                                # again without replacing the original tracks.
+                                if self._oblique_cylinder(result):
+                                    self.camera.oblique_repair = True
             else:
                 self._mark_cylinder_gap()
         if result.reason == 'out_of_order_frame':
@@ -1960,6 +2059,8 @@ class InstantSurfaceTarget:
         method = stats.get('poseSource', 'none')
         if stats.get('viewRecovery'):
             method = 'learned_view'
+        elif stats.get('planarRepair'):
+            method = 'planar_chain'
         elif stats.get('flowRetry'):
             method = 'surface_flow' if stats.get('surfaceFlow') else 'narrow_flow'
         self.tracking_metrics = dict(tracking_engine='v2' if self.camera is not None else 'classic',

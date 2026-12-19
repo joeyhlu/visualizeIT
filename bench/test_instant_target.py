@@ -2647,6 +2647,43 @@ class TestFlowRetryOptIn(unittest.TestCase):
         self.assertIsNone(fast.flow_retry_check)
         self.assertIsNone(target.relocalizer.view_fallback)
 
+    def test_affine_retry_remeasures_from_original_and_rejects_reflections(self):
+        from unittest.mock import patch
+        from .camera_tracking import CameraTracking
+        target, _, K = self._target()
+        fast = target.hybrid.fast
+        original = fast.previous_pixels.copy()
+        # Give exactly one search patch a peak. The first pass finds a
+        # slightly sheared print; one mismatched point should be trimmed.
+        x, y = np.meshgrid(np.linspace(-.02, .02, 6), np.linspace(-.02, .02, 5))
+        points = np.column_stack((x.ravel(), y.ravel(), np.zeros(x.size)))
+        R, t = target.overlay.last_measured_R, target.overlay.last_measured_t
+        q = (points @ R.T + t) @ K.T
+        source = q[:, :2] / q[:, 2:]
+
+        def propose(warp, n):
+            pixels = source @ warp[:, :2].T + warp[:, 2]
+            pixels[14] += (9., -8.)
+            first = pixels[:n], points[:n]
+            second = original, fast.previous_points
+            peaks = [(0., .8, (0, 0), (10, 10))] + [(0., .1, (0, 0), (0, 0))] * 9
+            with patch.object(cv2, 'minMaxLoc', side_effect=peaks), \
+                    patch.object(CameraTracking, '_aligned_flow', side_effect=[first, second]) as measure:
+                proposals = list(CameraTracking.surface_flow(target, fast.previous_gray, K))
+            self.assertIs(proposals[0], first)
+            np.testing.assert_array_equal(fast.previous_pixels, original)
+            if len(proposals) == 2:
+                self.assertIs(proposals[1], second)
+                self.assertIs(measure.call_args.args[0], fast)
+                np.testing.assert_allclose(measure.call_args.args[2], warp, atol=1e-8)
+            return len(proposals)
+
+        warp = np.array([[1., .15, -14.], [.08, .83, 11.]])
+        self.assertEqual(propose(warp, 30), 2)
+        self.assertEqual(propose(warp, 24), 1)  # only 23 survive trimming
+        self.assertEqual(propose(np.array([[-1., 0., 400.], [0., 1., 0.]]), 30), 1)
+        self.assertEqual(propose(np.array([[.2, 0., 160.], [0., 1., 0.]]), 30), 1)
+
     def test_retry_requires_confirmation_and_stronger_support(self):
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -2698,6 +2735,22 @@ class TestFlowRetryOptIn(unittest.TestCase):
         self.assertEqual(fast._frames_since_fresh_anchor, age+1)
         self.assertEqual(run(lambda r, *a: r.statistics['inliers'] >= 24, last=20).statistics['inliers'], 19)
         self.assertNotIn(11, wins)
+        # The narrow retry (41) fails confirmation. A sheared fit can
+        # replace the original 19 only if it retains at least 30 of 45.
+        for n, expected in ((29, 19), (30, 30)):
+            fast.surface_flow = lambda: [(np.zeros((n, 2)) + 100., np.zeros((n, 3)))]
+            result = run(lambda r, *a: a == (True, 19) and r.statistics['inliers'] == n)
+            self.assertEqual(result.statistics['inliers'], expected)
+            self.assertEqual(bool(result.statistics.get('surfaceFlow')), expected == 30)
+            self.assertEqual(result.statistics['freshInliers'], 0)
+        # Freshly projected reseed points have no flow history. Protect the
+        # first existing solve; the next step may use transformed flow again.
+        fast.seed_external_pose(fast.previous_gray, fast.previous_pixels, fast.previous_points,
+                                np.eye(3), np.array([0., 0., .5]), descriptor_inliers=45)
+        for expected in (19, 30):
+            result = run(lambda r, *a: r.statistics['inliers'] == 30)
+            self.assertEqual(result.statistics['inliers'], expected)
+        fast.surface_flow = None
         fast.flow_retry_check = None
 
     def test_accepted_retry_fails_closed_on_next_collapse(self):
@@ -2731,6 +2784,122 @@ class TestFlowRetryOptIn(unittest.TestCase):
         step(img2, 1, dict(base, flowInliers=41, inliers=41))
         self.assertFalse(target._reanchored)
 
+    def test_oblique_repair_needs_original_print_even_if_support_stays_high(self):
+        from unittest.mock import patch
+        from .tracker import TrackingResult
+        target, img, K = self._target()
+        pose = _pose(yaw=60, depth=target.initial_pose[2, 3])
+        stats = dict(poseSource='tracked', inliers=80, flowInliers=80, freshInliers=0)
+
+        def step(i, *, repair=False, agrees=False, acquired=False):
+            values = dict(stats, flowRetry=repair, surfaceFlow=repair)
+            if acquired:
+                values.update(poseSource='relocalized', freshInliers=80, flowInliers=0)
+            result = TrackingResult(i, 'tracking', None, pose[:3, :3], pose[:3, 3], values)
+            target.hybrid.fast._last_inliers = 80
+            with patch.object(target.hybrid, 'update', return_value=result), \
+                    patch.object(target, '_verify_cylinder_anchor', return_value=result), \
+                    patch.object(target, '_cylinder_recovery_agrees', return_value=agrees):
+                return target.update(img, K, i, timestamp_s=i*.06)
+
+        step(1, repair=True, agrees=True)
+        self.assertTrue(target.camera.oblique_repair)
+        # Turning back toward the camera doesn't make flow a fresh acquisition.
+        pose = target.initial_pose
+        self.assertEqual(step(2, repair=True, agrees=True)[0].state, 'tracking')
+        self.assertTrue(target.camera.oblique_repair)
+        lost, frame = step(3)
+        self.assertEqual(lost.reason, 'cylinder_repair_unverified')
+        self.assertIsNone(frame.render_pose)
+        self.assertFalse(target.camera.oblique_repair)
+        self.assertTrue(target._flow_gap)
+        # Independent descriptor support ends the dependency on repaired flow.
+        target.camera.oblique_repair = True
+        self.assertEqual(step(4, acquired=True)[0].state, 'tracking')
+        self.assertFalse(target.camera.oblique_repair)
+        target.camera.oblique_repair = True
+        target.reset()
+        self.assertFalse(target.camera.oblique_repair)
+
+    def test_oblique_refresh_requires_an_independent_matching_lock(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+        from .relocalizer import RelocalizationResult
+        from .tracker import TrackingResult
+
+        target, img, K = self._target()
+        fast = target.hybrid.fast
+        pose = _pose(yaw=60, depth=target.initial_pose[2, 3])
+        R, t = pose[:3, :3], pose[:3, 3]
+        points = target.verts.reshape(13, 13, 3)[2:12:3, 3:11:2].reshape(-1, 3)
+        pixels = _project(points, K, pose)
+        fresh = RelocalizationResult(True, R, t, 16, 0., False, hypotheses=[object()],
+                                     points_3d=points, pixels=pixels, correspondences=32, inlier_ratio=.5)
+        stats = dict(poseSource='tracked', flowInliers=80, freshInliers=0, inliers=80)
+        frame_id = 0
+
+        def step(answer=fresh, *, age=6, print_ok=True, conflict=False, mask=None,
+                 oblique=True, dt=.05, **extra):
+            nonlocal frame_id
+            frame_id += 1
+            target.camera.oblique_repair = oblique
+            target._reanchored = True
+            fast._last_inliers = 80
+            fast._frames_since_fresh_anchor = age
+            tracked = TrackingResult(frame_id, 'tracking', None, R, t, dict(stats, **extra))
+            with patch.object(target.hybrid, 'update', return_value=tracked), \
+                    patch.object(target, '_verify_cylinder_anchor', return_value=tracked), \
+                    patch.object(target, '_cylinder_recovery_agrees',
+                                 side_effect=lambda g, k, fit, m: fit is tracked or print_ok), \
+                    patch.object(target, '_cylinder_artwork_conflicts', return_value=conflict), \
+                    patch.object(target.relocalizer, 'relocalize', return_value=answer) as search:
+                result, _ = target.update(img, K, frame_id, timestamp_s=target._last_timestamp + dt,
+                                          exclude_mask=mask)
+            return result, search
+
+        before = fast.previous_pixels
+        step(oblique=False)[1].assert_not_called()
+        for skip in (dict(age=3), dict(age=7), dict(dt=.251), dict(flowRetry=True), dict(freshInliers=1),
+                     dict(flowInliers=53, inliers=53),
+                     dict(anchorOffsetPixels=[1, 2]), dict(mask=np.ones(img.shape[:2], bool))):
+            result, search = step(**skip)
+            search.assert_not_called()
+            self.assertTrue(target.camera.oblique_repair)
+        step()[1].assert_not_called()  # preceding mask
+
+        def rotated(yaw):
+            changed = _pose(yaw=yaw, depth=t[2])
+            return replace(fresh, rotation=changed[:3, :3], pixels=_project(points, K, changed))
+
+        for options in (dict(answer=replace(fresh, ambiguous=True)),
+                        dict(answer=replace(fresh, hypotheses=[object(), object()])),
+                        dict(answer=replace(fresh, inliers=15, pixels=pixels[:15], points_3d=points[:15])),
+                        dict(answer=replace(fresh, inlier_ratio=.49)),
+                        dict(answer=replace(fresh, translation=t + [.01, 0, 0])),
+                        dict(answer=replace(fresh, translation=t * 1.2)),
+                        dict(answer=rotated(67)),  # facing below .4, even with matching geometry
+                        dict(answer=rotated(39)),  # more than 20 degrees from confirmed flow
+                        dict(answer=replace(fresh, pixels=pixels + 5)),
+                        dict(answer=replace(fresh, pixels=pixels[:1].repeat(16, axis=0),
+                                            points_3d=points[:1].repeat(16, axis=0))),
+                        dict(print_ok=False), dict(conflict=True)):
+            result, search = step(**options)
+            search.assert_called_once()
+            self.assertEqual(result.statistics['poseSource'], 'tracked')
+            self.assertTrue(target.camera.oblique_repair)
+            self.assertIs(fast.previous_pixels, before)
+            self.assertEqual(fast._frames_since_fresh_anchor, 6)
+        result, search = step(age=9)
+        search.assert_called_once()
+        self.assertTrue(result.statistics['anchorFreshPose'])
+        self.assertEqual(target.tracking_metrics['tracking_method'], 'relocalized')
+        self.assertEqual(target.tracking_metrics['tracking_inliers'], 16)
+        self.assertFalse(target.camera.oblique_repair)
+        self.assertIsNot(fast.previous_pixels, before)
+        self.assertTrue(fast._external_seed)
+        self.assertEqual(fast._frames_since_fresh_anchor, 0)
+        self.assertFalse(target.camera.views)
+
     def test_alternative_checked_against_artwork_conflict(self):
         from unittest.mock import patch
         from .tracker import TrackingResult
@@ -2747,6 +2916,18 @@ class TestFlowRetryOptIn(unittest.TestCase):
         with patch.object(target, '_cylinder_recovery_agrees', return_value=True), \
                 patch.object(target, '_cylinder_artwork_conflicts', return_value=False):
             self.assertTrue(cb(res, True))
+            self.assertTrue(cb(res, True, 24))
+            steep = _pose(yaw=60, depth=t[2])
+            tilted = TrackingResult(3, 'tracking', None, steep[:3, :3], steep[:3, 3], {})
+            self.assertTrue(cb(tilted, True, 0))   # no ordinary fit
+            self.assertTrue(cb(tilted, True, 23))  # too few ordinary inliers
+            self.assertFalse(cb(tilted, True, 24))
+            # Already dependent on oblique flow: an unconfirmed ordinary
+            # measurement cannot render, but the new proposal must still pass.
+            target.camera.oblique_repair = True
+            self.assertTrue(cb(tilted, True, 24))
+            with patch.object(target, '_cylinder_recovery_agrees', return_value=False):
+                self.assertFalse(cb(tilted, True, 24))
 
 
 class TestCameraViews(unittest.TestCase):
@@ -2762,6 +2943,67 @@ class TestCameraViews(unittest.TestCase):
         p = _pose(yaw=yaw, depth=pose[2, 3])
         H = self.K @ p[:3, [0, 1, 3]] @ np.linalg.inv(self.K @ pose[:3, [0, 1, 3]])
         return cv2.warpPerspective(self.lock, H, (400, 320))
+
+    def test_planar_jump_needs_contradiction_and_stronger_verified_chain(self):
+        from unittest.mock import patch
+        t, K = self.target, self.K
+        for i in range(3):
+            t.update(self.lock, K, i, timestamp_s=i*.06)
+        gray = t._prev_gray
+        t._prev_px = t._prev_px[:37]
+        t._prev_obj = t._prev_obj[:37]
+        near = t._last_pose
+        jump = _pose(yaw=50, depth=near[2, 3])
+
+        def fit(pose, n, error):
+            return error, pose[:3, :3], pose[:3, 3], t._prev_px[:n], t._prev_obj[:n]
+
+        suspect = fit(jump, 12, 1.2)
+        stronger = fit(near, 24, .3)
+        t._query_cache = None
+
+        def attempt(old=suspect, new=stronger, scores=(-.2,), scene=True, competing=False,
+                    disjoint=False, mask=None):
+            def chain(*args):
+                t._query_cache = 'temporary'
+                return new
+            with patch.object(t, '_planar_chain', side_effect=chain), \
+                    patch.object(t, '_chain_detail_scores', return_value=np.asarray(scores)), \
+                    patch.object(t, '_scene_continues', return_value=scene), \
+                    patch.object(t, '_competing_face', return_value=competing), \
+                    patch.object(t, '_planar_disjoint', return_value=disjoint):
+                return t._repair_planar_jump(gray, K, old, *old[3:], mask)
+
+        for case in (dict(old=fit(near, 12, 1.2)), dict(old=fit(jump, 13, 1.2)),
+                     dict(scores=()), dict(scores=(0.,)), dict(scores=(-1., -1., .6)),
+                     dict(scores=(np.nan,)), dict(mask=np.zeros_like(gray, bool)), dict(new=None),
+                     dict(new=fit(near, 23, .3)), dict(new=fit(near, 24, 1.2)),
+                     dict(scene=False), dict(competing=True), dict(disjoint=True)):
+            with self.subTest(case=list(case)):
+                self.assertIsNone(attempt(**case))
+                self.assertIsNone(t._query_cache)
+        self.assertIs(attempt(), stronger)
+        self.assertEqual(t._query_cache, 'temporary')
+        t._chain_adjacent = False
+        self.assertIsNone(attempt())
+        t._chain_adjacent = True
+        t.camera = None
+        self.assertIsNone(attempt())  # Classic
+
+    def test_planar_repair_consumes_chain_budget_and_does_not_teach_gallery(self):
+        from unittest.mock import patch
+        t, K = self.target, self.K
+        for i in range(3):
+            t.update(self.lock, K, i, timestamp_s=i*.06)
+        current = t._last_pose
+        repair = (.25, current[:3, :3], current[:3, 3], t._prev_px, t._prev_obj)
+        with patch.object(t, '_repair_planar_jump', return_value=repair):
+            result, frame = t.update(self.lock, K, 3, timestamp_s=.18)
+        self.assertTrue(result.statistics['planarRepair'])
+        self.assertEqual(t._chain_run, 1)
+        self.assertIsNone(t.camera._last_good)
+        self.assertEqual(t.tracking_metrics['tracking_method'], 'planar_chain')
+        self.assertIsNotNone(frame.measured_pose)
 
     def test_verified_view_can_relock_after_loss_without_original_descriptors(self):
         from unittest.mock import patch

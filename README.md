@@ -2,6 +2,8 @@
 
 ## Run VisualizeIT AR Studio locally
 
+Studio V2 starts a camera lock from one view of a flat or cylindrical surface. It can learn up to six additional views during that lock. **Classic** remains available in **Camera / photo**. The engine selector applies to the next camera lock; opening a photo and playing a prepared clip use their existing paths.
+
 On Windows, double-click **[Start_VisualizeIT_Studio.bat](Start_VisualizeIT_Studio.bat)**. Leave the terminal open and use [http://127.0.0.1:8765/](http://127.0.0.1:8765/). The launcher uses `.venv` when present, then the current user's Python 3.10 installation, then `python` on PATH. To start without opening a browser or choose another port, run `./Start_VisualizeIT_Studio.bat --no-open --port 8766`.
 
 For a fresh Windows environment, run these commands from the repository root with Python 3.10 and a working OpenGL graphics driver:
@@ -16,7 +18,19 @@ py -3.10 -m venv .venv
 2. Choose **Flat decal**, enter `neon shield` and click **Generate design**. Drag the artwork to reposition it. **Foreground mask** and **Split view** let you inspect occlusion. The local design presets work without a provider key.
 3. Click **Save PNG** below the viewport to download the composited frame. The PNG link in the design panel exports the artwork alone.
 
-To verify the local server, renderer and playback cache, run `.\.venv\Scripts\python.exe -m unittest bench.test_studio_server bench.test_recorded_cache bench.test_gpu_overlay` in a separate terminal. See [recorded playback checks](bench/OFFLINE_PIPELINE.md#prepared-studio-playback) for the browser benchmark. Prepared playback uses cached measurements and is not a live-camera FPS test.
+To try Studio without a camera or recording, open [the sample card](docs/sample-card.png) as a photo. Choose **Flat** and draw a box around the entire green card, including the border.
+
+For a live test, choose **Camera / photo** → **Start camera**, grant access, and frame a distinctive printed label. Set the surface and width, draw a tight box around the print and click **Lock selection**. Start facing the label and turn it slowly. If the artwork disappears, show the same print again. **Select again** starts a new lock without switching cameras. Fast turns and nearly edge-on labels can still lose tracking.
+
+On five development recordings at a simulated 20 Hz, V2 placed the design accurately on 65 of 70 movement frames, up from 58 with Classic. Both managed 23 of 103 turns. In a separate real-time Chrome run, V2 showed an accurate overlay on 83 of 218 visible source frames. The browser skipped many frames. Physical-camera performance remains unverified.
+
+Run `.\.venv\Scripts\python.exe scripts\check_studio_camera.py` for a synthetic movement, rotation and blackout comparison without camera access. See [Studio V2 results and limitations](docs/studio-v2.md) for the matched recording tests, browser checks and scoring rules.
+
+To verify the local server, renderer and playback cache, run `.\.venv\Scripts\python.exe -m unittest bench.test_studio_server bench.test_recorded_cache bench.test_gpu_overlay` in a separate terminal. Prepared playback uses cached measurements and cannot establish live-camera speed.
+
+## Build the Studio ZIP
+
+From a checkout of `v2`, run `py -3.10 scripts\package_studio.py`. This creates `dist\VisualizeIT-Studio-V2.zip` with the launcher, sample card, Studio source and camera checks. Extract it before launching. The recipient needs the Python packages listed above. Recordings and local settings are excluded. See [recorded playback checks](bench/OFFLINE_PIPELINE.md#prepared-studio-playback) for the separate browser benchmark.
 
 ## Other prototypes
 

@@ -16,6 +16,7 @@ class CameraTracking:
     def __init__(self):
         self.views = deque(maxlen=6)
         self.proposal = None
+        self.oblique_repair = False
         self._last_good = None
         self._last_attempt = -np.inf
 
@@ -27,7 +28,7 @@ class CameraTracking:
         if (stamp is None or mask is not None or frame.display_state != 'TRACKING'
                 or frame.measured_pose is None or target.overlay.policy.allow_unmeasured_render
                 or target._identity_disputed or target._flow_gap or target._reanchored
-                or stats.get('viewRecovery') or stats.get('flowRetry')
+                or stats.get('viewRecovery') or stats.get('flowRetry') or stats.get('planarRepair')
                 or stats.get('inliers', 0) < 20 or (target.shape == 'cylinder' and target._anchor_conflicts)):
             return
         self._last_good = result.frame_id, stamp
@@ -49,8 +50,8 @@ class CameraTracking:
               or target._cylinder_artwork_conflicts(rgb, K, result, None)):
             return
 
-        # Only retain descriptors whose rays hit the registered surface. Crop
-        # the extraction work and keep background pixels out of the gallery.
+        # Limit keypoint centers to the projected surface. A foreground
+        # occluder can still fall inside, so recovery must check the lock print.
         projected = (target.verts @ R.T + t) @ K.T
         if not np.isfinite(projected).all() or (projected[:, 2] <= .03).any():
             return
@@ -137,11 +138,39 @@ class CameraTracking:
                     continue
                 warp = rot.copy()
                 warp[1] *= (2*ry+1)/(2*dy+1)
-                warp[:, 2] += [loc[0]+x0, loc[1]+y0+ry-warp[1, :2] @ [x, y]-warp[1, 2]]
+                warp[:, 2] = [loc[0]+x0+dx, loc[1]+y0+ry] - warp[:, :2] @ [x, y]
                 proposals.append((peak, warp))
         for _, warp in sorted(proposals, key=lambda p: -p[0])[:2]:
-            aligned = cv2.warpAffine(fast.previous_gray, warp, (w, h))
-            start = fast.previous_pixels @ warp[:, :2].T + warp[:, 2]
-            inverse = np.linalg.inv(np.vstack((warp, [0., 0., 1.])))
-            yield RigidTracker.flow_between(aligned, gray, start, fast.previous_points,
-                                            pixel_to_native=inverse, max_level=1, win_size=11)
+            flow = CameraTracking._aligned_flow(fast, gray, warp)
+            yield flow
+            pixels, points = flow
+            if len(points) < 24:
+                continue
+            # Rotation and foreshortening can shear the observed print. Fit one
+            # local affine proposal from the first measurement, then measure
+            # again from the original pixels. Never count the same track twice.
+            camera = points @ R.T + t
+            if (camera[:, 2] <= .03).any():
+                continue
+            source = np.column_stack(((camera @ K[:2].T) / camera[:, 2:], np.ones(len(points))))
+            try:
+                estimate = np.linalg.lstsq(source, pixels, rcond=None)[0]
+                keep = np.linalg.norm(source @ estimate - pixels, axis=1) < 3.
+                if keep.sum() < 24 or 2*keep.sum() < len(points):
+                    continue
+                refined = np.linalg.lstsq(source[keep], pixels[keep], rcond=None)[0].T
+                stretch = np.linalg.svd(refined[:, :2], compute_uv=False)
+            except np.linalg.LinAlgError:
+                continue
+            if stretch[0] > 1.6 or stretch[1] < .45 or np.linalg.det(refined[:, :2]) <= 0:
+                continue
+            yield CameraTracking._aligned_flow(fast, gray, refined)
+
+    @staticmethod
+    def _aligned_flow(fast, gray, warp):
+        h, w = gray.shape
+        aligned = cv2.warpAffine(fast.previous_gray, warp, (w, h))
+        start = fast.previous_pixels @ warp[:, :2].T + warp[:, 2]
+        inverse = np.linalg.inv(np.vstack((warp, [0., 0., 1.])))
+        return RigidTracker.flow_between(aligned, gray, start, fast.previous_points,
+                                         pixel_to_native=inverse, max_level=1, win_size=11)

@@ -192,6 +192,7 @@ class PredictiveRigidTracker(FastRigidTracker):
         self.max_jump_m = float(max_jump_m)
         self.grace_age = 0
         self._last_inliers = 0
+        self._external_seed = False
         # Optional per-call opt-in (set by the owner): agreement check on a candidate result.
         self.flow_retry_check = None
         self.surface_flow = None
@@ -225,6 +226,7 @@ class PredictiveRigidTracker(FastRigidTracker):
         self.search_pixels = None
         self.search_failures = 0
         self._last_inliers = 0
+        self._external_seed = False
         self._frames_since_fresh_anchor = 0
         self._verified_frame_id = None
         self._verified_timestamp_s = None
@@ -244,6 +246,7 @@ class PredictiveRigidTracker(FastRigidTracker):
         self.search_pixels = pixels.copy()
         self.lost = False
         self._last_inliers = int(descriptor_inliers)
+        self._external_seed = True
         self.motion.update(R, t, dt=1.0 / self.fps_hint)
         if frame_id is not None:
             self._last_frame_id = self._verified_frame_id = int(frame_id)
@@ -554,10 +557,12 @@ class PredictiveRigidTracker(FastRigidTracker):
         # a small window / shallow pyramid through the ordinary solver and guards, and keep
         # it only with strictly stronger, independently confirmed support.
         check = self.flow_retry_check
+        collapsed = False
         if (check is not None and chosen is not None and has_temporal and self._last_inliers >= 24
                 and chosen[0].statistics.get('freshInliers', 0) == 0
                 and chosen[0].statistics.get('flowInliers', 0) == len(chosen[2])
                 and len(chosen[2]) < 2 * self._last_inliers / 3 and not check(chosen[0])):
+            collapsed = True
             retry_px, retry_pt = super(FastRigidTracker, self).flow(
                 gray, initial_pixels=None, fb_threshold=fb_thr, max_level=1, win_size=11)
             if exclude_mask is not None and len(retry_pt):
@@ -571,10 +576,15 @@ class PredictiveRigidTracker(FastRigidTracker):
                             and flow_rejection(alt[0]) is None and check(alt[0], True)):
                         alt[0].statistics.update(freshInliers=0, flowInliers=n_alt, flowRetry=True)
                         chosen = alt
+                        collapsed = False
 
-        # When the ordinary solve failed, a registration of the previous print can
-        # supply a new LK search region. Never count these as descriptor matches.
-        if (chosen is None and check is not None and self.surface_flow is not None
+        # If ordinary flow failed or its support is still in dispute, register the
+        # previous print and remeasure. These are never descriptor matches.
+        # Immediately after a descriptor reseed the projected surface points
+        # haven't survived a single flow step. A warp can align many of them
+        # together, so their count cannot justify replacing an existing fit.
+        if ((chosen is None or (collapsed and not self._external_seed))
+                and check is not None and self.surface_flow is not None
                 and has_temporal and self._last_inliers >= 24 and exclude_mask is None):
             for px, pt in self.surface_flow():
                 if len(pt) < 24:
@@ -582,7 +592,11 @@ class PredictiveRigidTracker(FastRigidTracker):
                 alt = self.solve(px, pt, k, frame_id, **solve_kw)
                 if not isinstance(alt, tuple) or len(alt[2]) < 24 or flow_rejection(alt[0]) is not None:
                     continue
-                if check(alt[0], True):
+                if collapsed and (len(alt[2]) <= len(chosen[2]) or 3 * len(alt[2]) < 2 * self._last_inliers):
+                    continue
+                # Let the owner require stronger identity evidence when a
+                # transformed search would displace a measured solution.
+                if check(alt[0], True, len(chosen[2]) if collapsed else 0):
                     alt[0].statistics.update(freshInliers=0, flowInliers=len(alt[2]),
                                              flowRetry=True, surfaceFlow=True)
                     chosen = alt
@@ -612,6 +626,7 @@ class PredictiveRigidTracker(FastRigidTracker):
             self.lost = False
             self.grace_age = 0
             self._last_inliers = int(result.statistics.get('inliers', len(ret_pt)))
+            self._external_seed = False
             self.search_failures = 0
             self.search_pixels = ret_px.copy()
             if exhausted_interval:
