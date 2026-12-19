@@ -6,7 +6,7 @@ from collections import deque
 import cv2
 import numpy as np
 
-from .relocalizer import ReferenceView, extract_rootsift, rasterize_surface_points
+from .relocalizer import ReferenceView, extract_rootsift, rasterize_surface_points, seed_dense_surface_tracks
 from .tracker import RigidTracker
 
 
@@ -16,19 +16,51 @@ class CameraTracking:
     def __init__(self):
         self.views = deque(maxlen=6)
         self.proposal = None
+        self.dense_fit = None
         self.oblique_repair = False
         self._last_good = None
         self._last_attempt = -np.inf
+        self._misses = 0
+        self._last_search = None
+
+    @staticmethod
+    def _thumbnail(gray):
+        return cv2.resize(gray, (80, 60), interpolation=cv2.INTER_AREA)
+
+    def defer_search(self, target, gray, K, frame_id, stamp, mask):
+        """Bound repeated cold searches on similar frames. Never supply a pose."""
+        if (self._last_search is None or stamp is None or mask is not None
+                or target.overlay.state != 'LOST' or target.overlay.policy.allow_unmeasured_render
+                or target._last_frame_id + 1 != frame_id):
+            return False
+        previous, start, shape, camera, thumb = self._last_search
+        # Search again on the third submission or at 180 ms of capture time,
+        # whichever comes first. Always compare against the last actual scan.
+        if (frame_id - previous >= 3 or not 0 < stamp - start < .18
+                or gray.shape != shape or not np.array_equal(K, camera)):
+            return False
+        change = cv2.absdiff(self._thumbnail(gray), thumb)
+        # A small returning label can disappear into a whole-frame average.
+        return change.mean() < 12 and change.reshape(12, 5, 16, 5).mean(axis=(1, 3)).max() < 48
 
     def observe(self, target, rgb, gray, K, result, frame, stamp, mask):
         stats = result.statistics
         if result.reason == 'out_of_order_frame':
             return
+        if (stamp is not None and mask is None and frame.display_state == 'LOST'
+                and result.state == 'lost' and not target.overlay.policy.allow_unmeasured_render):
+            self._misses += 1
+            if self._misses >= 5 and result.reason != 'search_deferred':
+                self._last_search = result.frame_id, stamp, gray.shape, K.copy(), self._thumbnail(gray)
+        else:
+            self._misses = 0
+            self._last_search = None
         previous, self._last_good = self._last_good, None
         if (stamp is None or mask is not None or frame.display_state != 'TRACKING'
                 or frame.measured_pose is None or target.overlay.policy.allow_unmeasured_render
                 or target._identity_disputed or target._flow_gap or target._reanchored
                 or stats.get('viewRecovery') or stats.get('flowRetry') or stats.get('planarRepair')
+                or self.dense_fit is not None
                 or stats.get('inliers', 0) < 20 or (target.shape == 'cylinder' and target._anchor_conflicts)):
             return
         self._last_good = result.frame_id, stamp
@@ -82,6 +114,46 @@ class CameraTracking:
                 self.proposal = fit
                 return fit
         return None
+
+    def dense_planar_flow(self, target, gray, K, chain):
+        """Remeasure a sparse face using corners on its last confirmed projection.
+
+        A plausible descriptor chain with inadequate detail can nominate the
+        face, but cannot initialize LK or contribute votes to the flow solve.
+        """
+        if len(target._prev_px) >= 24 or not target._distinct_support(chain, 24):
+            return None
+        old, anchors = seed_dense_surface_tracks(target._prev_gray, target._prev_K, target._last_pose,
+                                                 target.verts, target.faces, max_corners=180)
+        if len(old) < 24:
+            return None
+        px, pts = RigidTracker.flow_between(target._prev_gray, gray, old, anchors, win_size=7)
+        fit = target._planar_solve(px, pts, K)
+        if (fit is None or fit[0] > 1.5 or not target._distinct_support(fit, 24)
+                or not target._plausible_step(*fit[1:3]) or target._planar_disjoint(K, *fit[1:4])):
+            return None
+        center = K @ fit[2]
+        other = K @ chain[2]
+        if not np.isfinite([center, other]).all() or min(center[2], other[2]) <= .03:
+            return None
+        mount = center[:2] / center[2]
+        hull = cv2.convexHull(fit[3].astype(np.float32))
+        if (cv2.pointPolygonTest(hull, (float(mount[0]), float(mount[1])), True) < 2
+                or np.linalg.norm(mount - other[:2] / other[2]) > 2):
+            return None
+        # Each solution must explain the other's measurements across the
+        # print. A single shared logo at the center is insufficient.
+        for pose, observations in ((fit, chain), (chain, fit)):
+            projected = (observations[4] @ pose[1].T + pose[2]) @ K.T
+            if not np.isfinite(projected).all() or (projected[:, 2] <= .03).any():
+                return None
+            error = np.linalg.norm(projected[:, :2] / projected[:, 2:] - observations[3], axis=1)
+            if np.mean(error <= 2.5) < .8:
+                return None
+        if not target._chain_detail_agrees(gray, K, fit):
+            return None
+        self.dense_fit = fit
+        return fit
 
     def cylinder_fit(self, target, rgb, gray, pixels, descriptors, K, threshold, scale):
         """Send only verified candidates back through ordinary ambiguity and motion checks."""

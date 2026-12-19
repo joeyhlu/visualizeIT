@@ -1516,7 +1516,8 @@ class HybridRelocalizingTracker:
         return result
 
     def update(self, rgb: np.ndarray, K: np.ndarray, frame_id: int, *,
-               timestamp_s: float | None = None, exclude_mask: np.ndarray | None = None) -> TrackingResult:
+               timestamp_s: float | None = None, exclude_mask: np.ndarray | None = None,
+               defer_cold_search: bool = False) -> TrackingResult:
         if self._closed:
             raise RuntimeError('Hybrid tracker is closed')
         if ((self._last_frame_id is not None and frame_id <= self._last_frame_id)
@@ -1561,6 +1562,13 @@ class HybridRelocalizingTracker:
         check = (not tracked and elapsed >= self.reloc_cooldown) or (
             tracked and self.twin_audit_interval > 0 and elapsed >= self.twin_audit_interval)
         prior = self._fresh_prior(frame_id, timestamp_s)
+        # A timed camera may defer a cold scan only after advancing the
+        # capture clock. Never interrupt flow, a fresh prior or identity votes.
+        if (defer_cold_search and not self.async_mode and not try_fast and prior is None
+                and not self._twin_tracks and self._challenger is None
+                and timestamp_s is not None and exclude_mask is None):
+            return TrackingResult(frame_id, 'lost', 'search_deferred', None, None,
+                                  {'inliers': 0, 'poseSource': 'none'})
         if self.async_mode:
             is_blackout = gray.size == 0 or cv2.meanStdDev(gray)[1].item() < 4.0
             if is_blackout:

@@ -2554,6 +2554,36 @@ class TestFlowRetryOptIn(unittest.TestCase):
         self.assertEqual(target.update(source, K, 0, timestamp_s=0.)[0].state, 'tracking')
         return target, source, K
 
+    def test_cold_cylinder_deferral_advances_clocks_but_cannot_render(self):
+        from unittest.mock import patch
+        t, image, K = self._target()
+        black = np.zeros_like(image)
+        for i in range(1, 13):
+            result, frame = t.update(black, K, i, timestamp_s=i*.06)
+            self.assertIsNone(frame.render_pose)
+            if result.reason == 'search_deferred':
+                break
+        self.assertEqual(result.reason, 'search_deferred')
+        self.assertGreater(i, 5)
+        self.assertEqual(t.hybrid._last_frame_id, i)
+        self.assertAlmostEqual(t.hybrid._last_timestamp_s, i*.06)
+        self.assertEqual(t.tracking_metrics['tracking_method'], 'none')
+        self.assertIsNone(result.rotation)
+        self.assertIsNone(result.translation)
+        self.assertEqual(t.update(black, K, i, timestamp_s=i*.06)[0].reason, 'out_of_order_frame')
+        # A pending identity vote or prior must never be bypassed by the hint.
+        for attr, value in [('_challenger', object()), ('_twin_tracks', [object()])]:
+            i += 1
+            with patch.object(t.hybrid, attr, value), \
+                    patch.object(t.relocalizer, 'relocalize', wraps=t.relocalizer.relocalize) as scan:
+                res = t.hybrid.update(black, K, i, timestamp_s=i*.06, defer_cold_search=True)
+                self.assertNotEqual(res.reason, 'search_deferred')
+                scan.assert_called_once()
+        i += 1
+        t.hybrid._remember_pose(np.eye(3), np.array([0., 0., .4]), i-1, (i-1)*.06)
+        self.assertNotEqual(t.hybrid.update(black, K, i, timestamp_s=i*.06,
+                                           defer_cold_search=True).reason, 'search_deferred')
+
     def _seen(self, target, image, K, frame, stamp, mask=None):
         from unittest.mock import patch
         from .tracker import TrackingResult
@@ -2943,6 +2973,125 @@ class TestCameraViews(unittest.TestCase):
         p = _pose(yaw=yaw, depth=pose[2, 3])
         H = self.K @ p[:3, [0, 1, 3]] @ np.linalg.inv(self.K @ pose[:3, [0, 1, 3]])
         return cv2.warpPerspective(self.lock, H, (400, 320))
+
+    def test_cold_planar_search_retries_on_time_change_mask_and_return(self):
+        from unittest.mock import patch
+        t, K = self.target, self.K
+        black = np.zeros_like(self.lock)
+        for i in range(11):
+            res, frame = t.update(black, K, i, timestamp_s=.05*i)
+            self.assertIsNone(frame.render_pose)
+            self.assertNotEqual(res.reason, 'search_deferred')
+        self.assertTrue(t._sustained_loss)
+        with patch.object(t, '_planar_acquire', wraps=t._planar_acquire) as scan:
+            for i in (11, 12):
+                res, frame = t.update(black, K, i, timestamp_s=.05*i)
+                self.assertEqual(res.reason, 'search_deferred')
+                self.assertIsNone(frame.render_pose)
+                self.assertIsNone(frame.measured_pose)
+                self.assertEqual(frame.display_state, 'LOST')
+            scan.assert_not_called()
+            t.update(black, K, 13, timestamp_s=.65)
+            scan.assert_called_once()
+            t.update(black, K, 14, timestamp_s=.84)
+            self.assertEqual(scan.call_count, 2)
+            patch_only = black.copy()
+            patch_only[:60, :50] = 200
+            t.update(patch_only, K, 15, timestamp_s=.9)
+            self.assertEqual(scan.call_count, 3)
+            t.update(patch_only, K, 16, timestamp_s=.96, exclude_mask=np.zeros(black.shape[:2], bool))
+            self.assertEqual(scan.call_count, 4)
+            self.assertIsNone(t.camera._last_search)
+        for i in range(17, 24):
+            t.update(black, K, i, timestamp_s=i*.06)
+        self.assertIsNotNone(t.camera._last_search)
+        changed = K.copy()
+        changed[0, 0] += 1.
+        for intrinsics, stamp, index in ((changed, 1.44, 24), (K, None, 24), (K, 1.44, 25)):
+            self.assertFalse(t.camera.defer_search(t, black[:, :, 0], intrinsics, index, stamp, None))
+        res, frame = t.update(self.lock, K, 24, timestamp_s=1.44)
+        self.assertEqual(res.state, 'tracking')
+        self.assertIsNone(frame.render_pose)
+        self.assertIsNone(t.camera._last_search)
+        self.assertIsNotNone(t.update(self.lock, K, 25, timestamp_s=1.50)[1].render_pose)
+        t.reset()
+        self.assertIsNone(t.camera._last_search)
+        self.assertEqual(t.camera._misses, 0)
+
+    def test_dense_planar_flow_requires_two_distinct_supported_fits_and_detail(self):
+        from unittest.mock import patch
+        t, K = self.target, self.K
+        for i in range(3):
+            t.update(self.lock, K, i, timestamp_s=i*.06)
+        gray = t._prev_gray
+        t._prev_px = t._prev_px[:16]
+        t._prev_obj = t._prev_obj[:16]
+        pose = t._last_pose
+        px = np.array([(x, y) for x in range(140, 261, 24) for y in range(120, 201, 20)], float)
+        pts = instant_target._planar_points(px, K, pose)
+        chain = (.3, pose[:3, :3], pose[:3, 3], px, pts)
+
+        def check(proposal=chain, measured=chain, detail=True):
+            with patch.object(t, '_planar_solve', return_value=measured), \
+                    patch.object(t, '_chain_detail_agrees', return_value=detail):
+                return t.camera.dense_planar_flow(t, gray, K, proposal)
+
+        short = (*chain[:3], px[:23], pts[:23])
+        repeated = (*chain[:3], np.repeat(px[:10], 3, axis=0), pts)
+        inconsistent = (*chain[:3], px + np.array([0., 5.]), pts)
+        for bad in (short, repeated, inconsistent):
+            self.assertIsNone(check(proposal=bad))
+            self.assertIsNone(check(measured=bad))
+        self.assertIsNone(check(measured=(1.51, *chain[1:])))
+        self.assertIsNone(check(detail=False))
+        self.assertIsNone(t.camera.dense_fit)
+        self.assertIs(check(), chain)
+        self.assertIs(t.camera.dense_fit, chain)
+        # With clean ordinary flow the previous candidate must not leak into telemetry.
+        res, _ = t.update(self.lock, K, 3, timestamp_s=.18)
+        self.assertNotIn('denseFlow', res.statistics)
+        self.assertIsNone(t.camera.dense_fit)
+
+    def test_dense_planar_recovery_spends_chain_budget_and_respects_rival_veto(self):
+        from unittest.mock import patch
+        t, K = self.target, self.K
+        for i in range(3):
+            t.update(self.lock, K, i, timestamp_s=i*.06)
+        solve = t._planar_solve
+
+        def sparse_failure(px, pts, *args, **kwargs):
+            # Suppress only the sparse ordinary solve. Both recovery fits use
+            # their own real correspondences on the same textured face.
+            return None if len(px) <= 16 else solve(px, pts, *args, **kwargs)
+
+        def attempt(i, rival):
+            t._prev_px = t._prev_px[:16]
+            t._prev_obj = t._prev_obj[:16]
+            with patch.object(t, '_planar_solve', side_effect=sparse_failure), \
+                    patch.object(t, '_chain_detail_agrees', side_effect=[False, True]), \
+                    patch.object(t, '_competing_face', return_value=rival) as competing:
+                result, frame = t.update(self.lock, K, i, timestamp_s=i*.06)
+                competing.assert_called_once()
+                self.assertIsNotNone(t.camera.dense_fit)
+                self.assertIsNone(t.camera._last_good)
+                return result, frame
+
+        result, frame = attempt(3, False)
+        self.assertTrue(result.statistics['denseFlow'])
+        self.assertEqual(t.tracking_metrics['tracking_method'], 'planar_flow')
+        self.assertIsNotNone(frame.measured_pose)
+        self.assertEqual(t._chain_run, 1)
+        with patch.object(t.camera, 'dense_planar_flow') as retry, \
+                patch.object(t, '_chain_detail_agrees', return_value=False):
+            self.assertIsNone(t._planar_chain(t._prev_gray, K, np.zeros_like(t._prev_gray, bool)))
+            with patch.object(t, '_chain_run', 3):
+                self.assertIsNone(t._planar_chain(t._prev_gray, K))
+            retry.assert_not_called()
+        result, frame = attempt(4, True)
+        self.assertEqual(result.state, 'lost')
+        self.assertTrue(t._identity_disputed)
+        self.assertIsNone(frame.render_pose)
+        self.assertEqual(t.tracking_metrics['tracking_method'], 'none')
 
     def test_planar_jump_needs_contradiction_and_stronger_verified_chain(self):
         from unittest.mock import patch

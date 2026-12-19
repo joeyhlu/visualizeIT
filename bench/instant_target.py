@@ -764,10 +764,13 @@ class InstantSurfaceTarget:
         if not np.isfinite(pts).all():
             return None
         fit = self._planar_solve(new_px[[a.trainIdx for a in unique]], pts, K, prune=True)
-        if (fit is None or not self._plausible_step(fit[1], fit[2])
-                or not self._chain_detail_agrees(gray, K, fit)):
+        if fit is None or not self._plausible_step(fit[1], fit[2]):
             return None
-        return fit
+        if self._chain_detail_agrees(gray, K, fit):
+            return fit
+        if self.camera is not None and exclude_mask is None:
+            return self.camera.dense_planar_flow(self, gray, K, fit)
+        return None
 
     def _plausible_step(self, R, t):
         """One-frame SE3 step: under ~32 degrees and 15% of the camera distance."""
@@ -1301,6 +1304,8 @@ class InstantSurfaceTarget:
         stats = {'inliers': len(pts), 'medianReprojectionErrorPixels': median, 'poseSource': 'planar_ippe'}
         if repair is not None:
             stats['planarRepair'] = True
+        if self.camera is not None and self.camera.dense_fit is result:
+            stats['denseFlow'] = True
         if self.camera is not None and self.camera.proposal is result:
             stats['viewRecovery'] = True
         return TrackingResult(frame_id, 'tracking', None, R, t, stats)
@@ -1890,6 +1895,7 @@ class InstantSurfaceTarget:
         frame_gap = 1 if self._last_frame_id is None else frame_id - self._last_frame_id
         if self.camera is not None:
             self.camera.proposal = None
+            self.camera.dense_fit = None
         dt = frame_gap / self._fps_hint
         mixed_velocity_floor_s = 0.
         if timestamp_s is not None and self._last_timestamp is not None:
@@ -1921,7 +1927,12 @@ class InstantSurfaceTarget:
                                     0. < dt <= min(horizon, .25))
             self._query_cache = None
             try:
-                result = self._planar_update(gray, K, frame_id, exclude_mask)
+                if (self.camera is not None and not len(self._prev_px) and self._sustained_loss
+                        and self.camera.defer_search(self, gray, K, frame_id, timestamp_s, exclude_mask)):
+                    result = TrackingResult(frame_id, 'lost', 'search_deferred', None, None,
+                                            {'inliers': 0, 'poseSource': 'none'})
+                else:
+                    result = self._planar_update(gray, K, frame_id, exclude_mask)
             finally:
                 self._query_cache = None
             self._account_planar_loss(result, dt)
@@ -1939,6 +1950,9 @@ class InstantSurfaceTarget:
                 self.overlay.policy = self.first_planar_policy
         else:
             options = {} if exclude_mask is None else {'exclude_mask': exclude_mask}
+            if (self.camera is not None and self._flow_gap
+                    and self.camera.defer_search(self, gray, K, frame_id, timestamp_s, exclude_mask)):
+                options['defer_cold_search'] = True
             # An exact lock replay supplies no motion evidence. Bootstrap
             # synchronously from descriptors, but keep async's immediate seed.
             if (self._last_frame_id is None and not self.hybrid.async_mode
@@ -2059,6 +2073,8 @@ class InstantSurfaceTarget:
         method = stats.get('poseSource', 'none')
         if stats.get('viewRecovery'):
             method = 'learned_view'
+        elif stats.get('denseFlow'):
+            method = 'planar_flow'
         elif stats.get('planarRepair'):
             method = 'planar_chain'
         elif stats.get('flowRetry'):

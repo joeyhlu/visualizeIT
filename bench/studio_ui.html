@@ -894,7 +894,7 @@ $('reselect').onclick = () => action('Resuming camera…', async () => {
   // beginSelection invalidates outstanding replies and keeps the same camera track.
   beginSelection();
 });
-const jpeg = () => source.toDataURL('image/jpeg',.9).split(',')[1];
+const jpeg = (quality=.9) => source.toDataURL('image/jpeg',quality).split(',')[1];
 $('quickLock').onclick = $('lock').onclick = () => action('Building instant target…',async () => {
   const data=await api('session/instant',{image_b64:jpeg(),bbox_xyxy:box,shape:$('shape').value,physical_width_m:+$('physical').value/100,fov_deg:60,
     timestamp_s:stream?capturedAt/1000:undefined,live_camera:!!stream,...(stream?{tracking_engine:document.querySelector('input[name=trackEngine]:checked')?.value==='classic'?'classic':'v2'}:{}),enable_occlusion:$('occ').checked,compare_split:$('split').checked});
@@ -1000,14 +1000,26 @@ function stepCad(token) {
 async function displayLiveFrame(token) {
   const poseOnly=native, captureTime=capturedAt, presentedAt=cameraClock?.at ?? capturedAt;
   const pausedAt=poseOnly && !playing && video.paused ? video.currentTime : null;
-  const blob = await new Promise((resolve,reject) => source.toBlob(
-    b => b ? resolve(b) : reject(Error('Could not encode camera frame')), 'image/jpeg', poseOnly ? 0.72 : 0.84));
-  if (token !== epoch) return; // target may have changed during asynchronous encoding
+  // Only the small camera frames use synchronous encoding. Waiting for an
+  // idle canvas callback here can cost another display refresh per request.
+  const quality=poseOnly ? 0.72 : 0.84;
+  let body;
+  if (stream && source.width && source.height && source.width*source.height<=480*360) {
+    const encoded=jpeg(quality);
+    if (!encoded) throw Error('Could not encode camera frame');
+    const bytes=atob(encoded);
+    body=new Uint8Array(bytes.length);
+    for(let i=0;i<bytes.length;i++) body[i]=bytes.charCodeAt(i);
+  } else {
+    body=await new Promise((resolve,reject) => source.toBlob(
+      b => b ? resolve(b) : reject(Error('Could not encode camera frame')), 'image/jpeg',quality));
+  }
+  if (token !== epoch) return;
   if (stream && playing && performance.now()-presentedAt>maxPoseAgeMs) return;
   const id=++frameId, query = new URLSearchParams({frame_id:id, fov_deg:60});
   if(stream)query.set('timestamp_s',captureTime/1000);
   if(poseOnly){
-    const res=await fetch('/api/session/track_pose_bin?'+query,{method:'POST',headers:{'Content-Type':'image/jpeg'},body:blob});
+    const res=await fetch('/api/session/track_pose_bin?'+query,{method:'POST',headers:{'Content-Type':'image/jpeg'},body});
     const data=await res.json(); if(token!==epoch || !native)return;
     if(!res.ok)throw Error(data.error || `HTTP ${res.status}`);
     if(pausedAt!==null){
@@ -1017,7 +1029,7 @@ async function displayLiveFrame(token) {
     updateMeter({...data,frame_index:id}); void ensureMesh(data.revision);
   } else {
     for (const [k,v] of Object.entries(flags())) query.set(k,v);
-    await stepComposite(token,'step_frame_bin?' + query,'image/jpeg',blob);
+    await stepComposite(token,'step_frame_bin?' + query,'image/jpeg',body);
   }
 }
 async function tick() {

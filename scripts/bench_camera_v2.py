@@ -58,7 +58,7 @@ def inputs(clip):
         yield cv2.imdecode(jpg, cv2.IMREAD_COLOR)[..., ::-1].copy()
 
 
-def track(images, camera, selection, engine):
+def track(images, camera, selection, engine, *, timings=None):
     box, width, shape = selection
     asset = asset_from_prompt('neon shield', mode='decal_2d', size_m=.033, use_env_provider=False)
     results = []
@@ -71,6 +71,11 @@ def track(images, camera, selection, engine):
         session.step(images[0], camera, 0, timestamp_s=0.)
         for i, image in enumerate(images[1:], 1):
             frame = session.step(image, camera, i, timestamp_s=i / 20, enable_occlusion=True)
+            if timings is not None:
+                timings.append(dict(index=i, display_state=frame.display_state,
+                                    method=session.tracker.tracking_metrics['tracking_method'],
+                                    total_ms=frame.total_ms, track_ms=frame.track_ms,
+                                    occlusion_ms=frame.occlusion_ms, composite_ms=frame.composite_ms))
             if frame.render_pose is not None and frame.measured_pose is None:
                 raise RuntimeError(f'{engine} rendered without a measurement at frame {i}')
             changed = cv2.absdiff(image, frame.composited_rgb).max(axis=2) > 10
@@ -132,7 +137,7 @@ def score(clip, camera, selection, geometry, responses):
         yield row
 
 
-def compare(clip):
+def compare(clip, *, timings=None):
     name = clip.directory.name
     selection = SELECTIONS[name]
     camera = estimate_pinhole_K(*SIZE, 60.)
@@ -143,7 +148,10 @@ def compare(clip):
     geometry = None
     for engine in ('classic', 'v2'):
         k = camera.copy()
-        current, responses[engine] = track(images, k, selection, engine)
+        samples = [] if timings is not None else None
+        current, responses[engine] = track(images, k, selection, engine, timings=samples)
+        if samples is not None:
+            timings[engine] = samples
         if any(hashlib.sha256(im).hexdigest() != h for im, h in zip(images, digests, strict=True)):
             raise RuntimeError(f'{engine} modified a shared input frame')
         np.testing.assert_array_equal(camera, k)
@@ -177,17 +185,37 @@ def summarize(report):
         print(f'{label}: Classic {classic}/{len(visible)}, V2 {v2}/{len(visible)} accurate')
 
 
+def summarize_timings(timings):
+    print('Session processing only, excluding lock, JPEG, transport and browser display:')
+    for engine in ('classic', 'v2'):
+        rows = [sample for clip in timings.values() for sample in clip[engine]]
+        for state in (None, 'TRACKING', 'LOST'):
+            group = [r for r in rows if state is None or r['display_state'] == state]
+            if not group:
+                continue
+            median, p95 = np.percentile([r['total_ms'] for r in group], [50, 95])
+            print(f'{engine} {state or "all"} ({len(group)} frames): '
+                  f'median {median:.1f} ms, p95 {p95:.1f} ms')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--cache', type=Path, default=DEFAULT_CACHE)
     parser.add_argument('--output', type=Path, help='Write per-frame measurements as JSON')
+    parser.add_argument('--timings', type=Path, help='Write separate per-frame session timings as JSON')
     args = parser.parse_args()
+    if args.timings and args.output and args.timings.resolve() == args.output.resolve():
+        parser.error('--timings and --output need different files')
     try:
         clips = {name: load_clip(args.cache / name) for name in SELECTIONS}
     except (OSError, ValueError, KeyError) as exc:
         parser.error(f'Cannot load recording: {exc}')
     cv2.setNumThreads(2)
-    report = {name: compare(clips[name]) for name in SELECTIONS}
+    timings = {name: {} for name in SELECTIONS} if args.timings else {}
+    report = {name: compare(clips[name], timings=timings.get(name)) for name in SELECTIONS}
     summarize(report)
     if args.output:
         args.output.write_text(json.dumps(report, indent=2, allow_nan=False), encoding='utf8')
+    if args.timings:
+        summarize_timings(timings)
+        args.timings.write_text(json.dumps(timings, indent=2, allow_nan=False), encoding='utf8')
