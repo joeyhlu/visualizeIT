@@ -1998,7 +1998,8 @@ class InstantSurfaceTarget:
 
                 fast.flow_retry_check = confirm_flow
                 fast.surface_flow = lambda: self.camera.surface_flow(self, gray, K)
-                fast.refit_oblique_flow = self.camera.oblique_repair
+                if self.camera.oblique_repair:
+                    fast.refit_oblique_flow = self.camera.native_surface_flow
             if (self.camera is not None and self.camera.views and timestamp_s is not None
                     and exclude_mask is None and not self._cyl_prev_masked and not self._anchor_conflicts
                     and not self._identity_disputed and not self.overlay.policy.allow_unmeasured_render):
@@ -2008,7 +2009,7 @@ class InstantSurfaceTarget:
             finally:
                 fast.flow_retry_check = None
                 fast.surface_flow = None
-                fast.refit_oblique_flow = False
+                fast.refit_oblique_flow = None
                 self.relocalizer.view_fallback = None
             self._cyl_prev_masked = exclude_mask is not None and bool(exclude_mask.any())
             if result.state == 'tracking':

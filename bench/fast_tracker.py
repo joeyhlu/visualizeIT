@@ -196,7 +196,7 @@ class PredictiveRigidTracker(FastRigidTracker):
         # Optional per-call opt-in (set by the owner): agreement check on a candidate result.
         self.flow_retry_check = None
         self.surface_flow = None
-        self.refit_oblique_flow = False
+        self.refit_oblique_flow = None
         if max_flow_only_frames is not None and (
                 not isinstance(max_flow_only_frames, (int, np.integer))
                 or isinstance(max_flow_only_frames, (bool, np.bool_)) or max_flow_only_frames <= 0):
@@ -618,11 +618,24 @@ class PredictiveRigidTracker(FastRigidTracker):
                 original, px, pt = best
                 tighter = dict(solve_kw, reproj_threshold=2. * scale)
                 alt = self.solve(px, pt, k, frame_id, **tighter)
-                if (supported(alt) and alt[0].statistics['medianReprojectionErrorPixels']
-                        < original[0].statistics['medianReprojectionErrorPixels']
-                        and check(alt[0], True, replacing)):
-                    alt[0].statistics['obliqueRefit'] = True
-                    confirmed = alt
+                def improved(fit):
+                    return (supported(fit) and fit[0].statistics['medianReprojectionErrorPixels']
+                            < original[0].statistics['medianReprojectionErrorPixels'])
+
+                if improved(alt):
+                    if check(alt[0], True, replacing):
+                        confirmed = alt
+                    else:
+                        # One native-resolution measurement from the retained image.
+                        # Require more inliers than the tight fit, never pool votes.
+                        pair = self.refit_oblique_flow(self, gray, px, pt)
+                        if pair is not None and len(pair[1]) > len(alt[2]):
+                            native = self.solve(*pair, k, frame_id, **tighter)
+                            if (improved(native) and len(native[2]) > len(alt[2])
+                                    and check(native[0], True, replacing)):
+                                confirmed = native
+                    if confirmed is not None:
+                        confirmed[0].statistics['obliqueRefit'] = True
             if confirmed is not None:
                 confirmed[0].statistics.update(freshInliers=0, flowInliers=len(confirmed[2]),
                                                flowRetry=True, surfaceFlow=True)

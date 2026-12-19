@@ -27,6 +27,21 @@ class CameraTracking:
     def _thumbnail(gray):
         return cv2.resize(gray, (80, 60), interpolation=cv2.INTER_AREA)
 
+    @staticmethod
+    def _small_motion(previous, current):
+        """Check whether every current tile already appeared nearby in the last scan."""
+        # A small pan can move a bright edge across a tile. Compare whole
+        # 5x5 patches, never individual pixels, at most three samples away.
+        # Replicate the border so a new region entering the frame also votes.
+        padded = np.pad(previous, 3, mode='edge')
+        best = np.full((12, 16), 255 * 25, dtype=np.int32)
+        for y in range(7):
+            for x in range(7):
+                diff = cv2.absdiff(current, padded[y:y+60, x:x+80])
+                error = diff.reshape(12, 5, 16, 5).sum(axis=(1, 3), dtype=np.int32)
+                np.minimum(best, error, out=best)
+        return best.mean() < 12 * 25 and best.max() < 48 * 25
+
     def defer_search(self, target, gray, K, frame_id, stamp, mask):
         """Bound repeated cold searches on similar frames. Never supply a pose."""
         if (self._last_search is None or stamp is None or mask is not None
@@ -39,9 +54,15 @@ class CameraTracking:
         if (frame_id - previous >= 3 or not 0 < stamp - start < .18
                 or gray.shape != shape or not np.array_equal(K, camera)):
             return False
-        change = cv2.absdiff(self._thumbnail(gray), thumb)
+        current = self._thumbnail(gray)
+        change = cv2.absdiff(current, thumb)
         # A small returning label can disappear into a whole-frame average.
-        return change.mean() < 12 and change.reshape(12, 5, 16, 5).mean(axis=(1, 3)).max() < 48
+        mean = change.mean()
+        if mean < 12 and change.reshape(12, 5, 16, 5).mean(axis=(1, 3)).max() < 48:
+            return True
+        # Only the very next submission may use motion compensation. A
+        # larger scene change always gets the normal full-resolution search.
+        return frame_id == previous + 1 and mean < 24 and self._small_motion(thumb, current)
 
     def observe(self, target, rgb, gray, K, result, frame, stamp, mask):
         stats = result.statistics
@@ -236,25 +257,47 @@ class CameraTracking:
             camera = points @ R.T + t
             if (camera[:, 2] <= .03).any():
                 continue
-            source = np.column_stack(((camera @ K[:2].T) / camera[:, 2:], np.ones(len(points))))
-            try:
-                estimate = np.linalg.lstsq(source, pixels, rcond=None)[0]
-                keep = np.linalg.norm(source @ estimate - pixels, axis=1) < 3.
-                if keep.sum() < 24 or 2*keep.sum() < len(points):
-                    continue
-                refined = np.linalg.lstsq(source[keep], pixels[keep], rcond=None)[0].T
-                stretch = np.linalg.svd(refined[:, :2], compute_uv=False)
-            except np.linalg.LinAlgError:
-                continue
-            if stretch[0] > 1.6 or stretch[1] < .45 or np.linalg.det(refined[:, :2]) <= 0:
-                continue
-            yield CameraTracking._aligned_flow(fast, gray, refined)
+            source = (camera @ K[:2].T) / camera[:, 2:]
+            refined = CameraTracking._affine_warp(source, pixels)
+            if refined is not None:
+                yield CameraTracking._aligned_flow(fast, gray, refined)
 
     @staticmethod
-    def _aligned_flow(fast, gray, warp):
+    def _affine_warp(source, pixels, min_support=24):
+        source = np.column_stack((source, np.ones(len(pixels))))
+        try:
+            estimate = np.linalg.lstsq(source, pixels, rcond=None)[0]
+            keep = np.linalg.norm(source @ estimate - pixels, axis=1) < 3.
+            if keep.sum() < min_support or 2*keep.sum() < len(pixels):
+                return None
+            refined = np.linalg.lstsq(source[keep], pixels[keep], rcond=None)[0].T
+            stretch = np.linalg.svd(refined[:, :2], compute_uv=False)
+        except np.linalg.LinAlgError:
+            return None
+        if stretch[0] > 1.6 or stretch[1] < .45 or np.linalg.det(refined[:, :2]) <= 0:
+            return None
+        return refined
+
+    @staticmethod
+    def native_surface_flow(fast, gray, pixels, points):
+        """Align measured pixels, avoiding projection error from the last oblique pose."""
+        prior = {tuple(p): u for p, u in zip(fast.previous_points, fast.previous_pixels)}
+        anchors = [tuple(p) for p in points]
+        if (len(prior) != len(fast.previous_points) or len(set(anchors)) != len(anchors)
+                or any(p not in prior for p in anchors)):
+            return None
+        source = np.array([prior[p] for p in anchors])
+        warp = CameraTracking._affine_warp(source, pixels, max(24, 2*fast._last_inliers/3))
+        if warp is None:
+            return None
+        # At this alignment, coarse levels can pull nearby edges together.
+        return CameraTracking._aligned_flow(fast, gray, warp, level=0)
+
+    @staticmethod
+    def _aligned_flow(fast, gray, warp, *, level=1):
         h, w = gray.shape
         aligned = cv2.warpAffine(fast.previous_gray, warp, (w, h))
         start = fast.previous_pixels @ warp[:, :2].T + warp[:, 2]
         inverse = np.linalg.inv(np.vstack((warp, [0., 0., 1.])))
         return RigidTracker.flow_between(aligned, gray, start, fast.previous_points,
-                                         pixel_to_native=inverse, max_level=1, win_size=11)
+                                         pixel_to_native=inverse, max_level=level, win_size=11)

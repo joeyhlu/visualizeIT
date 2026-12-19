@@ -2607,7 +2607,7 @@ class TestFlowRetryOptIn(unittest.TestCase):
         target.camera.oblique_repair = True
 
         def interrupt(*args, **kwargs):
-            self.assertTrue(fast.refit_oblique_flow)
+            self.assertIs(fast.refit_oblique_flow, target.camera.native_surface_flow)
             raise RuntimeError('interrupted')
 
         with patch.object(target.hybrid, 'update', side_effect=interrupt):
@@ -2734,6 +2734,65 @@ class TestFlowRetryOptIn(unittest.TestCase):
         self.assertEqual(propose(np.array([[-1., 0., 400.], [0., 1., 0.]]), 30), 1)
         self.assertEqual(propose(np.array([[.2, 0., 160.], [0., 1., 0.]]), 30), 1)
 
+    def test_native_retry_matches_retained_anchors_and_uses_no_coarse_levels(self):
+        from unittest.mock import patch
+        from .tracker import RigidTracker
+        target, image, _ = self._target()
+        fast = target.hybrid.fast
+        gray = image[:, :, 0]
+        x, y = np.meshgrid(np.arange(6), np.arange(5))
+        points = np.column_stack((x.ravel(), y.ravel(), np.zeros(x.size))).astype(float)
+        old = points[:, :2]*10 + 75.
+        fast.previous_points, fast.previous_pixels = points.copy(), old.copy()
+        fast._last_inliers = 42
+        warp = np.array([[1., .13, -8.], [.08, .73, 7.]])
+        projected = old @ warp[:, :2].T + warp[:, 2]
+        measured = projected[::-1].copy()
+        measured[1] += (8., -8.)
+        retry = target.camera.native_surface_flow
+        with patch.object(RigidTracker, 'flow_between') as flow:
+            for bad in (points[::-1] + 1., np.repeat(points[:1], 30, axis=0)):
+                self.assertIsNone(retry(fast, gray, measured, bad))
+            self.assertIsNone(retry(fast, gray, measured[:28], points[::-1][:28]))
+            self.assertIsNone(retry(fast, gray, old * [-1, 1], points))
+            self.assertIsNone(retry(fast, gray, old * [1.7, 1], points))
+            with patch.object(fast, 'previous_points', np.vstack((points, points[0]))), \
+                    patch.object(fast, 'previous_pixels', np.vstack((old, old[0] + 1.))):
+                self.assertIsNone(retry(fast, gray, measured, points[::-1]))
+            flow.assert_not_called()
+            retry(fast, gray, measured, points[::-1])
+            flow.assert_called_once()
+            src, dst, start, anchors = flow.call_args.args
+            self.assertIs(dst, gray)
+            self.assertIs(anchors, fast.previous_points)
+            np.testing.assert_allclose(start, projected)
+            self.assertEqual(flow.call_args.kwargs['max_level'], 0)
+            np.testing.assert_allclose(flow.call_args.kwargs['pixel_to_native'] @ np.vstack(
+                (warp, [0., 0., 1.])), np.eye(3), atol=1e-8)
+            np.testing.assert_array_equal(fast.previous_pixels, old)
+
+    def test_native_retry_corrects_a_biased_alignment_only_with_visible_detail(self):
+        from types import SimpleNamespace
+        from .camera_tracking import CameraTracking
+        gray = cv2.GaussianBlur(_texture()[:, :, 0], (0, 0), .7)
+        x, y = np.meshgrid(np.arange(60, 210, 15), np.arange(50, 170, 15))
+        old = np.column_stack((x.ravel(), y.ravel())).astype(float)
+        anchors = np.column_stack((old, np.zeros(len(old))))
+        fast = SimpleNamespace(previous_gray=gray, previous_pixels=old,
+                               previous_points=anchors, _last_inliers=len(old))
+        warp = np.array([[.8, .13, 30.], [-.08, .97, 14.]])
+        moved = cv2.warpAffine(gray, warp, (gray.shape[1], gray.shape[0]))
+        # A one-pixel bias survives the affine fit. Only measuring the current
+        # image can correct it, and a blank image must supply no tracks.
+        biased = old @ warp[:, :2].T + warp[:, 2] + (1., 0.)
+        px, points = CameraTracking.native_surface_flow(fast, moved, biased, anchors)
+        self.assertGreaterEqual(len(px), 2*len(old)/3)
+        expected = points[:, :2] @ warp[:, :2].T + warp[:, 2]
+        self.assertLess(np.median(np.linalg.norm(px - expected, axis=1)), .25)
+        blank = np.zeros_like(gray)
+        px, points = CameraTracking.native_surface_flow(fast, blank, biased, anchors)
+        self.assertEqual((len(px), len(points)), (0, 0))
+
     def test_retry_requires_confirmation_and_stronger_support(self):
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -2816,8 +2875,19 @@ class TestFlowRetryOptIn(unittest.TestCase):
         proposals = [tracks(n) for n in (32, 40, 35)]
         fast.surface_flow = lambda: iter(proposals)
 
-        def run(*, enable=True, inliers=30, error=.7, confirm=True, ordinary=False):
-            fast.refit_oblique_flow = enable
+        def run(*, enable=True, inliers=30, error=.7, confirm=True, ordinary=False,
+                native_inliers=31, native_error=.8, native_print=False):
+            native = tracks(42)
+            retries = []
+
+            def remeasure(owner, gray, px, pt):
+                self.assertIs(owner, fast)
+                self.assertIs(px, proposals[1][0])
+                self.assertIs(pt, proposals[1][1])
+                retries.append(True)
+                return native
+
+            fast.refit_oblique_flow = remeasure if enable else None
             fast._last_inliers = 45
             fast.iteration = 1
             fast._external_seed = False
@@ -2830,8 +2900,9 @@ class TestFlowRetryOptIn(unittest.TestCase):
             def solve(px, pt, k, fid, **kw):
                 tight = kw['reproj_threshold'] == 2.
                 if tight:
-                    self.assertIs(px, proposals[1][0])
-                    self.assertIs(pt, proposals[1][1])
+                    expected = native if retries else proposals[1]
+                    self.assertIs(px, expected[0])
+                    self.assertIs(pt, expected[1])
                     self.assertEqual(len(original), 3)
                     for key in ('prior_pose', 'max_jump_rad', 'max_jump_m'):
                         self.assertIsNotNone(kw[key])
@@ -2840,13 +2911,17 @@ class TestFlowRetryOptIn(unittest.TestCase):
                 elif len(pt) >= 24:
                     original.append(kw)
                 n = inliers if tight else len(pt)
-                stats = dict(inliers=n, medianReprojectionErrorPixels=error if tight else .9,
-                             featureCoverage=.5)
+                residual = error if tight else .9
+                if retries:
+                    n, residual = native_inliers, native_error
+                stats = dict(inliers=n, medianReprojectionErrorPixels=residual, featureCoverage=.5)
                 res = SimpleNamespace(state='tracking', rotation=np.eye(3), translation=np.array([0., 0., .5]),
                                       statistics=stats)
                 return res, px[:n], pt[:n]
 
             def confirm_print(result, *args):
+                if retries:
+                    return args == (True, 19) and native_print
                 return args == (True, 19) and (confirm if refits else ordinary)
 
             fast.flow_retry_check = confirm_print
@@ -2855,13 +2930,16 @@ class TestFlowRetryOptIn(unittest.TestCase):
                     patch.object(fast, '_match_verified', return_value=tracks(0)):
                 result = fast.update(img, K, run.i, timestamp_s=.033*run.i)
             run.i += 1
-            self.assertEqual(len(refits), int(enable and not ordinary))
+            self.assertEqual(len(retries), int(enable and not ordinary and inliers >= 30 and error < .9 and not confirm))
+            self.assertEqual(len(refits), int(enable and not ordinary) + len(retries))
             self.assertEqual(fast._frames_since_fresh_anchor, age + 1)
             self.assertEqual(result.statistics['freshInliers'], 0)
             return result.statistics
 
         run.i = 1
-        for args in (dict(enable=False), dict(inliers=29), dict(error=.9), dict(confirm=False)):
+        for args in (dict(enable=False), dict(inliers=29), dict(error=.9), dict(confirm=False),
+                     dict(confirm=False, native_inliers=30, native_print=True),
+                     dict(confirm=False, native_error=.9, native_print=True)):
             stats = run(**args)
             self.assertEqual(stats['inliers'], 19)
             self.assertNotIn('flowRetry', stats)
@@ -2869,6 +2947,9 @@ class TestFlowRetryOptIn(unittest.TestCase):
         stats = run()
         self.assertTrue(stats['obliqueRefit'] and stats['flowRetry'] and stats['surfaceFlow'])
         self.assertEqual(stats['flowInliers'], 30)
+        stats = run(confirm=False, native_print=True)
+        self.assertTrue(stats['obliqueRefit'] and stats['flowRetry'] and stats['surfaceFlow'])
+        self.assertEqual(stats['flowInliers'], 31)
 
     def test_accepted_retry_fails_closed_on_next_collapse(self):
         from unittest.mock import patch
@@ -3198,6 +3279,64 @@ class TestCameraViews(unittest.TestCase):
         t.reset()
         self.assertIsNone(t.camera._last_search)
         self.assertEqual(t.camera._misses, 0)
+
+    def test_cold_pan_defers_once_and_checks_new_border_detail(self):
+        from unittest.mock import patch
+        t, K = self.target, self.K
+        edge = np.zeros_like(self.lock)
+        edge[80:240, 150:175] = 200
+        moved = np.roll(edge, 10, axis=1)
+        for i in range(11):
+            t.update(edge, K, i, timestamp_s=.05*i)
+        self.assertTrue(t._sustained_loss)
+        self.assertEqual(t.camera._last_search[0], 10)
+        new_patch = moved.copy()
+        new_patch[:32, :32] = 210
+        different = K.copy()
+        different[0, 0] += 1.
+        for gray, k, i, stamp, mask in (
+                (new_patch[:, :, 0], K, 11, .55, None),
+                (255 - moved[:, :, 0], K, 11, .55, None),
+                (moved[:, :, 0], different, 11, .55, None),
+                (moved[:, :, 0], K, 12, .55, None),
+                (moved[:, :, 0], K, 11, .751, None),
+                (moved[:, :, 0], K, 11, .55, np.zeros(edge.shape[:2], bool))):
+            self.assertFalse(t.camera.defer_search(t, gray, k, i, stamp, mask))
+        with patch.object(t, '_planar_acquire', wraps=t._planar_acquire) as scan:
+            result, frame = t.update(moved, K, 11, timestamp_s=.55)
+            self.assertEqual(result.reason, 'search_deferred')
+            self.assertIsNone(frame.render_pose)
+            self.assertIsNone(frame.measured_pose)
+            self.assertEqual(t.camera._last_search[0], 10)
+            scan.assert_not_called()
+            t.update(moved, K, 12, timestamp_s=.60)
+            scan.assert_called_once()
+            self.assertEqual(t.camera._last_search[0], 12)
+
+    def test_new_print_in_panning_texture_forces_search(self):
+        t, K = self.target, self.K
+        t.update(self.lock, K, 0, timestamp_s=0.)
+        t.overlay.state = 'LOST'
+        gray = np.random.default_rng(42).integers(70, 130, (60, 80), dtype=np.uint8)
+        moved = np.roll(gray, 2, axis=1)
+        t.camera._last_search = 0, 0., gray.shape, K.copy(), gray
+        self.assertTrue(t.camera.defer_search(t, moved, K, 1, .05, None))
+        moved[20:25, 30:35] = 240
+        self.assertLess(cv2.absdiff(gray, moved).mean(), 24)
+        self.assertFalse(t.camera.defer_search(t, moved, K, 1, .05, None))
+
+    def test_matching_tiles_cannot_excuse_a_large_scene_change_or_active_track(self):
+        t, K = self.target, self.K
+        gray = np.zeros((60, 80), np.uint8)
+        gray[:, 10:70:4] = 210
+        shifted = np.roll(gray, 2, axis=1)
+        self.assertTrue(t.camera._small_motion(gray, shifted))
+        self.assertGreater(cv2.absdiff(gray, shifted).mean(), 24)
+        t.update(self.lock, K, 0, timestamp_s=0.)
+        t.camera._last_search = 0, 0., gray.shape, K.copy(), gray
+        self.assertFalse(t.camera.defer_search(t, gray, K, 1, .05, None))
+        t.overlay.state = 'LOST'
+        self.assertFalse(t.camera.defer_search(t, shifted, K, 1, .05, None))
 
     def test_dense_planar_flow_requires_two_distinct_supported_fits_and_detail(self):
         from unittest.mock import patch

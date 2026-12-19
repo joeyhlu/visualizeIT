@@ -22,7 +22,9 @@ To try Studio without a camera or recording, open [the sample card](docs/sample-
 
 For a live test, choose **Camera / photo** → **Start camera**, grant access, and frame a distinctive printed label. Set the surface and width, draw a tight box around the print and click **Lock selection**. Start facing the label and turn it slowly. If the artwork disappears, show the same print again. **Select again** starts a new lock without switching cameras. Fast turns and nearly edge-on labels can still lose tracking.
 
-On five development recordings at a simulated 20 Hz, V2 placed the design accurately on 65 of 70 movement frames and 26 of 103 turns. Classic scored 58 and 23 respectively. In two real-time Chrome runs on those recordings, the same V2 build showed accurate overlays on **76 and 113 of 218** visible frames, including **12 and 24 of 103 turns**. Chrome skipped 101 visible frames in the first run and 61 in the second. Fast rotation remains unreliable. Physical-camera performance is unverified.
+On five development recordings at a simulated 20 Hz, V2 placed the design accurately on **65 of 70 movement frames and 26 of 103 turns**. Classic scored 58 and 23 respectively. The latest V2 update skips some expensive searches after tracking is lost and recovers two more frames of one can turn in a separate matched replay.
+
+In a real-time Chrome run on those recordings, V2 displayed accurate overlays on **107 of 218** visible frames, including 46 of 70 movement frames and 18 of 103 turns. Chrome skipped 67 visible frames, one reply arrived late and V2 withheld 43 placements. Two runs of the previous build scored 76 and 113. Fast rotation remains unreliable. Physical-camera performance is unverified.
 
 Run `.\.venv\Scripts\python.exe scripts\check_studio_camera.py` for a synthetic movement, rotation and blackout comparison without camera access. See [Studio V2 results and limitations](docs/studio-v2.md) for the matched recording tests, browser checks and scoring rules.
 
