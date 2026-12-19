@@ -8,6 +8,7 @@ import numpy as np
 
 from .cad_onboarding import _TexturedRenderer
 from .gpu_model_overlay import GpuModelOverlayCompositor, SurfaceMount, make_surface_mount
+from . import instant_target
 from .instant_target import InstantSurfaceTarget
 
 
@@ -671,6 +672,241 @@ class TestInstantSurfaceTarget(unittest.TestCase):
                     result, _ = target.update(source, K, 0, exclude_mask=half)
                     self.assertEqual(result.state, 'tracking')
 
+    def test_planar_chain_continues_only_live_adjacent_unmasked_track(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+
+        K = np.array([[400., 0, 200.], [0, 400., 120.], [0, 0, 1.]])
+        source = np.full((240, 400, 3), 35, np.uint8)
+        source[40:200, 60:180] = _texture(160, 120)
+        moved = np.roll(source, 24, axis=1)
+        corner = np.zeros(source.shape[:2], bool)
+        corner[:20, 340:] = True
+
+        def run(warm=3, warm_mask=None, frame_id=3, mask=None, stamp=3/30, timed=True, live=True):
+            """Real flow for the warm-up, then LK and LOCK acquisition removed."""
+            with InstantSurfaceTarget.from_snapshot(source, K, (60, 40, 180, 200)) as target:
+                if live:
+                    target.overlay.policy = replace(target.overlay.policy, allow_unmeasured_render=False)
+                for i in range(warm):
+                    live_mask = warm_mask if i == warm - 1 else None
+                    result = target.update(source, K, i, timestamp_s=i/30 if timed else None,
+                                           exclude_mask=live_mask)[0]
+                    self.assertEqual(result.state, 'tracking')
+                with patch.object(cv2, 'calcOpticalFlowPyrLK', return_value=(None, None, None)), \
+                        patch.object(InstantSurfaceTarget, '_planar_acquire', return_value=None):
+                    return target.update(moved, K, frame_id, timestamp_s=stamp if timed else None,
+                                         exclude_mask=mask)[0]
+
+        # Established, timed, consecutive, unmasked, live: measured from this image.
+        result = run()
+        self.assertEqual(result.state, 'tracking')
+        self.assertAlmostEqual((K @ result.translation)[0] / result.translation[2], 120 + 24, delta=2.)
+        for label, kwargs in (('first lock', dict(warm=1, frame_id=1, stamp=1/30)),
+                              ('frame gap', dict(frame_id=5, stamp=5/30)),
+                              ('stale time', dict(stamp=2/30 + .5)),
+                              ('untimed', dict(timed=False)),
+                              ('default policy', dict(live=False)),
+                              ('current exclusion', dict(mask=corner)),
+                              ('previous exclusion', dict(warm_mask=corner))):
+            with self.subTest(label):
+                self.assertEqual(run(**kwargs).state, 'lost')
+
+    def test_planar_short_flow_needs_confirmation_on_live_adjacent_unmasked_track(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+
+        K = np.array([[400., 0, 200.], [0, 400., 120.], [0, 0, 1.]])
+        source = np.full((240, 400, 3), 35, np.uint8)
+        source[40:200, 60:180] = _texture(160, 120)
+        moved = np.roll(source, 24, axis=1)
+        corner = np.zeros(source.shape[:2], bool)
+        corner[:20, 340:] = True
+        real = cv2.calcOpticalFlowPyrLK
+
+        def ordinary_fails(*args, **kw):
+            if kw.get('winSize') == (21, 21):
+                return None, None, None
+            return real(*args, **kw)
+
+        def run(locks='real', detail=True, live=True, mask=None, frame_id=3, stamp=3/30):
+            with InstantSurfaceTarget.from_snapshot(source, K, (60, 40, 180, 200)) as target:
+                if live:
+                    target.overlay.policy = replace(target.overlay.policy, allow_unmeasured_render=False)
+                for i in range(3):
+                    self.assertEqual(target.update(source, K, i, timestamp_s=i/30)[0].state, 'tracking')
+                real_matches = InstantSurfaceTarget._lock_forward_matches
+
+                def matches(self, px, desc):
+                    if locks == 'none':
+                        return iter(())
+                    if locks == 'shifted':  # plausible but ~8% of the face extent off
+                        span = np.ptp(self.verts[:, 0])
+                        return ((q, p + [.08 * span, 0, 0]) for q, p in real_matches(self, px, desc))
+                    if locks == 'duplicate':  # 8 distinct matches repeated: 24 rows, 8 distinct
+                        return ((np.tile(q[:8], (3, 1)), np.tile(p[:8], (3, 1)))
+                                for q, p in real_matches(self, px, desc) if len(q) >= 8)
+                    return real_matches(self, px, desc)
+                with patch.object(cv2, 'calcOpticalFlowPyrLK', side_effect=ordinary_fails), \
+                        patch.object(InstantSurfaceTarget, '_planar_chain', return_value=None), \
+                        patch.object(InstantSurfaceTarget, '_planar_acquire', return_value=None), \
+                        patch.object(InstantSurfaceTarget, '_lock_forward_matches', matches), \
+                        patch.object(InstantSurfaceTarget, '_chain_detail_agrees', return_value=detail):
+                    return target.update(moved, K, frame_id, timestamp_s=stamp, exclude_mask=mask)[0]
+
+        result = run()
+        self.assertEqual(result.state, 'tracking')
+        self.assertAlmostEqual((K @ result.translation)[0] / result.translation[2], 120 + 24, delta=2.)
+        # Without a LOCK fit the prior face's own detail must agree; without either: lost.
+        self.assertEqual(run(locks='none', detail=True).state, 'tracking')
+        # LOCK branch: detail fails, so one distinct agreeing LOCK fit must confirm.
+        self.assertEqual(run(locks='real', detail=False).state, 'tracking')
+        self.assertEqual(run(locks='none', detail=False).state, 'lost')
+        self.assertEqual(run(locks='duplicate', detail=False).state, 'lost')
+        self.assertEqual(run(locks='shifted', detail=False).state, 'lost')
+        for label, kwargs in (('frame gap', dict(frame_id=5, stamp=5/30)),
+                              ('default policy', dict(live=False)),
+                              ('current exclusion', dict(mask=corner))):
+            with self.subTest(label):
+                self.assertEqual(run(**kwargs).state, 'lost')
+
+    def test_chain_detail_sparse_sites_need_independent_full_fit_confirmation(self):
+        from unittest.mock import patch
+        K = np.array([[400., 0, 200.], [0, 400., 120.], [0, 0, 1.]])
+        source = np.full((240, 400, 3), 35, np.uint8)
+        source[40:200, 60:180] = _texture(160, 120)
+        with InstantSurfaceTarget.from_snapshot(source, K, (60, 40, 180, 200)) as target:
+            gray = cv2.cvtColor(source, cv2.COLOR_RGB2GRAY)
+            pts = np.array([[i * .01, j * .01, 0.] for i in range(4) for j in range(4)])
+            fit = (0., np.eye(3), np.array([0, 0, .5]), pts[:, :2] * 400 + 200, pts)
+
+            def verdict(first, second, distinct=True):
+                def scores(self, g, k, f, steps, spread=False):
+                    return np.array(second if steps == 16 else first)
+                with patch.object(InstantSurfaceTarget, '_chain_detail_scores', scores), \
+                        patch.object(InstantSurfaceTarget, '_distinct_support', return_value=distinct):
+                    return target._chain_detail_agrees(gray, K, fit)
+            strong = [.9, .95, .9, .92]
+            self.assertTrue(verdict([.9, .92], strong))
+            self.assertFalse(verdict([], strong))                     # no original evidence
+            self.assertFalse(verdict([.9, .3], strong))               # contrary original sample
+            self.assertFalse(verdict([.9], strong, distinct=False))   # duplicate support
+            self.assertFalse(verdict([.9], strong[:3]))               # too few independent sites
+            self.assertFalse(verdict([.9], [.6, .6, .6, .7]))         # not strong
+            self.assertFalse(verdict([.9, .3, .3, .3], strong))       # original 4+ verdict stands
+            self.assertTrue(verdict([.9, .9, .9, .9], []))
+
+    def test_chain_detail_spread_sites_are_separated_in_both_images(self):
+        K = np.array([[400., 0, 200.], [0, 400., 120.], [0, 0, 1.]])
+        source = np.full((240, 400, 3), 35, np.uint8)
+        source[40:200, 60:180] = _texture(160, 120)
+        with InstantSurfaceTarget.from_snapshot(source, K, (60, 40, 180, 200)) as target:
+            gray = cv2.cvtColor(source, cv2.COLOR_RGB2GRAY)
+            for i in range(3):
+                target.update(source, K, i, timestamp_s=i/30)
+            pose = target._last_pose
+            lo, hi = target.verts[:, :2].min(axis=0), target.verts[:, :2].max(axis=0)
+            g = np.linspace(.15, .85, 4)
+            pts = np.array([[*(lo + (hi - lo) * (u, v)), 0.] for v in g for u in g])
+            px = cv2.projectPoints(pts, cv2.Rodrigues(pose[:3, :3])[0], pose[:3, 3], K, None)[0].reshape(-1, 2)
+            fit = (0., pose[:3, :3], pose[:3, 3], px, pts)
+            dense = target._chain_detail_scores(gray, K, fit, 16)
+            spread = target._chain_detail_scores(gray, K, fit, 16, spread=True)
+            self.assertGreater(len(dense), len(spread))
+            self.assertLessEqual(len(spread), (np.ptp(px[:, 0]) // 11 + 1) * (np.ptp(px[:, 1]) // 11 + 1))
+    def test_fresh_acquisition_after_failed_live_track_cannot_cross_scene_cut(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+        K = np.array([[400., 0, 200.], [0, 400., 120.], [0, 0, 1.]])
+        source = _texture(240, 400)
+        cut = np.roll(_texture(240, 400)[::-1], 7, axis=0)  # an unrelated scene
+        same = np.roll(source, 3, axis=1)
+
+        def run(frame, live=True, mask=None, strict=False, via='acquire'):
+            with InstantSurfaceTarget.from_snapshot(source, K, (60, 40, 180, 200)) as target:
+                if live:
+                    target.overlay.policy = replace(target.overlay.policy, allow_unmeasured_render=False)
+                for i in range(3):
+                    self.assertEqual(target.update(source, K, i, timestamp_s=i/30)[0].state, 'tracking')
+                pose = target._last_pose
+                pts = target._prev_obj
+                R, t = pose[:3, :3], pose[:3, 3] + [.003, 0, 0]  # plausible, overlapping step
+                px = cv2.projectPoints(pts, cv2.Rodrigues(R)[0], t, K, None)[0].reshape(-1, 2)
+                fit = (0., R, t, px, pts)
+                real = cv2.calcOpticalFlowPyrLK
+
+                def lk(*args, **kw):  # the tracker's (N,1,2) flows fail; the (N,2) scene check works
+                    return (None, None, None) if args[2].ndim == 3 else real(*args, **kw)
+                with patch.object(cv2, 'calcOpticalFlowPyrLK', side_effect=lk), \
+                        patch.object(InstantSurfaceTarget, '_planar_chain', return_value=fit if via == 'chain' else None), \
+                        patch.object(InstantSurfaceTarget, '_planar_short_flow', return_value=None), \
+                        patch.object(InstantSurfaceTarget, '_planar_acquire', return_value=fit if via == 'acquire' else None), \
+                        patch.object(InstantSurfaceTarget, '_snapshot_agrees', return_value=strict):
+                    result = target.update(frame, K, 3, timestamp_s=3/30, exclude_mask=mask)[0]
+                return result.state, target._identity_disputed
+
+        self.assertEqual(run(cut), ('lost', True))
+        self.assertEqual(run(cut, via='chain'), ('lost', True))  # a chained descriptor is no exception
+        self.assertEqual(run(same, via='chain')[0], 'tracking')
+        self.assertEqual(run(cut, strict=True)[0], 'tracking')   # strict LOCK agreement keeps it
+        self.assertEqual(run(same)[0], 'tracking')               # same scene continues
+        self.assertEqual(run(cut, live=False)[0], 'tracking')    # default policy untouched
+        corner = np.zeros(source.shape[:2], bool)
+        corner[:20, 340:] = True
+        self.assertFalse(run(cut, mask=corner)[1])               # masked scene evidence is ignored
+    def test_planar_descriptor_transfer_must_stay_on_same_surface(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+
+        K = np.array([[400., 0, 200.], [0, 400., 120.], [0, 0, 1.]])
+        source = _texture(240, 400)
+        other = np.roll(_texture(240, 400)[::-1], 7, axis=0)  # an unrelated scene
+
+        def start(live=True):
+            target = InstantSurfaceTarget.from_snapshot(source, K, (60, 40, 180, 200))
+            if live:
+                target.overlay.policy = replace(target.overlay.policy, allow_unmeasured_render=False)
+            for i in range(3):
+                self.assertEqual(target.update(source, K, i, timestamp_s=i/30)[0].state, 'tracking')
+            return target
+
+        with start() as target:
+            old = target._last_pose
+            flipped = _pose(yaw=100.)[:3, :3] @ old[:3, :3]
+            self.assertTrue(target._plausible_step(old[:3, :3], old[:3, 3]))
+            self.assertFalse(target._plausible_step(flipped, old[:3, 3]))
+            gray = cv2.cvtColor(source, cv2.COLOR_RGB2GRAY)
+            beyond = old[:3, 3] + [.15, 0, 0]  # centre just outside the prior print
+            # A flow tilt in a continuous scene keeps the normal gates, even beyond the hull.
+            self.assertTrue(target._implausible_step_ok(gray, K, flipped, beyond, None, True))
+            # A descriptor fit needs its centre inside the print as well.
+            self.assertTrue(target._implausible_step_ok(gray, K, flipped, old[:3, 3], None, False))
+            self.assertFalse(target._implausible_step_ok(gray, K, flipped, beyond, None, False))
+            # A different scene or a mask needs strict LOCK agreement.
+            self.assertFalse(target._implausible_step_ok(
+                cv2.cvtColor(other, cv2.COLOR_RGB2GRAY), K, flipped, old[:3, 3], None, True))
+            # The true pose is a strong return even when the scene is unrelated.
+            self.assertTrue(target._implausible_step_ok(
+                cv2.cvtColor(source, cv2.COLOR_RGB2GRAY), K, old[:3, :3], old[:3, 3], None, False))
+            # A live descriptor fit on a flipped face is disputed, not accepted.
+            fit = (0., flipped, beyond, target._prev_px.copy(), target._prev_obj.copy())
+            with patch.object(cv2, 'calcOpticalFlowPyrLK', return_value=(None, None, None)), \
+                    patch.object(InstantSurfaceTarget, '_planar_chain', return_value=None), \
+                    patch.object(InstantSurfaceTarget, '_planar_acquire', return_value=fit):
+                result, frame = target.update(source, K, 3, timestamp_s=3/30)
+            self.assertEqual(result.state, 'lost')
+            self.assertIsNone(frame.render_pose)
+            self.assertTrue(target._identity_disputed)
+        # The default (offline) path is unchanged: no live veto.
+        with start(live=False) as target:
+            old = target._last_pose
+            flipped = _pose(yaw=100.)[:3, :3] @ old[:3, :3]
+            fit = (0., flipped, old[:3, 3], target._prev_px.copy(), target._prev_obj.copy())
+            with patch.object(cv2, 'calcOpticalFlowPyrLK', return_value=(None, None, None)), \
+                    patch.object(InstantSurfaceTarget, '_planar_acquire', return_value=fit):
+                target.update(source, K, 3, timestamp_s=3/30)
+            self.assertFalse(target._identity_disputed)
+
     def test_planar_edge_overlap_requires_supported_fallback(self):
         from unittest.mock import patch
 
@@ -1100,6 +1336,224 @@ class TestInstantSurfaceTarget(unittest.TestCase):
             self.assertEqual(fast.iteration, 0)
             self.assertEqual(target.update(source, K, 0, timestamp_s=0.)[0].state, 'tracking')
 
+    def test_cylinder_weak_post_gap_reacquisition_needs_print_support(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+        from .tracker import TrackingResult
+
+        K = np.array([[320., 0, 120.], [0, 320., 100.], [0, 0, 1.]])
+        source = _texture(200, 240)
+        source[:, :, 2] //= 4
+        blank = np.full_like(source, 128)  # no artwork conflict, no print support
+        strong = {'inliers': 40, 'flowInliers': 40, 'freshInliers': 0}
+        with InstantSurfaceTarget.from_snapshot(source, K, (72, 52, 168, 148),
+                                                 shape='cylinder', async_mode=True) as target:
+            T = target.initial_pose
+
+            def run(i, image, name, stats, gap=True, mask=None, live=True):
+                target.overlay.policy = replace(target.overlay.policy,
+                                                allow_unmeasured_render=not live)
+                target._flow_gap = gap
+                candidate = TrackingResult(i, 'tracking', None, T[:3, :3], T[:3, 3],
+                                           dict({'poseSource': name}, **stats))
+                with patch.object(target.hybrid, 'update', return_value=candidate):
+                    return target.update(image, K, i, timestamp_s=i / 30., exclude_mask=mask)
+
+            first, _ = run(0, source, 'tracked', strong, gap=False)
+            self.assertEqual(first.state, 'tracking')  # prior live state at frame 0
+            i = 0
+            weak = {'inliers': 12}
+            orb = {'inliers': 12, 'flowInliers': 0, 'freshInliers': 12}
+            for name, stats in (('relocalized', weak), ('async_relocalized', weak),
+                                ('orb_reacquired', weak), ('tracked', orb)):
+                i += 1
+                target.hybrid._last_pose = (T[:3, :3].copy(), T[:3, 3].copy())  # real prior
+                self.assertIsNotNone(target.hybrid._last_pose)
+                result, frame = run(i, blank, name, stats)
+                self.assertEqual(result.state, 'lost', name)
+                self.assertEqual(result.reason, 'cylinder_reacquire_unsupported', name)
+                self.assertIsNone(frame.render_pose)
+                self.assertIsNone(target.hybrid._last_pose)  # purged
+                self.assertTrue(target._flow_gap)
+            # Supported by the print, strong, uncounted, flow-only, or no gap: unchanged.
+            flow12 = {'inliers': 12, 'flowInliers': 12, 'freshInliers': 0}
+            for name, stats, image, gap in (('relocalized', weak, source, True),
+                                            ('tracked', orb, source, True),
+                                            ('relocalized', {'inliers': 16}, blank, True),
+                                            ('relocalized', {}, blank, True),
+                                            ('tracked', flow12, source, True),
+                                            ('relocalized', weak, blank, False)):
+                i += 1
+                result, _ = run(i, image, name, stats, gap)
+                self.assertEqual(result.state, 'tracking', (name, stats, gap))
+                self.assertIsNone(result.reason)
+            # Offline/default policy skips this specific veto.
+            i += 1
+            result, _ = run(i, blank, 'relocalized', {'inliers': 12}, True, live=False)
+            self.assertEqual(result.state, 'tracking')
+            self.assertIsNone(result.reason)
+            # Weak count with the print fully masked is still rejected live.
+            i += 1
+            result, _ = run(i, source, 'relocalized', {'inliers': 12}, True,
+                            mask=np.ones(source.shape[:2], bool))
+            self.assertEqual(result.reason, 'cylinder_reacquire_unsupported')
+
+    def test_cylinder_support_collapse_reseeds_only_from_validated_fresh_pose(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+        from .relocalizer import RelocalizationResult
+        from .tracker import TrackingResult
+
+        K = np.array([[400., 0, 200.], [0, 400., 160.], [0, 0, 1.]])
+        source = cv2.GaussianBlur(_texture(320, 400), (0, 0), .7)  # resampling-stable detail
+        M = cv2.getRotationMatrix2D((200, 160), -20, 1.15)  # print rolled 20 deg and 15% larger
+        M[:, 2] += (-6, 3)
+        live = cv2.warpAffine(source, M, (400, 320), borderMode=cv2.BORDER_REPLICATE)
+        c, s = math.cos(math.radians(20)), math.sin(math.radians(20))
+        Rf = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1.]])
+        z = .5 / 1.15
+        tf = np.array([(194 - 200) / 400 * z, (163 - 160) / 400 * z, z])
+        fresh = RelocalizationResult(True, Rf, tf, 30, 1., False)
+        collapse = {'poseSource': 'tracked', 'flowInliers': 14, 'freshInliers': 0, 'inliers': 14}
+
+        def start(**policy):
+            target = InstantSurfaceTarget.from_snapshot(source, K, (152, 112, 248, 208), shape='cylinder')
+            self.assertEqual(target.update(source, K, 0, timestamp_s=0.)[0].state, 'tracking')
+            target.overlay.policy = replace(target.overlay.policy, allow_unmeasured_render=False, **policy)
+            target.hybrid.fast._last_inliers = 30  # healthy support before the collapse
+            return target
+
+        def step(target, image, answer, *, pose=None, frame=1, stamp=.033, mask=None, stats=collapse):
+            R, t = pose if pose is not None else (target.initial_pose[:3, :3], target.initial_pose[:3, 3])
+            tracked = TrackingResult(frame, 'tracking', None, R.copy(), t.copy(), dict(stats))
+            with patch.object(target.hybrid, 'update', return_value=tracked), \
+                    patch.object(target.relocalizer, 'relocalize', return_value=answer) as call:
+                return target.update(image, K, frame, timestamp_s=stamp, exclude_mask=mask)[0], call
+
+        with start() as target:
+            before = target.hybrid.fast.previous_pixels
+            result, call = step(target, live, fresh)
+            call.assert_called_once()
+            self.assertEqual(result.statistics['poseSource'], 'relocalized')
+            self.assertTrue(result.statistics['anchorFreshPose'])
+            self.assertTrue(np.allclose(result.translation, tf) and np.allclose(result.rotation, Rf))
+            self.assertEqual(target.hybrid._lock_support, 30)
+            self.assertTrue(target._reanchored and target._anchor_conflicts == 0)
+            self.assertIsNot(target.hybrid.fast.previous_pixels, before)
+            # A later collapse that the print no longer supports drops the lock.
+            other = np.ascontiguousarray(live[::-1])  # unrelated print under the same pose
+            lost, call = step(target, other, RelocalizationResult(False, None, None, 0, None, False),
+                              pose=(Rf, tf), frame=2, stamp=.066, stats=dict(collapse, flowInliers=19))
+            self.assertEqual((lost.state, lost.reason), ('lost', 'support_failed_recheck'))
+            self.assertFalse(target._reanchored)
+        # No independent validated solution: nothing changes (and no reseed).
+        far = RelocalizationResult(True, Rf, tf + [.03, 0, 0], 30, 1., False)
+        flat = RelocalizationResult(True, Rf, tf * [1, 1, 3], 30, 1., False)
+        for answer in (RelocalizationResult(False, None, None, 0, None, False),
+                       replace(fresh, ambiguous=True), replace(fresh, inliers=15), far, flat):
+            with start() as target:
+                support = target.hybrid._lock_support
+                result, call = step(target, live, answer)
+                call.assert_called_once()
+                self.assertEqual(result.statistics['poseSource'], 'tracked')
+                self.assertTrue(np.allclose(result.translation, target.initial_pose[:3, 3]))
+                self.assertFalse(target._reanchored)
+                self.assertEqual(target.hybrid._lock_support, support)
+        # The artwork audit is skipped below 0.7 facing: such a pose is never an override.
+        for facing, evaluated in ((.69, 1), (.71, 2)):
+            a = math.acos(facing)
+            tilt = np.array([[1, 0, 0], [0, math.cos(a), -math.sin(a)], [0, math.sin(a), math.cos(a)]]) @ Rf
+            with start() as target, patch.object(target, '_cylinder_recovery_agrees', autospec=True,
+                                                 side_effect=target._cylinder_recovery_agrees) as recovery:
+                result, call = step(target, live, replace(fresh, rotation=tilt))
+                call.assert_called_once()
+                self.assertEqual(recovery.call_count, evaluated)  # candidate evaluated only if facing >= .7
+                self.assertEqual(result.statistics['poseSource'], 'tracked')
+        # A different or occluded label vetoes the candidate through the full artwork audit.
+        with start() as target, patch.object(target, '_cylinder_artwork_conflicts', return_value=True):
+            result, call = step(target, live, fresh)
+            call.assert_called_once()
+            self.assertEqual(result.statistics['poseSource'], 'tracked')
+            self.assertFalse(target._reanchored)
+        # Not a live, measured, adjacent, timed, unmasked, still-collapsing update.
+        blind = np.zeros(live.shape[:2], bool)
+        for options in (dict(frame=3), dict(stamp=2.), dict(stamp=None), dict(mask=blind),
+                        dict(stats=dict(collapse, flowInliers=24)), dict(stats=dict(collapse, freshInliers=4))):
+            with start() as target:
+                result, call = step(target, live, fresh, **options)
+                call.assert_not_called()
+                self.assertNotIn('anchorFreshPose', result.statistics)
+        with start() as target:
+            target.overlay.policy = replace(target.overlay.policy, allow_unmeasured_render=True)
+            call = step(target, live, fresh)[1]
+            call.assert_not_called()
+        with start() as target:  # the print still supports the tracked pose
+            call = step(target, source, fresh)[1]
+            call.assert_not_called()
+
+    def test_cylinder_reseed_registers_subpixel_translation_from_ring(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+        from .relocalizer import RelocalizationResult
+        from .tracker import TrackingResult
+
+        K = np.array([[400., 0, 200.], [0, 400., 160.], [0, 0, 1.]])
+        source = cv2.GaussianBlur(_texture(320, 400), (0, 0), .7)
+        M = cv2.getRotationMatrix2D((200, 160), -20, 1.15)
+        M[:, 2] += (-6, 3)
+        live = cv2.warpAffine(source, M, (400, 320), borderMode=cv2.BORDER_REPLICATE)
+        c, s = math.cos(math.radians(20)), math.sin(math.radians(20))
+        Rf = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1.]])
+        z = .5 / 1.15
+        tf = np.array([(194 - 200) / 400 * z, (163 - 160) / 400 * z, z])
+        collapse = {'poseSource': 'tracked', 'flowInliers': 14, 'freshInliers': 0, 'inliers': 14}
+        # Real correspondences: object points observed at the true pose.
+        gx, gy = np.meshgrid(np.linspace(-.05, .05, 7), np.linspace(-.04, .04, 3))
+        object_points = np.column_stack((gx.ravel(), gy.ravel(), np.zeros(gx.size)))
+        cam = object_points @ Rf.T + tf
+        pixels = cam @ K[:2].T / cam[:, 2:3]
+
+        def fresh_at(offset, **kw):
+            fields = dict(pixels=pixels, points_3d=object_points)
+            fields.update(kw)
+            t = tf + [offset[0] / 400 * z, offset[1] / 400 * z, 0]
+            return RelocalizationResult(True, Rf, t, len(object_points), 1., False, **fields)
+
+        def run(fresh, image=live, repair=True):
+            with InstantSurfaceTarget.from_snapshot(source, K, (152, 112, 248, 208), shape='cylinder') as target:
+                target.update(source, K, 0, timestamp_s=0.)
+                target.overlay.policy = replace(target.overlay.policy, allow_unmeasured_render=False)
+                target.hybrid.fast._last_inliers = 30
+                tracked = TrackingResult(1, 'tracking', None, target.initial_pose[:3, :3].copy(),
+                                         target.initial_pose[:3, 3].copy(), dict(collapse))
+                with patch.object(target.hybrid, 'update', return_value=tracked), \
+                        patch.object(target.relocalizer, 'relocalize', return_value=fresh):
+                    if not repair:
+                        with patch.object(target, '_register_fresh_translation', return_value=None):
+                            return target.update(image, K, 1, timestamp_s=.033)[0]
+                    return target.update(image, K, 1, timestamp_s=.033)[0]
+
+        small = (1.2, -1.2)
+        self.assertEqual(run(fresh_at(small), repair=False).statistics['poseSource'], 'tracked')
+        result = run(fresh_at(small))
+        self.assertEqual(result.statistics['poseSource'], 'relocalized')
+        p = K @ result.translation
+        np.testing.assert_allclose(p[:2] / p[2], [194, 163], atol=.5)
+        np.testing.assert_allclose(result.translation[2], tf[2])
+        self.assertTrue(np.allclose(result.rotation, Rf))
+        tracked_only = lambda r: r.statistics['poseSource'] == 'tracked'
+        self.assertTrue(tracked_only(run(fresh_at((12., 0.)))))  # beyond any registration reach
+        # Inconsistent / missing / mismatched 3D support is never repaired.
+        self.assertTrue(tracked_only(run(fresh_at(small, pixels=pixels + [0., 6.]))))
+        self.assertTrue(tracked_only(run(fresh_at(small, pixels=pixels[:-1]))))
+        self.assertTrue(tracked_only(run(fresh_at(small, points_3d=np.empty((0, 3)), pixels=np.empty((0, 2))))))
+        bad = pixels.copy()
+        bad[0] += [0., 4.]  # one original inlier no longer fits within the gate
+        self.assertTrue(tracked_only(run(fresh_at(small, pixels=bad))))
+        self.assertTrue(tracked_only(run(replace(fresh_at(small), ambiguous=True))))
+        # No unique ring evidence: an unrelated flat print has no peak to follow.
+        self.assertTrue(tracked_only(run(fresh_at(small), image=np.full_like(live, 90))))
+
     def test_cylinder_rejects_poisoned_flow_then_relocalizes(self):
         K = np.array([[400., 0, 200.], [0, 400., 120.], [0, 0, 1.]])
         source = np.full((240, 400, 3), 35, np.uint8)
@@ -1131,6 +1585,37 @@ class TestInstantSurfaceTarget(unittest.TestCase):
                     break
             else:
                 self.fail('rejected flow prevented independent reacquisition')
+
+    def test_cylinder_grazing_descriptor_acquisition_needs_print_support(self):
+        from unittest.mock import patch
+        from dataclasses import replace
+        from .tracker import TrackingResult
+        K = np.array([[400., 0, 200.], [0, 400., 120.], [0, 0, 1.]])
+        source = np.full((240, 400, 3), 35, np.uint8)
+        source[40:200, 80:200] = _texture(160, 120)
+        a = math.acos(.3)
+        R = np.array([[1, 0, 0], [0, math.cos(a), -math.sin(a)], [0, math.sin(a), math.cos(a)]])
+        t = np.array([0., 0., .45])
+        for source_name, agrees, facing_R, expect in (
+                ('relocalized', False, R, 'cylinder_grazing_unsupported'),
+                ('relocalized', True, R, None),
+                ('relocalized', False, np.eye(3), None),
+                ('tracked', False, R, None)):  # flow is never vetoed by angle alone
+            with InstantSurfaceTarget.from_snapshot(source, K, (80, 40, 200, 200), shape='cylinder') as target:
+                target.update(source, K, 1)
+                target.overlay.policy = replace(target.overlay.policy, allow_unmeasured_render=False)
+                stats = {'poseSource': source_name, 'flowInliers': 30, 'freshInliers': 0}
+                fake = TrackingResult(2, 'tracking', None, facing_R, t, stats)
+                with patch.object(target.hybrid, 'update', return_value=fake), \
+                     patch.object(target, '_verify_cylinder_anchor', return_value=fake), \
+                     patch.object(target, '_cylinder_artwork_conflicts', return_value=False), \
+                     patch.object(target, '_cylinder_recovery_agrees', return_value=agrees), \
+                     patch.object(target, '_guard_cylinder_support', side_effect=lambda *a: a[3]):
+                    result, _ = target.update(source, K, 2)
+                if expect:
+                    self.assertEqual((result.state, result.reason), ('lost', expect))
+                else:
+                    self.assertEqual(result.state, 'tracking')
 
     def test_cylinder_recovery_requires_valid_bilinear_support(self):
         from .tracker import TrackingResult
@@ -1779,6 +2264,282 @@ class TestInstantSurfaceTarget(unittest.TestCase):
                     self.assertGreater(painted, 0)
             self.assertLess(max(errors), 4.0, errors)
             print(f'cylinder accuracy max={max(errors):.2f}px')
+
+
+class TestReverseLockAcquire(unittest.TestCase):
+    """Reference->live LOCK matching: only after a recent live loss; duplicates cannot inflate."""
+
+    def _setup(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+        K = np.array([[400., 0, 200.], [0, 400., 120.], [0, 0, 1.]])
+        target = InstantSurfaceTarget.from_snapshot(_texture(240, 400), K, (60, 40, 180, 200))
+        n = 20
+        xy = np.random.default_rng(3).uniform(-.04, .04, (n, 2))
+        true3 = np.column_stack((xy, np.zeros(n)))
+        px = (K @ (true3 + (0., 0., .5)).T).T
+        px = px[:, :2] / px[:, 2:]
+        base = np.eye(64, dtype=np.float32)[:n]
+        e = np.zeros(64, np.float32)
+        e[63] = .5
+        # Each LOCK descriptor has a near-identical decoy at a wrong place; the live
+        # feature lies between them, so live->LOCK ratio is ~.82 (fails) while
+        # LOCK->live passes against unrelated live features.
+        view = SimpleNamespace(descriptors=np.vstack((base, base + e)),
+                               points_3d=np.vstack((true3, true3 + (.02, .02, 0.))))
+        target.relocalizer = SimpleNamespace(views=[view], max_query_features=1800)
+        target.overlay.policy = replace(target.overlay.policy, allow_unmeasured_render=False)
+        target.overlay.state = 'LOST'
+        target._observed_loss_frames = 1
+        return target, K, px, base + e * .45
+
+    def _acquire(self, target, K, px, live, mask=None, **kw):
+        gray = np.zeros((240, 400), np.uint8)
+        from unittest.mock import patch
+        with patch(InstantSurfaceTarget.__module__ + '.extract_rootsift', return_value=(px, live)), \
+                patch.object(InstantSurfaceTarget, '_visible_print', return_value=True):
+            return target._planar_acquire(gray, K, mask, **kw)
+
+    def test_reverse_recovers_true_panel_and_duplicates_do_not_inflate(self):
+        target, K, px, live = self._setup()
+        with target:
+            self.assertIsNone(self._acquire(target, K, px, live))  # forward ratio fails
+            fit = self._acquire(target, K, px, live, reverse=True)
+            self.assertIsNotNone(fit)
+            self.assertAlmostEqual(fit[2][2], .5, delta=.01)
+            self.assertLessEqual(len(fit[3]), 20)  # decoy copies added no matches
+
+    def test_reverse_is_off_by_default_after_sustained_loss_dispute_and_mask(self):
+        target, K, px, live = self._setup()
+        with target:
+            for attr, value in (('_sustained_loss', True), ('_identity_disputed', True),
+                                ('_observed_loss_frames', 0)):
+                t2, K, px, live = self._setup()
+                with t2:
+                    setattr(t2, attr, value)
+                    self.assertIsNone(self._acquire(t2, K, px, live, reverse=True), attr)
+            t2, K, px, live = self._setup()
+            with t2:
+                t2.overlay.state = 'TRACKING'
+                self.assertIsNone(self._acquire(t2, K, px, live, reverse=True))
+            t2, K, px, live = self._setup()
+            with t2:
+                mask = np.zeros((240, 400), bool)
+                mask[0, 0] = True
+                self.assertIsNone(self._acquire(t2, K, px, live, mask, reverse=True))
+            t2, K, px, live = self._setup()
+            with t2:
+                from dataclasses import replace
+                t2.overlay.policy = replace(t2.overlay.policy, allow_unmeasured_render=True)
+                self.assertIsNone(self._acquire(t2, K, px, live, reverse=True))
+
+
+class TestSustainedLossRelock(unittest.TestCase):
+    """After loss beyond the coast+fade horizon a cold relock needs strict identity."""
+    K = np.array([[400., 0, 200.], [0, 400., 120.], [0, 0, 1.]])
+    DAMAGE = ((8, 8, 16, 16), (8, 90, 16, 16), (60, 50, 16, 16),
+              (100, 8, 16, 16), (100, 90, 16, 16), (135, 50, 16, 16))
+
+    def scene(self):
+        source = np.full((240, 400, 3), 35, np.uint8)
+        source[40:200, 60:180] = _texture(160, 120)
+        weak = np.full_like(source, 35)
+        weak[40:200, 220:340] = source[40:200, 60:180]
+        for y, x, h, w in self.DAMAGE:  # scattered damage: every region keeps a majority
+            weak[40+y:40+y+h, 220+x:220+x+w] = 255 - weak[40+y:40+y+h, 220+x:220+x+w]
+        return source, weak, np.full_like(source, 35)
+
+    def run_case(self, loss_frames, timed, final, *, reset=False):
+        source, weak, blank = self.scene()
+        live = {'weak': weak, 'source': source}[final]
+        with InstantSurfaceTarget.from_snapshot(source, self.K, (60, 40, 180, 200)) as target:
+            frame = 0
+
+            def step(image):
+                nonlocal frame
+                result, _ = target.update(image, self.K, frame, timestamp_s=frame / 20 if timed else None)
+                frame += 1
+                return result.state
+            for _ in range(3):
+                step(source)
+            for _ in range(loss_frames):
+                self.assertEqual(step(blank), 'lost')
+            if reset:
+                target.reset()
+                frame = 0
+            return [step(live), step(live)]
+
+    def test_weak_repeated_print_after_sustained_loss(self):
+        for timed in (True, False):
+            with self.subTest(timed=timed):
+                # Well beyond coast+fade (0.25 s + 0.2 s): rejected.
+                self.assertEqual(self.run_case(30, timed, 'weak'), ['lost', 'lost'])
+                # Within the horizon the existing gap rules are unchanged.
+                self.assertEqual(self.run_case(3, timed, 'weak')[0], 'tracking')
+
+    def test_original_recovers_after_sustained_loss_and_reset_clears_it(self):
+        for timed in (True, False):
+            with self.subTest(timed=timed):
+                self.assertEqual(self.run_case(30, timed, 'source')[0], 'tracking')
+                # reset() is a fresh lock: the weak print obeys the normal rules.
+                self.assertEqual(self.run_case(30, timed, 'weak', reset=True)[0], 'tracking')
+
+    def test_isolated_time_gap_is_not_a_loss(self):
+        source, weak, _ = self.scene()
+        with InstantSurfaceTarget.from_snapshot(source, self.K, (60, 40, 180, 200)) as target:
+            for i in range(3):
+                self.assertEqual(target.update(source, self.K, i, timestamp_s=i / 20)[0].state, 'tracking')
+            result, _ = target.update(weak, self.K, 3, timestamp_s=8.)
+            self.assertEqual(result.state, 'tracking')
+            self.assertFalse(target._sustained_loss)
+
+class TestPlanarDegenerateMatches(unittest.TestCase):
+    K = np.array([[400., 0, 240], [0, 400., 180], [0, 0, 1]])
+
+    @staticmethod
+    def _homography_matches(count, rng):
+        xy = rng.uniform(-.05, .05, (count, 2))
+        H = np.array([[400, 10, 240], [-5, 410, 180], [.1, .2, 1]])
+        return xy, cv2.perspectiveTransform(xy[None], H)[0]
+
+    def test_many_to_one_matches_are_rejected_without_ransac(self):
+        rng = np.random.default_rng(3)
+        xy = np.repeat(rng.uniform(-.05, .05, (4, 2)), 14, axis=0)
+        px = rng.uniform(0, 400, (56, 2))
+        points = np.column_stack((xy, np.zeros(56)))
+        from unittest.mock import patch
+        with patch.object(cv2, 'findHomography') as ransac:
+            self.assertIsNone(InstantSurfaceTarget._planar_solve(px, points, self.K, prune=True))
+        ransac.assert_not_called()
+
+    def test_duplicate_source_points_with_consistent_pixels_still_solve(self):
+        rng = np.random.default_rng(4)
+        xy, px = self._homography_matches(30, rng)
+        xy, px = np.vstack((xy, xy[:10])), np.vstack((px, px[:10] + .5))
+        points = np.column_stack((xy, np.zeros(40)))
+        self.assertIsNotNone(InstantSurfaceTarget._planar_solve(px, points, self.K, prune=True))
+
+
+class TestLiveCoverageBank(unittest.TestCase):
+    """Steep-pitch SIFT views are opt-in, cylinder-only and never feed ORB."""
+    K = np.array([[320., 0, 120.], [0, 320., 100.], [0, 0, 1.]])
+    LIVE = set(instant_target.LIVE_PITCH_VIEW_IDS)
+
+    def _bank(self, shape, **kw):
+        with InstantSurfaceTarget.from_snapshot(
+                _texture(200, 240), self.K, (72, 52, 168, 148), shape=shape, **kw) as target:
+            return ([v.view_id for v in target.relocalizer.views],
+                    target.fast.reference.copy(), target.fast.descriptors.copy())
+
+    def test_default_bank_has_no_live_pitch_views(self):
+        for shape in ('planar', 'cylinder'):
+            self.assertFalse(self.LIVE & set(self._bank(shape)[0]), shape)
+
+    def test_live_coverage_adds_named_cylinder_sift_views_only(self):
+        base_ids, base_ref, base_desc = self._bank('cylinder')
+        ids, ref, desc = self._bank('cylinder', live_coverage=True)
+        self.assertEqual([v for v in ids if v not in self.LIVE], base_ids)
+        self.assertTrue(self.LIVE & set(ids))
+        # The ORB bank is identical: live views contribute SIFT references only.
+        np.testing.assert_array_equal(ref, base_ref)
+        np.testing.assert_array_equal(desc, base_desc)
+        self.assertFalse(self.LIVE & set(self._bank('planar', live_coverage=True)[0]))
+
+    def test_live_bank_never_uses_prior_crop(self):
+        from unittest import mock
+
+        gray = np.random.default_rng(1).integers(0, 255, (200, 240), np.uint8)
+        prior = (np.eye(3), np.array([0., 0., .5]))
+        with InstantSurfaceTarget.from_snapshot(
+                _texture(200, 240), self.K, (72, 52, 168, 148), shape='cylinder',
+                live_coverage=True) as target:
+            rel = target.relocalizer
+            self.assertGreaterEqual(len(rel.views), 16)
+            self.assertFalse(rel.allow_prior_crop)
+            for allowed, expected in ((False, False), (True, True)):
+                rel.allow_prior_crop = allowed
+                with mock.patch.object(rel, '_prior_crop_hypotheses', return_value=[]) as crop:
+                    for recent in (True, False):
+                        rel.relocalize(gray, self.K, prior_pose=prior, recent_loss=recent)
+                self.assertEqual(crop.called, expected, allowed)
+
+
+class TestPrevQueryRows(unittest.TestCase):
+    """Filtered stored full query equals masked extraction; ambiguity and invalidation fall back."""
+
+    def _target(self, px, limit=1600):
+        t = InstantSurfaceTarget.__new__(InstantSurfaceTarget)
+        t._prev_excluded = False
+        t._identity_disputed = False
+        t._prev_gray = np.zeros((40, 60), np.uint8)
+        desc = np.arange(len(px) * 128, dtype=np.float32).reshape(len(px), 128)
+        t._prev_query = (t._prev_gray, np.asarray(px, np.float64), desc, limit)
+        return t, desc
+
+    @staticmethod
+    def _mask():
+        m = np.zeros((40, 60), np.uint8)
+        m[10:30, 10:40] = 255          # interior x 10..39, y 10..29
+        return m
+
+    def test_interior_and_exterior_rows_keep_order(self):
+        px = [[20.2, 20.2], [5., 5.], [30.9, 12.1], [59., 39.], [12., 28.]]
+        t, desc = self._target(px)
+        rows = t._prev_query_rows(self._mask(), 1600)
+        np.testing.assert_array_equal(rows[0], np.asarray(px)[[0, 2, 4]])
+        np.testing.assert_array_equal(rows[1], desc[[0, 2, 4]])
+
+    def test_edge_half_pixel_straddling_mask_is_rejected(self):
+        # 9.5 rounds to 10 (inside) or 9 (outside) within +/-1e-3: ambiguous.
+        for bad in ([9.5, 20.], [20., 9.5], [39.5, 20.], [20., 29.5]):
+            t, _ = self._target([[20., 20.], bad])
+            self.assertIsNone(t._prev_query_rows(self._mask(), 1600), bad)
+
+    def test_half_pixel_with_equal_decision_is_accepted_and_bounds_are_safe(self):
+        # Interior half pixel: both roundings stay inside. Frame border: both outside.
+        t, _ = self._target([[20.5, 20.5], [-0.5, 3.], [59.5, 39.5]])
+        rows = t._prev_query_rows(self._mask(), 1600)
+        self.assertIsNotNone(rows)
+        np.testing.assert_array_equal(rows[0], [[20.5, 20.5]])
+
+    def test_invalidation_and_unsafe_inputs_fall_back(self):
+        px = [[20., 20.]]
+        t, desc = self._target(px)
+        m = self._mask()
+        self.assertIsNotNone(t._prev_query_rows(m, 1600))
+        self.assertIsNone(t._prev_query_rows(m, 1601))            # settings
+        t._identity_disputed = True
+        self.assertIsNone(t._prev_query_rows(m, 1600))
+        t._identity_disputed = False
+        t._prev_excluded = True
+        self.assertIsNone(t._prev_query_rows(m, 1600))
+        t._prev_excluded = False
+        t._prev_query = (t._prev_query[0], t._prev_query[1], t._prev_query[2], 1)  # truncated
+        self.assertIsNone(t._prev_query_rows(m, 1))
+        t._prev_query = (t._prev_query[0], np.array([[np.nan, 1.]]), desc, 1600)
+        self.assertIsNone(t._prev_query_rows(m, 1600))             # nonfinite
+        t._prev_query = (t._prev_query[0], np.asarray(px, float), desc, 1600)
+        t._prev_gray = t._prev_gray.copy()                          # replaced image
+        self.assertIsNone(t._prev_query_rows(m, 1600))
+        t._prev_query = None                                         # cleared
+        self.assertIsNone(t._prev_query_rows(m, 1600))
+
+    def test_matches_real_masked_extraction(self):
+        gray = (np.random.default_rng(5).random((120, 160)) * 255).astype(np.uint8)
+        gray = cv2.normalize(cv2.GaussianBlur(gray, (0, 0), 2), None, 0, 255, cv2.NORM_MINMAX)
+        mask = np.zeros(gray.shape, np.uint8)
+        cv2.fillConvexPoly(mask, np.array([[20, 15], [140, 25], [130, 105], [30, 100]], np.int32), 255)
+        px, desc = instant_target.extract_rootsift(gray, mask=None, max_features=1600)
+        self.assertTrue(0 < len(px) < 1600)
+        t = InstantSurfaceTarget.__new__(InstantSurfaceTarget)
+        t._prev_excluded = t._identity_disputed = False
+        t._prev_gray = gray.copy()
+        t._prev_query = (t._prev_gray, px, desc, 1600)
+        rows = t._prev_query_rows(mask, 1600)
+        self.assertIsNotNone(rows)
+        mpx, mdesc = instant_target.extract_rootsift(gray, mask=mask, max_features=1600)
+        np.testing.assert_array_equal(rows[0], mpx)
+        np.testing.assert_array_equal(rows[1], mdesc)
 
 
 if __name__ == '__main__':

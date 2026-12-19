@@ -149,36 +149,80 @@ def rasterize_surface_points(
 
     hit_valid = np.zeros(n_q, dtype=bool)
     hit_pts = np.zeros((n_q, 3), dtype=np.float64)
-    for i in range(n_q):
-        px, py = pts[i, 0], pts[i, 1]
-        if not (0.0 <= px < width and 0.0 <= py < height):
+    best = np.full(n_q, np.inf, dtype=np.float64)
+    in_frame = (pts[:, 0] >= 0.0) & (pts[:, 0] < width) & (pts[:, 1] >= 0.0) & (pts[:, 1] < height)
+    rays = np.flatnonzero(in_frame)
+    # Visit rays in screen-band order so each chunk is spatially compact: one cheap pass
+    # over the triangles per chunk then keeps only those overlapping the chunk's pixel box
+    # (a superset of every member ray's exact candidates).
+    rays = rays[np.lexsort((pts[rays, 0], np.floor(pts[rays, 1] / 32.0)))]
+    # Memory: the arrays above, `rays`/`near` and the outputs are linear in faces / queries.
+    # Everything else is fixed: each chunk's (rays x faces) candidate mask is built in blocks
+    # of at most _RAY_MASK_ELEMS booleans (faces are split too when one chunk keeps more than
+    # that), and pairs are intersected _RAY_PAIR_BATCH at a time. Nearest distances are
+    # folded into `best` with a minimum, so ray and face blocks give the same bytes as one pass.
+    for lo in range(0, len(rays), _RAY_CHUNK):
+        chunk = rays[lo:lo + _RAY_CHUNK]
+        cx, cy = pts[chunk, 0], pts[chunk, 1]
+        near = np.flatnonzero((umin <= cx.max()) & (umax >= cx.min())
+                              & (vmin <= cy.max()) & (vmax >= cy.min()))
+        if not len(near):
             continue
-        cand = np.flatnonzero((umin <= px) & (umax >= px) & (vmin <= py) & (vmax >= py))
-        if not len(cand):
-            continue
-        d = dirs[i]
-        a = tri_a[cand]
-        e1 = tri_e1[cand]
-        e2 = tri_e2[cand]
-        pvec = np.cross(d, e2)
-        det = np.einsum("ij,ij->i", e1, pvec)
-        nz = np.abs(det) > 1e-10
-        if not nz.any():
-            continue
-        inv_det = np.where(nz, 1.0 / np.where(nz, det, 1.0), 0.0)
-        tvec = -a  # origin is 0 in camera frame
-        bu = np.einsum("ij,ij->i", tvec, pvec) * inv_det
-        qvec = np.cross(tvec, e1)
-        bv = np.einsum("ij,j->i", qvec, d) * inv_det
-        dist = np.einsum("ij,ij->i", e2, qvec) * inv_det
-        ok = nz & (bu >= -1e-6) & (bv >= -1e-6) & (bu + bv <= 1.0 + 1e-6) & (dist > 0.03)
-        if not ok.any():
-            continue
-        best_dist = float(np.min(dist[ok]))
-        p_cam = d * best_dist
-        hit_pts[i] = R.T @ (p_cam - t)
-        hit_valid[i] = True
+        block = min(len(near), _RAY_MASK_ELEMS)
+        rows = max(1, _RAY_MASK_ELEMS // block)
+        for fs in range(0, len(near), block):
+            face = near[fs:fs + block]
+            f_umin, f_umax, f_vmin, f_vmax = umin[face], umax[face], vmin[face], vmax[face]
+            for sub in range(0, len(chunk), rows):
+                sel = chunk[sub:sub + rows]
+                qx, qy = pts[sel, 0][:, None], pts[sel, 1][:, None]
+                row, col = np.nonzero((f_umin <= qx) & (f_umax >= qx) & (f_vmin <= qy) & (f_vmax >= qy))
+                ray, tri = sel[row], face[col]
+                for s in range(0, len(ray), _RAY_PAIR_BATCH):
+                    _nearest_pair_hits(ray[s:s + _RAY_PAIR_BATCH], tri[s:s + _RAY_PAIR_BATCH],
+                                       dirs, tri_a, tri_e1, tri_e2, best, hit_valid)
+    # Final per-point multiplication stays per point: a batched GEMM may round differently.
+    hits = np.flatnonzero(hit_valid)
+    p_cam = dirs[hits] * best[hits, None]
+    for k, i in enumerate(hits):
+        hit_pts[i] = R.T @ (p_cam[k] - t)
     return hit_valid, hit_pts
+
+
+# Fixed bounds on temporary memory in rasterize_surface_points: rays per spatial chunk,
+# booleans per (rays x faces) mask (also caps nonzero's index arrays), and pairs per batch.
+_RAY_CHUNK = 64
+_RAY_MASK_ELEMS = 1 << 18
+_RAY_PAIR_BATCH = 1 << 14
+
+
+def _nearest_pair_hits(ray, tri, dirs, tri_a, tri_e1, tri_e2, best, hit_valid):
+    """Moller-Trumbore for paired rays/triangles; fold nearest distances into ``best``.
+
+    Equal ``ray`` entries must be adjacent; a ray may continue across successive calls.
+    """
+    d = dirs[ray]
+    e1 = tri_e1[tri]
+    e2 = tri_e2[tri]
+    pvec = np.cross(d, e2)
+    det = np.einsum("ij,ij->i", e1, pvec)
+    nz = np.abs(det) > 1e-10
+    if not nz.any():
+        return
+    inv_det = np.where(nz, 1.0 / np.where(nz, det, 1.0), 0.0)
+    tvec = -tri_a[tri]  # origin is 0 in camera frame
+    bu = np.einsum("ij,ij->i", tvec, pvec) * inv_det
+    qvec = np.cross(tvec, e1)
+    bv = np.einsum("ij,ij->i", qvec, d) * inv_det
+    dist = np.einsum("ij,ij->i", e2, qvec) * inv_det
+    ok = nz & (bu >= -1e-6) & (bv >= -1e-6) & (bu + bv <= 1.0 + 1e-6) & (dist > 0.03)
+    if not ok.any():
+        return
+    ray, dist = ray[ok], dist[ok]
+    starts = np.flatnonzero(np.r_[True, ray[1:] != ray[:-1]])
+    hit = ray[starts]
+    best[hit] = np.minimum(best[hit], np.minimum.reduceat(dist, starts))
+    hit_valid[hit] = True
 
 
 @dataclass
@@ -264,7 +308,9 @@ class MultiViewRelocalizer:
         coarse_per_view: int = 200,
         fallback_full_scan: bool = False,
         appearance_scorer: Any | None = None,
+        allow_prior_crop: bool = True,
     ):
+        self.allow_prior_crop = bool(allow_prior_crop)
         self.views = [v for v in views if len(v.points_3d) >= 4]
         if not self.views:
             raise ValueError("MultiViewRelocalizer requires at least one non-empty reference view")
@@ -571,7 +617,7 @@ class MultiViewRelocalizer:
             nearest = by_direction[:3]
 
         local = None
-        if recent_loss and prior_pose is not None and len(self.views) >= 16:
+        if recent_loss and prior_pose is not None and self.allow_prior_crop and len(self.views) >= 16:
             local = self._prior_crop_hypotheses(gray, K, prior_pose, by_direction[:16], reproj_thr, scale,
                                                 check_rivals=True, **mask_kw)
             if local:
@@ -628,7 +674,7 @@ class MultiViewRelocalizer:
             if retry or (prior_pose is None and sum(x[0] >= 10 for x in scored) < 2):
                 already = set(candidates)
                 raw_hyps = scan(i for i in range(len(self.views)) if i not in already)
-        if (not raw_hyps or local) and prior_pose is not None and len(self.views) >= 16:
+        if (not raw_hyps or local) and prior_pose is not None and self.allow_prior_crop and len(self.views) >= 16:
             if local is None:
                 local = self._prior_crop_hypotheses(gray, K, prior_pose, by_direction[:16], reproj_thr, scale, **mask_kw)
             raw_hyps.extend(local)
@@ -1548,7 +1594,7 @@ class HybridRelocalizingTracker:
             # Only a recent loss uses the localized first pass. An independent
             # twin audit or a cold start must search the full image as before.
             quick = (not tracked and prior is not None and isinstance(self.relocalizer, MultiViewRelocalizer)
-                     and len(self.relocalizer.views) >= 16)
+                     and self.relocalizer.allow_prior_crop and len(self.relocalizer.views) >= 16)
             submit_kw = {'recent_loss': True} if quick else {}
             if exclude_mask is not None:
                 submit_kw['exclude_mask'] = exclude_mask

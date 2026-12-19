@@ -4,12 +4,17 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import product
+import logging
 import math
+import threading
 
 import cv2
 import numpy as np
 
 from .gpu_overlay import GpuDecalCompositor, _decal_patch, _face_normals, make_cad_decal
+
+
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -129,6 +134,58 @@ def _mesh(verts, faces):
     return vertices, triangles
 
 
+_TARGET_CACHE_MAX_BYTES = 8 << 20
+
+
+class _TargetGeometry:
+    """Bounded CPU-only record of one validated target mesh, handed donor -> replacement.
+
+    ``vkey``/``fkey`` are private, immutable byte copies of the canonical (C-order
+    float64 / int32) mesh, so a later caller mutation, stride or aliasing cannot
+    change what a match means. ``verts``/``faces`` are read-only views of those
+    same bytes: every derived value (``tri``/``normals``, ``depth``) is computed
+    from them, never from the caller's possibly aliased arrays, so each value
+    belongs to its key. ``None`` means "not computed for this instance".
+    """
+    __slots__ = ('vkey', 'fkey', 'verts', 'faces', 'tri', 'normals', 'depth')
+
+    def __init__(self, vkey, fkey):
+        self.vkey, self.fkey = vkey, fkey
+        self.verts = np.frombuffer(vkey, np.float64).reshape(-1, 3)
+        self.faces = np.frombuffer(fkey, np.int32).reshape(-1, 3)
+        self.tri = self.normals = self.depth = None
+
+    def depth_bytes(self):
+        if self.depth is None:
+            self.depth = np.ascontiguousarray(
+                self.verts[self.faces.ravel()], dtype=np.float32).tobytes()
+        return self.depth
+
+
+def _target_geometry(prior, verts, faces, decal):
+    """Return a record for this validated mesh, reusing ``prior``'s values on exact equality.
+
+    Equality is byte equality of the canonical arrays (signed zeros differ, no
+    tolerance, no hashing, no identity). ``None`` when the retained size,
+    keys included, would exceed the cap: nothing extra is allocated then.
+    """
+    nv, nf = len(verts), len(faces)
+    cost = 24 * nv + 48 * nf + (84 * nf if decal else 0)    # keys + depth (+ tri, normals)
+    if cost > _TARGET_CACHE_MAX_BYTES:
+        return None
+    entry = _TargetGeometry(verts.tobytes(), faces.tobytes())
+    if prior is not None and prior.vkey == entry.vkey and prior.fkey == entry.fkey:
+        entry.depth = prior.depth
+        if decal:
+            entry.tri, entry.normals = prior.tri, prior.normals
+    if decal and entry.tri is None:
+        entry.tri, entry.normals = entry.verts[entry.faces], _face_normals(entry.verts, entry.faces)
+    for array in (entry.tri, entry.normals):
+        if array is not None:
+            array.flags.writeable = False
+    return entry
+
+
 def _mount_transform(mount: SurfaceMount):
     if mount.cylinder_radius_m is not None and not (
             math.isfinite(mount.cylinder_radius_m) and mount.cylinder_radius_m > 0):
@@ -164,25 +221,102 @@ def _apply_mount_geometry(points, frame, origin, radius, normals=None):
     return points @ frame.T + origin, normals
 
 
-def _cylinder_decal_patch(triangles, normals, frame, spin, origin, radius, size):
-    """Map actual wall triangles into the slid mount's metric arc chart."""
+_FLAT_SLACK = 1e-12     # relative; >1000x the worst 3-term rounding error (~3.3e-16 per side)
+
+
+def _flat_decal_patch(triangles, normals, origin, axes, size, indexed=None, max_angle_deg=55.):
+    """Bit-identical to ``gpu_overlay._decal_patch``, but charts only plausible triangles.
+
+    ``indexed`` is an optional ``(vertices, faces)`` pair with
+    ``triangles == vertices[faces]`` exactly; callers may pass it only for a
+    stable snapshot (the constructor does so only with a cached
+    ``_TargetGeometry``). Precondition of ``_FLAT_SLACK``: ``vertices``,
+    ``triangles``, ``origin`` and ``axes`` are float64, so the chart is a float64
+    3-term product with error <= ~3.3e-16 * (|d| @ |axes|); other dtypes
+    (e.g. float32 vertices) are not covered by that bound. A triangle is dropped before the exact
+    test only when it provably fails it:
+
+    * the facing test is the original expression on the full normal array, and
+      every triangle failing it is rejected there, as in the original;
+    * a vertex whose chart coordinate exceeds the extent by more than the
+      worst-case rounding error of either evaluation lies outside that plane.
+      A triangle with all three corners outside the same plane fails the
+      original per-axis min/max test. Rows that are not provably out (boundary,
+      NaN/inf, overflow) all go through the original arithmetic.
+
+    The surviving rows run the original ``(triangles - origin) @ axes`` (a
+    per-matrix product, so a row's result does not depend on its neighbours).
+    """
+    patch = np.zeros(len(triangles), dtype=bool)
+    rows = np.flatnonzero(normals @ axes[:, 2] >= math.cos(math.radians(max_angle_deg)))
+    extent = size * np.array([.5, .5, .92])
+    # Vertex flags cost O(V); only worth it when many rows could be dropped
+    # and the vertex table is not much larger than the triangle list.
+    if (indexed is not None and len(rows) > len(indexed[0]) // 16 and
+            len(indexed[0]) < 3 * len(indexed[1])):
+        verts, faces = indexed
+        with np.errstate(all='ignore'):
+            offset = verts - origin
+            chart = offset @ axes
+            slack = (np.abs(offset) @ np.abs(axes)) * _FLAT_SLACK + 1e-300
+            outside = np.concatenate((chart - slack > extent, chart + slack < -extent), axis=1)
+        flags = np.packbits(outside, axis=1, bitorder='little')[:, 0]
+        corner = faces[rows]
+        rows = rows[(flags[corner[:, 0]] & flags[corner[:, 1]] & flags[corner[:, 2]]) == 0]
+    chart = (triangles[rows] - origin) @ axes
+    a, b, c = chart[:, 0], chart[:, 1], chart[:, 2]
+    low = np.minimum(np.minimum(a, b), c) <= extent
+    high = np.maximum(np.maximum(a, b), c) >= -extent
+    patch[rows] = low[:, 0] & low[:, 1] & low[:, 2] & high[:, 0] & high[:, 1] & high[:, 2]
+    return patch
+
+
+def _cylinder_decal_patch(triangles, normals, frame, spin, origin, radius, size, indexed=None):
+    """Map actual wall triangles into the slid mount's metric arc chart.
+
+    ``indexed`` is an optional ``(vertices, faces)`` pair with
+    ``triangles == vertices[faces]``. The per-vertex transform and angle are
+    then computed once per vertex instead of once per triangle corner.
+    """
     center = origin - radius * frame[:, 2]
-    local = (triangles - center) @ frame
-    radial = local.mean(axis=1)
-    radial[:, 1] = 0.
+    # Vertex sharing only pays when it touches fewer points than the direct
+    # path; a sparse vertex table (many unused vertices) must not cost more.
+    if indexed is not None and len(indexed[0]) >= 3 * len(indexed[1]):
+        indexed = None
+    if indexed is None:
+        local = (triangles - center) @ frame
+        lx, ly, lz = local[..., 0], local[..., 1], local[..., 2]
+    else:
+        verts, faces = indexed
+        vlocal = (verts - center) @ frame
+        lx, ly, lz = (col[faces] for col in vlocal.T)
+    # Every triangle has exactly three corners: reduce them with explicit,
+    # same-order arithmetic instead of generic length-3 axis reductions.
+    rx = (lx[:, 0] + lx[:, 1] + lx[:, 2]) / 3
+    rz = (lz[:, 0] + lz[:, 1] + lz[:, 2]) / 3
     # Exclude end caps and inward-facing surfaces. Test the local radial
     # direction, not the mount normal, which changes around the arc.
-    facing = np.sum((normals @ frame) * radial, axis=1)
-    wall = facing > math.cos(math.radians(55.)) * np.linalg.norm(radial, axis=1)
-    theta = np.arctan2(local[..., 0], local[..., 2])
+    nl = normals @ frame
+    facing = (nl[:, 0] * rx + nl[:, 1] * 0.) + nl[:, 2] * rz
+    wall = facing > math.cos(math.radians(55.)) * np.sqrt(rx * rx + rz * rz)
+    # Only wall triangles can enter the patch: chart them alone.
+    rows = np.flatnonzero(wall)
+    if indexed is None:
+        theta = np.arctan2(lx[rows], lz[rows])
+    else:
+        theta = np.arctan2(vlocal[:, 0], vlocal[:, 2])[faces[rows]]
     # Nearest branch to the triangle center: interpolating directly across
     # -pi/+pi would paint a second strip on the opposite side of the cylinder.
-    mid = np.arctan2(radial[:, 0], radial[:, 2])[:, None]
+    mid = np.arctan2(rx[rows], rz[rows])[:, None]
     theta += (2 * np.pi) * np.rint((mid - theta) / (2 * np.pi))
-    chart = np.stack((radius * theta, local[..., 1]), axis=-1) @ spin[:2, :2]
-    patch = (wall & (chart.min(axis=1) <= size * .5).all(axis=1)
-             & (chart.max(axis=1) >= -size * .5).all(axis=1))
-    return patch, .5 + chart[patch].reshape(-1, 2) / size
+    chart = np.stack((radius * theta, ly[rows]), axis=-1) @ spin[:2, :2]
+    c0, c1, c2 = chart[:, 0], chart[:, 1], chart[:, 2]
+    lo = np.minimum(np.minimum(c0, c1), c2)
+    hi = np.maximum(np.maximum(c0, c1), c2)
+    inside = (lo <= size * .5).all(axis=1) & (hi >= -size * .5).all(axis=1)
+    patch = np.zeros(len(wall), dtype=bool)
+    patch[rows[inside]] = True
+    return patch, .5 + chart[inside].reshape(-1, 2) / size
 
 
 def _arc_triangles(corners, radius):
@@ -248,18 +382,83 @@ def _scene_light(roi, exclude_mask=None):
     return tint, min(1.25, max(.55, luma / 127.5))
 
 
+def _blend_premultiplied(out, rgba, weight, per_pixel, x0, y0, x1, y1):
+    """Blend premultiplied RGBA into out[y0:y1, x0:x1] in place; return painted pixels.
+
+    RGB in the FBO already includes coverage; external visibility and fade
+    apply to premultiplied color and alpha exactly once. Opaque or binary
+    coverage needs no float blend. A genuinely soft blend evaluates the same
+    float32 expressions only on pixels that can change: an all-zero RGBA texel
+    or a zero weight leaves base * 1 + 0 exactly unchanged.
+
+    ``out`` must be a C-contiguous (H, W, 3) uint8 frame: the soft path writes
+    through ``out.reshape(-1, 3)``, which would silently copy (and lose the
+    writes) for any other layout. ``composite`` passes its fresh ``rgb.copy()``.
+    """
+    if out.ndim != 3 or out.shape[2] != 3 or out.dtype != np.uint8 or not out.flags.c_contiguous:
+        raise ValueError('out must be a C-contiguous (H, W, 3) uint8 frame')
+    coverage = rgba[..., 3].astype(np.float32) * weight
+    count = int(np.count_nonzero(coverage > 1.))
+    if not count:
+        return 0
+    base = out[y0:y1, x0:x1]
+    if not np.any((coverage > 0.) & (coverage < 255.)):
+        cv2.copyTo(cv2.cvtColor(rgba, cv2.COLOR_RGBA2RGB), coverage.astype(np.uint8), base)
+        return count
+    packed = np.ascontiguousarray(rgba).view(np.uint32)[..., 0]
+    active = packed != 0
+    if per_pixel:
+        active &= weight > 0
+    idx = np.flatnonzero(active)
+    px = packed.ravel()[idx].view(np.uint8).reshape(-1, 4)
+    w = np.ascontiguousarray(weight).ravel()[idx] if per_pixel else weight
+    inverse = 1 - coverage.ravel()[idx] / 255.
+    span = x1 - x0
+    # Frame-flat offsets of the active ROI pixels (out is C-contiguous).
+    flat = idx + (idx // span) * (out.shape[1] - span) + (y0 * out.shape[1] + x0)
+    pixels = out.reshape(-1, 3)
+    blended = pixels.take(flat, axis=0)
+    for ch in range(3):
+        value = blended[:, ch] * inverse + px[:, ch].astype(np.float32) * w
+        np.clip(value, 0, 255, out=value)
+        np.rint(value, out=value)
+        blended[:, ch] = value
+    pixels[flat] = blended
+    return count
+
+
 class GpuModelOverlayCompositor:
     """Draw all surface-mounted copies together after one optional target-depth pass."""
 
     def __init__(self, model_verts, model_faces, *, model_normals=None, model_uvs=None,
                  model_colors=None, model_texture_rgba=None, mount: SurfaceMount | Sequence[SurfaceMount],
                  target_verts=None, target_faces=None, contact_shadow: bool = True,
-                 scene_lighting: bool = True, surface_decal: bool = False):
+                 scene_lighting: bool = True, surface_decal: bool = False,
+                 reuse_context_from: GpuModelOverlayCompositor | None = None):
+        """``reuse_context_from`` lets a replacement borrow a live compositor's context.
+
+        The context is only borrowed while this constructor runs. Ownership moves
+        here, and the donor's own GPU objects are released, only after every
+        resource was built. On any failure the donor stays fully usable and
+        everything created here is freed. A closed donor, or one created on
+        another thread, or one that does not own its context (a replacement still under
+        construction), is ignored and a fresh context is made.
+        """
         import moderngl
 
         self._ctx = None
+        self._owns_ctx = True
+        self._ctx_thread = None
         self._fbo = None
         self._resources = []
+        self._target_geometry = None
+        if reuse_context_from is not None and not isinstance(
+                reuse_context_from, GpuModelOverlayCompositor):
+            raise TypeError('reuse_context_from must be a GpuModelOverlayCompositor or None')
+        donor = reuse_context_from
+        if donor is not None and (donor is self or donor._ctx is None or not donor._owns_ctx or
+                                  donor._ctx_thread != threading.get_ident()):
+            donor = None
         self._scene_lighting = scene_lighting
         self._shadow_vao = None
         if isinstance(mount, SurfaceMount):
@@ -305,12 +504,22 @@ class GpuModelOverlayCompositor:
             raise ValueError('target_verts and target_faces must be supplied together')
         if target_verts is not None:
             self._target = _mesh(target_verts, target_faces)
+        if self._target is not None:
+            # Only a live, borrowable donor can vouch for earlier derived values.
+            self._target_geometry = _target_geometry(
+                None if donor is None else donor._target_geometry, *self._target, surface_decal)
         if surface_decal:
             if self._target is None:
                 raise ValueError('surface decals require target geometry')
             target_v, target_f = self._target
-            target_tri = target_v[target_f]
-            target_normals = _face_normals(target_v, target_f)
+            if self._target_geometry is not None:
+                target_tri, target_normals = self._target_geometry.tri, self._target_geometry.normals
+                # Same keyed snapshot as ``target_tri``: the indexed path assumes
+                # ``triangles == vertices[faces]``.
+                target_v, target_f = self._target_geometry.verts, self._target_geometry.faces
+            else:
+                target_tri = target_v[target_f]
+                target_normals = _face_normals(target_v, target_f)
         tex = None
         if model_texture_rgba is not None:
             tex = np.asarray(model_texture_rgba)
@@ -335,11 +544,19 @@ class GpuModelOverlayCompositor:
                 # The fragment shader clips interpolated chart UVs at the art edge.
                 if radius is None:
                     axes = frame @ spin
-                    patch = _decal_patch(target_tri, target_normals, origin, axes, item.scale)
+                    if self._target_geometry is None:
+                        # Uncached: ``target_v`` still aliases the caller's array, so it
+                        # need not match ``target_tri``. Use the original selector.
+                        patch = _decal_patch(target_tri, target_normals, origin, axes, item.scale)
+                    else:
+                        # Immutable keyed snapshot: ``target_tri == target_v[target_f]``.
+                        patch = _flat_decal_patch(target_tri, target_normals, origin, axes,
+                                                  item.scale, indexed=(target_v, target_f))
                     chart_uv = .5 + (target_tri[patch].reshape(-1, 3) - origin) @ axes[:, :2] / item.scale
                 else:
                     patch, chart_uv = _cylinder_decal_patch(
-                        target_tri, target_normals, frame, spin, origin, radius, item.scale)
+                        target_tri, target_normals, frame, spin, origin, radius, item.scale,
+                        indexed=(target_v, target_f))
                 if not patch.any():
                     continue
                 world = target_tri[patch].reshape(-1, 3)
@@ -381,53 +598,126 @@ class GpuModelOverlayCompositor:
         if not models:
             # Unsupported placement remains editable without drawing a floating copy.
             self._bounds_vertices = self.model_vertices
-            self._ctx = moderngl.create_standalone_context()
-            return
-        self._bounds_vertices = np.concatenate(mounted_bounds)
-        data = np.concatenate(models)
+            data = None
+        else:
+            self._bounds_vertices = np.concatenate(mounted_bounds)
+            data = np.concatenate(models)
         try:
-            self._ctx = moderngl.create_standalone_context()
-            with self._ctx:
-                self._ctx.enable(moderngl.DEPTH_TEST)
-                self._ctx.depth_func = '<='
-                self._ctx.blend_func = moderngl.ONE, moderngl.ONE_MINUS_SRC_ALPHA
-                self._program = self._ctx.program(vertex_shader=_VERTEX, fragment_shader=_FRAGMENT)
-                self._depth_program = self._ctx.program(vertex_shader=_DEPTH_VERTEX, fragment_shader=_DEPTH_FRAGMENT)
-                self._vbo = self._ctx.buffer(np.ascontiguousarray(data).tobytes())
-                self._vao = self._ctx.vertex_array(self._program,
-                    [(self._vbo, '3f 3f 2f 4f', 'in_pos', 'in_normal', 'in_uv', 'in_color')])
-                self._resources.extend([self._vao, self._vbo, self._program, self._depth_program])
-                if shadows:
-                    self._shadow_program = self._ctx.program(vertex_shader=_SHADOW_VERTEX,
-                                                              fragment_shader=_SHADOW_FRAGMENT)
-                    vbo = self._ctx.buffer(np.concatenate(shadows).tobytes())
-                    self._shadow_vao = self._ctx.vertex_array(self._shadow_program,
-                        [(vbo, '3f 2f', 'in_pos', 'in_xy')])
-                    self._resources.extend([self._shadow_vao, vbo, self._shadow_program])
-                if self._target is not None:
-                    target_v, target_f = self._target
-                    self._target_vbo = self._ctx.buffer(np.ascontiguousarray(
-                        target_v[target_f.ravel()], dtype=np.float32).tobytes())
-                    self._target_vao = self._ctx.vertex_array(self._depth_program,
-                        [(self._target_vbo, '3f', 'in_pos')])
-                    self._resources.extend([self._target_vao, self._target_vbo])
-                if tex is not None:
-                    self._texture = self._ctx.texture((tex.shape[1], tex.shape[0]), tex.shape[2],
-                                                       np.ascontiguousarray(tex).tobytes())
-                    self._texture.filter = (moderngl.LINEAR, moderngl.LINEAR)
-                    if surface_decal:
-                        self._texture.repeat_x = self._texture.repeat_y = False
-                    self._resources.append(self._texture)
-                else:
-                    self._texture = None
-                self._program['textured'].value = tex is not None
-                self._program['surface_decal'].value = surface_decal
-                self._program['tex'].value = 0
-                self._program['u_light_tint'].value = (1., 1., 1.)
-                self._program['u_light_exposure'].value = 1.
-        except Exception:
-            self.close()
+            if donor is not None:
+                # Borrowed until the very end; close() must not release it.
+                self._ctx = donor._ctx
+                self._ctx_thread = donor._ctx_thread
+                self._owns_ctx = False
+            else:
+                self._ctx = moderngl.create_standalone_context()
+                self._ctx_thread = threading.get_ident()
+            if data is not None:
+                self._build_gpu_resources(moderngl, data, shadows, tex, surface_decal,
+                                          reset_state=donor is not None)
+        except BaseException:
+            # Also interrupts: the donor stays the sole owner until the commit below.
+            self._abandon_construction(donor)
             raise
+        if donor is not None:
+            # Everything fallible, including leaving the context, has succeeded.
+            # The handoff itself is plain attribute moves.
+            ctx, fbo, old = donor._ctx, donor._fbo, donor._resources
+            donor._ctx, donor._fbo, donor._resources = None, None, []
+            donor._target_geometry = None
+            self._owns_ctx = True
+            self._free_old_objects(ctx, fbo, old)
+
+    def _abandon_construction(self, donor):
+        try:
+            self.close()
+        except Exception:
+            _LOG.exception('releasing a failed replacement compositor raised')
+        if donor is not None and self._resources:
+            # Could not be freed now (e.g. the context would not re-enter): the
+            # donor still owns the context and frees them when it is released.
+            donor._resources.extend(self._resources)
+            self._resources = []
+
+    def _free_old_objects(self, ctx, fbo, old):
+        """Best-effort cleanup of a replaced donor's objects; never raises.
+
+        Whatever cannot be released now is parked in ``self._resources`` and is
+        released by close() or, at the latest, with the context itself.
+        """
+        objects = list(old)
+        if fbo is not None:
+            try:
+                objects = [fbo, *fbo.color_attachments, fbo.depth_attachment, *objects]
+            except Exception:
+                _LOG.exception('inspecting the replaced framebuffer raised')
+                objects = [fbo, *objects]
+        if not objects:
+            return                      # nothing to free: no GL entry needed
+        pending = objects               # failing to enter keeps everything
+        try:
+            with ctx:
+                pending = []            # entered: keep only what fails to release
+                for obj in objects:
+                    try:
+                        obj.release()
+                    except Exception:
+                        _LOG.exception('releasing a replaced GPU object raised')
+                        pending.append(obj)
+        except Exception:
+            _LOG.exception('entering or leaving the graphics context raised during handoff')
+        self._resources[:0] = pending
+
+    def _build_gpu_resources(self, moderngl, data, shadows, tex, surface_decal, *, reset_state):
+        """Create every GPU object, tracking each at once so a failure frees all of them."""
+        ctx = self._ctx
+
+        def own(resource):
+            self._resources.append(resource)
+            return resource
+
+        with ctx:
+            if reset_state:
+                # A borrowed context may still carry the donor's last render state.
+                ctx.disable(moderngl.BLEND)
+            ctx.enable(moderngl.DEPTH_TEST)
+            ctx.depth_func = '<='
+            ctx.blend_func = moderngl.ONE, moderngl.ONE_MINUS_SRC_ALPHA
+            self._program = own(ctx.program(vertex_shader=_VERTEX, fragment_shader=_FRAGMENT))
+            self._depth_program = own(ctx.program(vertex_shader=_DEPTH_VERTEX,
+                                                  fragment_shader=_DEPTH_FRAGMENT))
+            self._vbo = own(ctx.buffer(np.ascontiguousarray(data).tobytes()))
+            self._vao = own(ctx.vertex_array(self._program,
+                [(self._vbo, '3f 3f 2f 4f', 'in_pos', 'in_normal', 'in_uv', 'in_color')]))
+            if shadows:
+                self._shadow_program = own(ctx.program(vertex_shader=_SHADOW_VERTEX,
+                                                       fragment_shader=_SHADOW_FRAGMENT))
+                vbo = own(ctx.buffer(np.concatenate(shadows).tobytes()))
+                self._shadow_vao = own(ctx.vertex_array(self._shadow_program,
+                    [(vbo, '3f 2f', 'in_pos', 'in_xy')]))
+            if self._target is not None:
+                target_v, target_f = self._target
+                geometry = self._target_geometry
+                if geometry is not None:
+                    depth = geometry.depth_bytes()       # from the keyed snapshot, not the alias
+                else:
+                    depth = np.ascontiguousarray(
+                        target_v[target_f.ravel()], dtype=np.float32).tobytes()
+                self._target_vbo = own(ctx.buffer(depth))
+                self._target_vao = own(ctx.vertex_array(self._depth_program,
+                    [(self._target_vbo, '3f', 'in_pos')]))
+            if tex is not None:
+                self._texture = own(ctx.texture((tex.shape[1], tex.shape[0]), tex.shape[2],
+                                                np.ascontiguousarray(tex).tobytes()))
+                self._texture.filter = (moderngl.LINEAR, moderngl.LINEAR)
+                if surface_decal:
+                    self._texture.repeat_x = self._texture.repeat_y = False
+            else:
+                self._texture = None
+            self._program['textured'].value = tex is not None
+            self._program['surface_decal'].value = surface_decal
+            self._program['tex'].value = 0
+            self._program['u_light_tint'].value = (1., 1., 1.)
+            self._program['u_light_exposure'].value = 1.
 
     def _ensure_fbo(self, size):
         if self._fbo is None or self._fbo.size != size:
@@ -522,30 +812,43 @@ class GpuModelOverlayCompositor:
             weight = np.clip(mask[y0:y1, x0:x1], 0, 1)
             if alpha_mult != 1.:
                 weight *= alpha_mult
-        coverage = rgba[..., 3].astype(np.float32) * weight
-        count = int(np.count_nonzero(coverage > 1.))
         out = rgb.copy()
-        if count:
-            base = out[y0:y1, x0:x1]
-            if not np.any((coverage > 0.) & (coverage < 255.)):
-                # Opaque patches and binary visibility need no float RGB blend.
-                cv2.copyTo(cv2.cvtColor(rgba, cv2.COLOR_RGBA2RGB), coverage.astype(np.uint8), base)
-                return out, count
-            # RGB in the FBO already includes coverage; apply external visibility
-            # and fade to both premultiplied color and alpha exactly once.
-            color_weight = weight[..., None] if visibility_alpha is not None else weight
-            result = base * (1 - coverage[..., None] / 255.) + rgba[..., :3].astype(np.float32) * color_weight
-            base[:] = np.rint(np.clip(result, 0, 255)).astype(np.uint8)
+        count = _blend_premultiplied(out, rgba, weight, visibility_alpha is not None, x0, y0, x1, y1)
         return out, count
 
+    def _release_objects(self):
+        """Free the framebuffer and every tracked object, newest first, even after errors."""
+        error = None
+        try:
+            self._release_fbo()
+        except Exception as exc:
+            error = exc
+            self._fbo = None
+        failed = []
+        while self._resources:
+            obj = self._resources.pop()
+            try:
+                obj.release()
+            except Exception as exc:
+                error = error or exc
+                failed.append(obj)
+        self._resources.extend(failed)      # still tracked, never silently dropped
+        return error
+
     def close(self):
-        if self._ctx is not None:
-            with self._ctx:
-                self._release_fbo()
-                for resource in self._resources:
-                    resource.release()
-            self._ctx.release()
+        self._target_geometry = None
+        ctx = self._ctx
+        if ctx is None:
+            return
+        try:
+            with ctx:
+                error = self._release_objects()
+            if error is not None:
+                raise error
+        finally:
             self._ctx = None
+            if self._owns_ctx:
+                ctx.release()
 
     def __enter__(self):
         if self._ctx is None:

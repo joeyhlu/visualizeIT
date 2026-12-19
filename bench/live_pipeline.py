@@ -187,11 +187,21 @@ def _asset_mounts(
 class _MountRaycast:
     """Precompute the fixed terms of Möller–Trumbore for mount-normal rays."""
 
-    def __init__(self, verts, faces, mount):
+    def __init__(self, verts, faces, mount, *, origin_only: bool = False):
         frame = np.column_stack((mount.tangent, mount.bitangent, mount.normal)).astype(np.float64)
         chart = (np.asarray(verts) - mount.origin) @ frame
         self.pad = float(np.clip(.35 * np.ptp(chart, axis=0).max(), .005, .1))
-        tri = chart[np.asarray(faces)]
+        faces = np.asarray(faces)
+        if origin_only and len(faces):
+            cu = chart[:, 0]
+            u_le, u_ge = cu <= 1e-9, cu >= -1e-9
+            f0, f1, f2 = faces[:, 0], faces[:, 1], faces[:, 2]
+            faces = faces[(u_le[f0] | u_le[f1] | u_le[f2]) &
+                          (u_ge[f0] | u_ge[f1] | u_ge[f2])]
+            if len(faces):
+                fv = chart[faces, 1]
+                faces = faces[(fv.min(axis=1) <= 1e-9) & (fv.max(axis=1) >= -1e-9)]
+        tri = chart[faces]
         a, b, c = tri.transpose(1, 0, 2)
         e1, e2 = b - a, c - a
         fn = np.cross(e1, e2)
@@ -251,7 +261,7 @@ def _apply_placement(
                 # The fitted circle describes the slide, not the existence of
                 # material at that azimuth/height. Test the actual outward wall.
                 rotated = replace(mount, origin=origin, tangent=t, normal=n)
-                ray = _MountRaycast(verts, faces, rotated)
+                ray = _MountRaycast(verts, faces, rotated, origin_only=True)
                 hit = ray.hit(0., 0., origin, n)
                 if hit is None:
                     supported = False
@@ -294,7 +304,7 @@ def _quad_asset() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
 
 
 def _asset_compositor(verts, faces, mounts, asset: GeneratedAsset,
-                      *, target_self_occlusion: bool):
+                      *, target_self_occlusion: bool, reuse_context_from=None):
     if not isinstance(asset, GeneratedAsset):
         raise TypeError("asset must be a GeneratedAsset or None")
     if asset.mode not in ("model_3d", "decal_2d"):
@@ -320,6 +330,7 @@ def _asset_compositor(verts, faces, mounts, asset: GeneratedAsset,
             model_colors=None if use_texture else asset.vertex_colors,
             model_texture_rgba=asset.artwork_rgba if use_texture else None,
             mount=render_mounts, target_verts=target_verts, target_faces=target_faces,
+            reuse_context_from=reuse_context_from,
         )
 
     artwork = np.asarray(asset.artwork_rgba)
@@ -333,6 +344,7 @@ def _asset_compositor(verts, faces, mounts, asset: GeneratedAsset,
         quad_v, quad_f, model_normals=quad_n, model_uvs=quad_uv,
         model_texture_rgba=artwork, mount=scaled_mounts,
         target_verts=verts, target_faces=faces, surface_decal=True,
+        reuse_context_from=reuse_context_from,
     )
 
 
@@ -480,6 +492,7 @@ class LiveARSession:
         fps_hint: float = 30.0,
         async_mode: bool = False,
         placement: PlacementConfig | None = None,
+        live_coverage: bool = False,
     ) -> "LiveARSession":
         placement = PlacementConfig() if placement is None else placement
         if not isinstance(placement, PlacementConfig):
@@ -487,6 +500,7 @@ class LiveARSession:
         target = InstantSurfaceTarget.from_snapshot(
             snapshot_rgb, K, bbox_xyxy, physical_width_m=physical_width_m,
             shape=shape, fps_hint=fps_hint, async_mode=async_mode,
+            live_coverage=live_coverage,
         )
         occluder = None
         compositor = None
@@ -563,11 +577,15 @@ class LiveARSession:
         if self.asset is None:
             raise RuntimeError("placement requires a generated asset")
         placed_mounts = self._placed_mounts(placement)
+        previous = self.compositor
+        # The replacement borrows the previous context and, only once fully built,
+        # takes it over; a failed build leaves ``previous`` untouched and usable.
         replacement = _asset_compositor(
             self.verts, self.faces, placed_mounts, self.asset,
             target_self_occlusion=self._target_self_occlusion,
+            reuse_context_from=(previous if isinstance(previous, GpuModelOverlayCompositor)
+                                else None),
         )
-        previous = self.compositor
         self.compositor = replacement
         self._asset_mounts = placed_mounts
         self._placement = placement

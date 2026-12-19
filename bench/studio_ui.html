@@ -43,6 +43,9 @@ summary{padding:5px 0}summary:hover,header a:hover{color:var(--ink)}details[open
 .spinner{width:32px;height:32px;border:3px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:spin 850ms linear infinite}@keyframes spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.spinner{animation:none}}
 .stageTools,.transport{margin:12px 0}.stageTools{padding:14px;background:var(--panel);border:1px solid var(--line);border-radius:10px}.stageTools .row{margin-top:10px}
 .transport button{flex:1 0 auto}#play{min-width:90px}.notice{margin:12px 0;color:var(--muted);overflow-wrap:anywhere}.notice.error{font-weight:550}
+#prepareProgress{width:min(100%,320px);accent-color:var(--tracking)}#timeline{display:grid;grid-template-columns:auto minmax(50px,1fr) auto auto;align-items:center;gap:8px;margin-top:12px}
+#timeline select{width:auto}#timeline button{min-width:40px}#timeline button svg{margin:0}
+@media(max-width:520px){#timeline{grid-template-columns:auto minmax(50px,1fr) auto}#timeline select{grid-column:1/-1}}
 .options{border-top:1px solid var(--line);padding-top:10px;gap:6px 20px}#renderMode{margin:2px 0 10px}.meter{display:flex;flex-wrap:wrap;gap:14px 24px;margin:12px 0}.meter dt{font-size:12px}.meter dd{font:14px/1.8 ui-monospace,monospace}
 .mobile{display:none}@media(min-width:761px) and (min-height:720px){.stage:not(:has(details[open])){position:sticky;top:14px}}
 @media(max-width:760px){main{display:flex;flex-direction:column;padding-top:14px}.stage{order:-1;width:100%}aside{width:100%}.mobile{display:inline}header{padding-block:10px;gap:7px}header span{padding-left:8px}.empty{min-height:0;padding:24px 12px}.empty>svg{width:96px;margin:0}.stageHead{gap:6px;margin-bottom:10px}h1{font-size:18px}#frameNo{font-size:12px}.transport{gap:6px}.transport button{padding-inline:8px}.segments button,summary{min-height:40px}summary{padding:10px 0}input[type=text],#prompt,input[type=number],select{font-size:16px}.options{gap:6px 12px}section.controls,#placement{padding:14px}}
@@ -54,7 +57,10 @@ summary{padding:5px 0}summary:hover,header a:hover{color:var(--ink)}details[open
 <aside id="controls" aria-label="Studio controls">
   <section class="controls"><h2><small>01</small>Choose a scene</h2><div class="stack">
     <div class="segments" role="group" aria-label="Target source"><button id="cadTab" aria-pressed="true">Demo clip</button><button id="webTab" aria-pressed="false">Camera / photo</button></div>
-    <div id="cadPane" class="stack"><select id="clips" aria-label="Demo clip"></select><button id="loadCad" disabled>Play selected clip</button><details><summary>Clip settings</summary><label class="line"><input type="checkbox" id="asyncReloc"> Recover tracking in the background</label><p class="hint">Smoother playback, but fast turns can take longer to track again.</p></details></div>
+    <div id="cadPane" class="stack"><select id="clips" aria-label="Demo clip"></select><button id="loadCad" disabled>Play selected clip</button>
+      <button id="prepare" aria-describedby="prepareHint" disabled>Prepare smooth playback</button>
+      <p class="hint" id="prepareHint">Analyze tracking first, then scrub or change speed without retracking.</p>
+      <details><summary>Clip settings</summary><label class="line"><input type="checkbox" id="asyncReloc"> Recover tracking in the background</label><p class="hint">For immediate playback only. Fast turns can take longer to track again.</p></details></div>
     <div id="webPane" class="stack" hidden><div class="pair"><button id="startCam">Start camera</button><button id="openStill">Open photo</button><input id="still" type="file" accept="image/jpeg,image/png,image/webp" hidden></div>
       <div class="pair" id="cameraTools" hidden><button id="switchCam" disabled>Switch camera</button><button id="stopCam" disabled>Stop camera</button></div>
       <div class="pair"><label class="field">Surface<select id="shape"><option value="planar">Flat</option><option value="cylinder">Cylinder</option></select></label><label class="field">Object width (cm)<input id="physical" type="number" min="0.1" max="1000" step="0.1" value="14"></label></div>
@@ -100,10 +106,17 @@ summary{padding:5px 0}summary:hover,header a:hover{color:var(--ink)}details[open
       <div class="pair"><button id="quickCam"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="1" y="5" width="12" height="10" rx="2"/><path d="m13 8 6-3v10l-6-3Z"/></svg>Use camera</button><button id="quickPhoto"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2" y="2" width="16" height="16" rx="2"/><circle cx="7" cy="7" r="1.5"/><path d="m3 16 5-5 2 2 4-5 4 5"/></svg>Open photo</button></div></div>
   </div><canvas id="view" aria-label="Live frame and target selection area" hidden></canvas>
     <video id="liveVideo" autoplay muted playsinline hidden aria-label="Live webcam"></video><canvas id="glOverlay" hidden aria-hidden="true"></canvas>
-    <div id="busyOverlay" class="busyOverlay" aria-hidden="true" hidden><span class="spinner"></span><strong id="busyMessage"></strong></div>
+    <div id="busyOverlay" class="busyOverlay" hidden><span class="spinner"></span><strong id="busyMessage"></strong>
+      <progress id="prepareProgress" aria-label="Tracking analysis" hidden></progress><button id="cancelPrepare" hidden>Cancel preparation</button></div>
   </div>
   <div class="stageTools" id="boxTools" hidden><p>Draw a box around a detailed part of your object.</p><div class="row"><button id="quickLock" class="primary" disabled>Lock selection</button><button id="redraw">Redraw</button><span class="hint" id="boxInfo">Minimum 32 × 32 px</span></div></div>
-  <div class="row transport" id="transport" hidden><button id="play" class="primary" disabled>Play</button><button id="reset" disabled>Reset tracking</button><button id="snapshot" disabled><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v11m-4-4 4 4 4-4M3 13v4h14v-4"/></svg>Save PNG</button></div>
+  <div id="timeline" hidden>
+    <button id="prevFrame" aria-label="Previous frame" title="Previous frame"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 3v14M16 4 7 10l9 6Z"/></svg></button>
+    <input id="scrub" type="range" min="0" value="0" aria-label="Clip frame">
+    <button id="nextFrame" aria-label="Next frame" title="Next frame"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M16 3v14M4 4l9 6-9 6Z"/></svg></button>
+    <select id="rate" aria-label="Playback rate"><option value="0">Source</option><option value="30">30 fps</option><option value="60">60 fps</option></select>
+  </div>
+  <div class="row transport" id="transport" hidden><button id="play" class="primary" disabled>Play</button><button id="reset" disabled>Reset tracking</button><button id="reselect" hidden>Select again</button><button id="snapshot" disabled><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v11m-4-4 4 4 4-4M3 13v4h14v-4"/></svg>Save PNG</button></div>
   <p id="notice" class="notice" role="status" aria-live="polite">Connecting to studio…</p>
   <div class="row options"><label class="line"><input type="checkbox" id="occ" checked> Foreground mask</label><label class="line"><input type="checkbox" id="split"> Split view</label><a class="mobile" href="#controls">Scene &amp; design ↓</a></div>
   <p class="hint" id="renderMode">Split compares unmasked left with masked right.</p>
@@ -112,7 +125,7 @@ summary{padding:5px 0}summary:hover,header a:hover{color:var(--ink)}details[open
     <p>Generate a new design or pick a preset to apply it. Drag the preview to move it, scroll to resize, or hold Shift and scroll to rotate. You can also use Adjust placement.</p>
     <p>Space: play or pause · R: reset tracking · O: mask · S: split view · Arrow keys: move 2 mm (Shift: 10 mm).</p>
   </div></details>
-  <details><summary>Tracking details</summary><dl class="meter"><div><dt>Redraw / fresh pose Hz</dt><dd><span id="fps">—</span> / <span id="poseRate">—</span></dd></div><div><dt>Track / Occl / GPU ms</dt><dd id="times">— / — / —</dd></div><div><dt>Occlusion</dt><dd id="fraction">—</dd></div><div><dt>Painted px</dt><dd id="painted">—</dd></div></dl><button id="copyDiag">Copy diagnostics</button></details>
+  <details><summary>Tracking details</summary><p class="hint" id="cachedPose" hidden></p><dl class="meter"><div><dt>Redraw / fresh pose Hz</dt><dd><span id="fps">—</span> / <span id="poseRate">—</span></dd></div><div><dt>Track / Occl / GPU ms</dt><dd id="times">— / — / —</dd></div><div><dt>Occlusion</dt><dd id="fraction">—</dd></div><div><dt>Painted px</dt><dd id="painted">—</dd></div></dl><button id="copyDiag">Copy diagnostics</button></details>
 </section>
 </main>
 <script>
@@ -127,6 +140,7 @@ let active = null, selecting = false, frozen = false, box = null, anchor = null;
 let lastAsset = null, lastTelemetry = null, facingMode = 'environment';
 let busy = false, playing = false, inFlight = false, epoch = 0, frameId = 0, lastDisplay = 0, frameRendered = false;
 let pendingComposite = null;
+let preparing=false, prepared=null, queuedFrame=null, laterFrame=null, requestSeq=0, visibleSeq=null, awaitPaint=false, appliedPlacement=null;
 const displayIntervals = [];
 let renderer, native = false, sample = null, nativeRAF = 0, capturedAt = 0;
 let cameraClock = null;
@@ -146,8 +160,10 @@ function syncNotice() {
   let text=ordinaryNotice;
   if (!busy && !noticeError && active==='instant' && stream && playing && !selecting) {
     const state=$('state').dataset.state;
-    if (state==='STALE') text='Tracking stale. Hold the camera steady.';
-    if (state==='LOST') text='Target lost. Bring it back into view.';
+    if (state==='STALE') text=performance.now()-cameraClock.at>maxPoseAgeMs ?
+      'Waiting for new camera frames.' : 'Tracking is catching up with the camera.';
+    if (state==='WAITING') text='Waiting for a fresh view of the selected surface.';
+    if (state==='LOST') text='Looking for the original surface. Bring it back into view or select again.';
   }
   if (area.textContent!==text) area.textContent=text;
 }
@@ -159,18 +175,25 @@ function sync() {
   syncNotice();
   $('busyOverlay').hidden = !busy; $('boxTools').hidden = !selecting;
   $('transport').hidden = !active; $('play').hidden = !!stillImage;
+  $('reselect').hidden = !stream || active!=='instant'; $('reselect').disabled = busy || !stream?.active;
   $('cameraTools').hidden = !stream; $('lock').hidden = !selecting;
   $('generate').disabled = busy || (designSource === 'picture' && !designFile) || (designSource === 'mesh' && !meshFile);
   $('designFile').disabled = $('meshFile').disabled = busy;
   for (const chip of $('presets').children) chip.disabled = busy;
-  $('quickDemo').disabled = $('loadCad').disabled = busy || !$('clips').value;
+  $('prepare').disabled = $('quickDemo').disabled = $('loadCad').disabled = busy || !$('clips').value;
+  $('timeline').hidden=!prepared;
+  $('reset').textContent=prepared?'Restart clip':'Reset tracking';
+  for(const id of ['prevFrame','nextFrame','scrub','rate']) $(id).disabled=busy;
+  $('cancelPrepare').hidden=$('prepareProgress').hidden=!preparing;
   $('quickCam').disabled = $('quickPhoto').disabled = $('startCam').disabled = $('openStill').disabled = $('webTab').disabled = $('cadTab').disabled = busy;
+  if(preparing)$('webTab').disabled=false;
   $('switchCam').disabled = $('stopCam').disabled = busy || !stream?.active;
   $('quickLock').disabled = $('lock').disabled = busy || !selecting || !box || !!anchor;
   $('reset').disabled = busy || !active; $('play').disabled = busy || selecting || (!active && !$('clips').value) || (active === 'instant' && !stream);
   $('play').textContent = playing ? 'Pause' : !active && $('clips').value ? 'Play demo' : 'Play'; $('redraw').disabled = busy;
 }
 $('snapshot').onclick = () => {
+  if(prepared && playing)$('play').click(); // Pin the displayed ID until the download starts.
   const link = document.createElement('a');
   if (native) {
     const now=performance.now();
@@ -290,7 +313,7 @@ function syncLayers() {
     } else if(!selecting)ctx.clearRect(0,0,view.width,view.height);
   }
   $('snapshot').disabled=next ? !nativeSnapshotReady() :
-    busy || !frameRendered || !lastTelemetry?.snapshot_id || cameraStalled() || refreshFrame || (!playing && placementDue!==null);
+    busy || !frameRendered || !lastTelemetry?.snapshot_id || cameraStalled() || refreshFrame || ((!playing || prepared) && placementDue!==null);
   if(next===native)return;
   epoch++; native=next; sample=null; resetRates();
   video.hidden=overlayCanvas.hidden=!native; view.hidden=native || !(active || selecting); screenEl.classList.toggle('native',native);
@@ -401,7 +424,7 @@ function showPlacement() {
 function placementValues() { return Object.fromEntries(placementInputs.map(input=>[input.id,+input.value])); }
 $('copyDiag').onclick = async () => {
   const snapshot = {state:$('state').dataset.state || 'WAITING', fps:parseFloat($('fps').textContent) || null,
-    fresh_pose_hz:parseFloat($('poseRate').textContent) || null,
+    fresh_pose_hz:lastTelemetry?.prepared ? null : parseFloat($('poseRate').textContent) || null,
     telemetry:lastTelemetry, placement:placementValues(), asset:lastAsset, target_mode:active || 'none',
     viewport:{width:window.innerWidth, height:window.innerHeight, frame_width:native ? video.videoWidth : view.hidden ? null : view.width,
       frame_height:native ? video.videoHeight : view.hidden ? null : view.height}, renderer:native ? 'webgl2' : 'server'};
@@ -412,6 +435,7 @@ function queuePlacement() {
   showPlacement();
   // Sample the latest slider values once per window, even during a continuous drag.
   if (placementDue === null) {
+    if(prepared) $('snapshot').disabled=true;
     placementDue = performance.now() + 80;
     if (native || !playing) syncLayers();
   }
@@ -447,6 +471,7 @@ async function requestDesign(path, body) {
   }
 }
 $('generate').onclick = () => action('Generating design…',async () => {
+  if(prepared){invalidatePrepared(); await drainFrames();}
   if (pendingComposite?.token===epoch) await pendingComposite.promise;
   else if (inFlight && !native) epoch++; // Cancel a camera encode not yet submitted.
   const options = {mode,size_m:+$('size').value/1000,depth_m:+$('depth').value/1000};
@@ -464,7 +489,7 @@ $('generate').onclick = () => action('Generating design…',async () => {
   showAsset(result); syncLayers();
   if(wasNative!==native)refreshFrame=true;
   if (native) void ensureMesh(result.revision);
-  else if (!wasNative && active && result.frame) await display(result.frame,epoch,false);
+  else if (!prepared && !wasNative && active && result.frame) await display(result.frame,epoch,false);
   notice(active ? 'Design applied. Drag the preview to reposition it.' : selecting ? 'Design ready. Lock your selection to see it.' : 'Design ready. Choose a scene to see it in AR.');
 });
 function pause(finishComposite=false) {
@@ -474,6 +499,8 @@ function pause(finishComposite=false) {
   // The server snapshot may already have advanced. Wait for its matching paint.
   if (finishComposite && !native && pendingComposite?.token===epoch) frameRendered=false;
   else epoch++;
+  // Pausing before the post-edit frame is shown (pagehide, rejected request): repaint the visible frame.
+  if(prepared && awaitPaint){awaitPaint=false; refreshFrame=true;}
   playing = false; resetRates(); sync();
 }
 // Keep just the newest presentation while tracking is busy. The media playback
@@ -523,8 +550,11 @@ function resetRates() {
   lastDisplay=0; displayIntervals.length=poseTimes.length=0;
   $('fps').textContent=$('poseRate').textContent='—';
 }
-function clearMeter(state) { lastTelemetry = null; showState(state); resetRates(); for (const id of ['times','fraction','painted']) $(id).textContent = '—'; }
+function clearMeter(state) { lastTelemetry = null; $('cachedPose').hidden=true; showState(state); resetRates(); for (const id of ['times','fraction','painted']) $(id).textContent = '—'; }
 function clearTarget() {
+  if(prepared)void api('session/prepare_cancel',{prepare_id:prepared.prepare_id}).catch(()=>{});
+  releaseFrames(); visibleSeq=null;
+  prepared=null; awaitPaint=false;
   pause(); stopCamera(); active = stillImage = box = anchor = null; selecting = frozen = false; frameRendered = false;
   refreshFrame=false;
   endSlide(); wheelInput=null; wheelRemainder=0;
@@ -533,6 +563,7 @@ function clearTarget() {
 }
 function targetTab(web) {
   if ($('webPane').hidden === !web) return;
+  if(preparing)cancelPreparation();
   clearTarget(); pressed('webTab','cadTab',web); $('webPane').hidden = !web; $('cadPane').hidden = web;
   notice(web ? 'Start the camera or open a photo.' : 'Choose a clip and press Play selected clip.');
 }
@@ -584,7 +615,11 @@ function displayRate(now) {
 }
 function updateMeter(t, advance=true) {
   if (cameraStalled()) return expirePose();
-  if(advance && playing && t.tracking_source==='measured') {
+  $('cachedPose').hidden=!t.prepared;
+  if(t.prepared){
+    poseTimes.length=0; $('poseRate').textContent='—';
+    $('cachedPose').textContent=`Cached tracking measurements · ${t.recovery} pass`;
+  } else if(advance && playing && t.tracking_source==='measured') {
     const now=performance.now();
     poseTimes.push(now); if(poseTimes.length>9)poseTimes.shift();
     if(now>poseTimes[0])$('poseRate').textContent=(1000*(poseTimes.length-1)/(now-poseTimes[0])).toFixed(1);
@@ -600,6 +635,146 @@ $('loadCad').onclick = () => action('Loading 3D target… This may take a few se
   clearTarget(); const data = await api('session/cad',{alias:$('clips').value,enable_occlusion:$('occ').checked,compare_split:$('split').checked,async_mode:$('asyncReloc').checked});
   await display(data,epoch); active = 'cad'; playing = true; notice('Drag to move the design. Scroll to resize.'); revealPreview();
 });
+function cancelPreparation(){
+  preparing=false;
+  $('busyMessage').textContent='Canceling preparation…';
+  notice('Preparation canceled.'); sync();
+}
+$('cancelPrepare').onclick=cancelPreparation;
+$('prepare').onclick=()=>action('Preparing tracking…',async()=>{
+  const alias=$('clips').value, progress=$('prepareProgress');
+  clearTarget(); preparing=true; progress.removeAttribute('value'); sync(); revealPreview();
+  $('cancelPrepare').focus({preventScroll:true});
+  let id;
+  try{
+    let data=await api('session/prepare',{alias});
+    id=data.prepare_id;
+    while(preparing && !data.ready){
+      progress.max=data.total; progress.value=data.done;
+      $('busyMessage').textContent=`Analyzing tracking · ${data.done} / ${data.total}`;
+      data=await api('session/prepare_step',{prepare_id:id});
+      if(data.prepare_id!==id)throw Error('Tracking session changed. Prepare the clip again.');
+    }
+    if(!preparing)return;
+    prepared={...data,index:0,due:0};
+    $('rate').options[0].textContent=`Source · ${data.fps} fps`;
+    $('rate').value='0'; $('scrub').max=data.n_frames-1; setScrub(0);
+    active='prepared'; playing=refreshFrame=true;
+    notice('Tracking ready. Scrub to pause or choose a playback rate.');
+  } finally {
+    preparing=false;
+    if(!prepared && id)await api('session/prepare_cancel',{prepare_id:id});
+    if(!$('cadPane').hidden)requestAnimationFrame(()=>$(prepared?'play':'prepare').focus({preventScroll:true}));
+  }
+});
+function setScrub(index){
+  $('scrub').value=index;
+  $('scrub').setAttribute('aria-valuetext',`Frame ${index+1} of ${prepared.n_frames}`);
+}
+function invalidatePrepared(resumeNext=false){
+  resumeNext&&=prepared.n_frames>1; // A one-frame clip has no next frame to wait for.
+  // A placement edit during playback discards stale lookahead but continues
+  // with the next source frame; every other invalidation repaints the visible one.
+  epoch++; frameRendered=false; refreshFrame=!resumeNext; awaitPaint=resumeNext; prepared.due=0;
+  $('snapshot').disabled=true; resetRates();
+}
+function seek(index,resume=false){
+  playing=resume; prepared.index=index; setScrub(index); invalidatePrepared(); sync();
+  notice(resume?'Playing.':'Paused.');
+}
+$('scrub').oninput=()=>seek(+$('scrub').value);
+$('prevFrame').onclick=()=>seek((prepared.index+prepared.n_frames-1)%prepared.n_frames);
+$('nextFrame').onclick=()=>seek((prepared.index+1)%prepared.n_frames);
+$('rate').onchange=()=>{prepared.due=0; resetRates();};
+// Two bounded lookahead slots, head (queuedFrame) then tail (laterFrame). Each
+// spans network, decode and presentation wait, and both share one epoch. The
+// network is strictly serial: the tail is requested only once the head's
+// response has arrived, so its decode overlaps the next fetch. Neither slot is
+// requested speculatively while paused, errored, dragging or editing. A paused
+// clip keeps its slots: visible + two lookahead frames fit the server's retention.
+function startFrame(index){
+  const job={token:epoch,index,seq:++requestSeq};
+  const body=JSON.stringify({...flags(),prepare_id:prepared.prepare_id,index});
+  job.promise=fetchJpeg('step_clip_bin','application/json',body).then(async data=>{
+    const t=job.telemetry=data.telemetry;
+    if(!t.prepared || t.frame_index!==index || !t.snapshot_id)throw Error('Unexpected prepared frame.');
+    job.responded=true;
+    if(job.token===epoch){
+      pumpFrames(); // Next fetch starts now, overlapping this frame's decode.
+      job.image=await createImageBitmap(data.blob);
+    }
+  }).catch(error=>{job.error=error;}).finally(()=>{
+    job.done=true;
+    if(job.token!==epoch){
+      job.image?.close();
+      if(queuedFrame===job)queuedFrame=null;
+      if(laterFrame===job)laterFrame=null;
+    }
+  });
+  return job;
+}
+// The server keeps only the three newest snapshots. Every request issued since
+// the visible frame's (stale ones included) is counted: once two have followed
+// it, one more may evict its ID, so the Save PNG link must not stay enabled.
+function visibleAtRisk(){return !!prepared && frameRendered && visibleSeq!==null && requestSeq+1-visibleSeq>2;}
+// Drop the PNG link and repaint the same source frame (a new snapshot ID) on the
+// next presentation, even while paused. A failed repaint pauses without retrying.
+function repaintVisible(){frameRendered=false; refreshFrame=true; awaitPaint=false; $('snapshot').disabled=true;}
+function pumpFrames(){
+  const clip=prepared, head=queuedFrame;
+  if(!clip || !playing || clip.n_frames<2 || !head || laterFrame || slide || placementDue!==null || visibleAtRisk())return;
+  if(head.token!==epoch || !head.responded || head.error)return;
+  laterFrame=startFrame((head.index+1)%clip.n_frames);
+}
+// Close a decoded frame; an in-flight one stays until its response lands.
+function releaseFrame(job){
+  if(!job?.done)return job;
+  job.image?.close(); return null;
+}
+function releaseFrames(){queuedFrame=releaseFrame(queuedFrame); laterFrame=releaseFrame(laterFrame);}
+function drainFrames(){return Promise.all([queuedFrame?.promise,laterFrame?.promise]);}
+function presentPrepared(){
+  if((queuedFrame && queuedFrame.token!==epoch) || (laterFrame && laterFrame.token!==epoch)){
+    releaseFrames();
+    if(queuedFrame || laterFrame)return; // Never overlap a stale request with a new one.
+  }
+  const clip=prepared, now=performance.now(), step=1000/(+$('rate').value || clip.fps);
+  const next=()=>queuedFrame=startFrame((clip.index+1)%clip.n_frames);
+  if(!queuedFrame){
+    if(visibleAtRisk()){repaintVisible(); sync();} // This request could evict the displayed snapshot.
+    if(refreshFrame)queuedFrame=startFrame(clip.index);
+    else if(clip.n_frames>1)next();
+    return;
+  }
+  pumpFrames();
+  if(!queuedFrame.done || now+1<clip.due)return;
+  const {image,telemetry,index,error,seq}=queuedFrame; queuedFrame=laterFrame; laterFrame=null; awaitPaint=false;
+  if(error){
+    frameRendered=refreshFrame=false;
+    // The error pauses playback: nothing may present or retry the promoted tail.
+    // Release it now if decoded; an in-flight one is closed when it lands.
+    if(queuedFrame){queuedFrame.token=-1; queuedFrame=releaseFrame(queuedFrame);}
+    throw error;
+  }
+  const advance=!refreshFrame && index!==clip.index;
+  try{showCanvas(image.width,image.height); ctx.drawImage(image,0,0);}finally{image.close();}
+  clip.index=index; refreshFrame=false; frameRendered=true; visibleSeq=seq;
+  clip.due=Math.max(now, (clip.due || now)+step);
+  if(playing && clip.n_frames>1){ // Start work before the browser paints this canvas.
+    if(!queuedFrame)next(); else pumpFrames();
+  }
+  if(advance)displayRate(performance.now());
+  setScrub(index); updateMeter(telemetry,advance); $('snapshot').disabled=placementDue!==null;
+}
+// Resuming from Play with a stable visible frame and empty queue: start the same
+// fetch tick's presentPrepared would, from the click instead of the next frame callback.
+function kickResume(){
+  const clip=prepared;
+  if(!clip || !playing || !active || clip.n_frames<2 || queuedFrame || laterFrame || refreshFrame || awaitPaint ||
+     !frameRendered || busy || inFlight || document.hidden || slide || placementDue!==null || visibleAtRisk())return;
+  if(stream && !(cameraClock.pending && performance.now()-cameraClock.at<=maxPoseAgeMs))return;
+  queuedFrame=startFrame((clip.index+1)%clip.n_frames);
+}
 function capture() {
   const img = stillImage || video;
   const w = stillImage ? img.naturalWidth : img.videoWidth, h = stillImage ? img.naturalHeight : img.videoHeight;
@@ -698,17 +873,46 @@ screenEl.addEventListener('wheel', e => {
   if (input.value!==old) queuePlacement();
 }, {passive:false});
 $('redraw').onclick = () => beginSelection();
+$('reselect').onclick = () => action('Resuming camera…', async () => {
+  if (!stream?.active || active!=='instant') return;
+  const current=stream, generation=pageGen;
+  if (video.paused) await video.play();
+  if (stream!==current || generation!==pageGen) return;
+  endSlide(); sample=null;
+  // beginSelection invalidates outstanding replies and keeps the same camera track.
+  beginSelection();
+});
 const jpeg = () => source.toDataURL('image/jpeg',.9).split(',')[1];
 $('quickLock').onclick = $('lock').onclick = () => action('Building instant target…',async () => {
   const data=await api('session/instant',{image_b64:jpeg(),bbox_xyxy:box,shape:$('shape').value,physical_width_m:+$('physical').value/100,fov_deg:60,
-    timestamp_s:stream?capturedAt/1000:undefined,enable_occlusion:$('occ').checked,compare_split:$('split').checked});
+    timestamp_s:stream?capturedAt/1000:undefined,live_camera:!!stream,enable_occlusion:$('occ').checked,compare_split:$('split').checked});
   if (stream && video.paused) await video.play();
   selecting=false; view.classList.remove('selecting'); frameId=0;
-  active='instant'; await display(data,epoch); playing=!!stream; notice('Drag the design to move it, or use Adjust placement.'); revealPreview();
+  active='instant';
+  // A frozen selection can be seconds old by the time the reference is built.
+  // Keep the camera visible until a fresh observation is ready, never replay the lock.
+  if (stream) {
+    playing=true; frameRendered=false; clearMeter('WAITING');
+    cameraClock.pairedAt=undefined;
+    $('frameNo').textContent='—'; previewCamera();
+  } else await display(data,epoch);
+  notice('Drag the design to move it, or use Adjust placement.'); revealPreview();
 });
-$('play').onclick = () => { if (!active) { startDemo(); return; } if (playing) { pause(true); if(native)refreshFrame=true; } else { if(stream)void video.play(); playing=true; if(!native && cameraStalled())expirePose(); lastDisplay=0; displayIntervals.length=0; sync(); } notice(playing ? 'Playing.' : 'Paused.'); };
-$('occ').onchange=$('split').onchange=()=>{if(active==='instant'){epoch++; frameRendered=false; refreshFrame=true;} sync();};
-$('reset').onclick = () => action('Resetting tracker…',async () => {
+$('play').onclick = () => {
+  if (!active) { startDemo(); return; }
+  if(prepared){
+    playing=!playing; prepared.due=0; resetRates();
+    // Pausing before the first post-edit frame is shown: repaint the visible frame instead of advancing.
+    if(!playing && awaitPaint)invalidatePrepared();
+    sync();
+    if(playing)kickResume(); // Fetch only; tick still draws.
+  }
+  else if (playing) { pause(true); if(native)refreshFrame=true; }
+  else { if(stream)void video.play(); playing=true; if(!native && cameraStalled())expirePose(); lastDisplay=0; displayIntervals.length=0; sync(); }
+  notice(playing ? 'Playing.' : 'Paused.');
+};
+$('occ').onchange=$('split').onchange=()=>{if(prepared)invalidatePrepared(); if(active==='instant'){epoch++; frameRendered=false; refreshFrame=true;} sync();};
+$('reset').onclick = () => prepared ? seek(0,playing) : action('Resetting tracker…',async () => {
   const resume=playing;
   if (!native) { frameRendered=false; ctx.clearRect(0,0,view.width,view.height); $('frameNo').textContent='—'; }
   pause(); clearMeter(); const token=epoch;
@@ -748,9 +952,33 @@ async function trackComposite(token, promise) {
 function stepComposite(token, path, type, body) {
   return trackComposite(token,fetchJpeg(path,type,body).then(data=>display(data,token)));
 }
+let pageGen=0;
+function rejectPlacement() {
+  // The server kept its last successful placement. Show that again, not the rejected edit, and never
+  // leave the edit gate closed: the visible frame is repainted at the accepted revision.
+  awaitPaint=false; refreshFrame=true;
+  if(appliedPlacement && placementDue===null){
+    for(const input of placementInputs)if(input.id in appliedPlacement)input.value=appliedPlacement[input.id];
+    showPlacement();
+  }
+}
 async function applyPlacement(token) {
-  const result=await api('session/placement',placementValues());
-  if (token!==epoch) return;
+  const gen=pageGen, start=prepared; // before any wait: pagehide or replacement during the drain must be visible
+  if(prepared)await drainFrames();
+  // Prepared playback requests its frame by index; skip the unused server repaint.
+  const values=placementValues(), clip=prepared;
+  let result;
+  try { result=await api('session/placement',clip ? {...values,repaint:false} : values); }
+  catch (e) {
+    if(clip && prepared===clip){
+      rejectPlacement();
+      // A mask/split change moved the epoch, so tick() will not report this rejection. Not after a pagehide.
+      if(token!==epoch && gen===pageGen && clip===start)notice(e.message,true);
+    }
+    throw e;
+  }
+  appliedPlacement=values;
+  if (token!==epoch || prepared) return;
   if (native) void ensureMesh(result.revision);
   else if (active && result.frame) await display(result.frame,token,false);
 }
@@ -782,30 +1010,51 @@ async function displayLiveFrame(token) {
 }
 async function tick() {
   // Capture on demand, after the previous decode & paint. Never enqueue stale video frames.
-  const token=epoch;
+  let token=epoch;
   try {
     if (selecting && !frozen && !busy && cameraClock?.pending) { capture(); paintSelection(); }
-    if (!busy && placementDue!==null && performance.now()>=placementDue) {
+    // Invalidate lookahead at submission, not on each pointer event. Let a
+    // submitted sample reach the canvas before replacing it with a newer one.
+    if (!busy && placementDue!==null && performance.now()>=placementDue && !(prepared && (refreshFrame || awaitPaint))) {
+      if(prepared){invalidatePrepared(playing); token=epoch;}
       placementDue=null;
       await trackComposite(token,applyPlacement(token));
+      // Paused during the request: the visible frame must be repainted, not advanced.
+      if(prepared && !playing && token===epoch)refreshFrame=true;
     }
     // Live controls take effect on the next presentation. Even a pending
     // frame can have expired while a request or placement was in flight.
     const fresh=!stream || (cameraClock.pending && performance.now()-cameraClock.at<=maxPoseAgeMs);
     if (token===epoch && active && (playing ? fresh : refreshFrame) && !busy && !inFlight && !document.hidden) {
+      if(prepared){presentPrepared(); return;}
       inFlight=true; refreshFrame=false;
       if (active==='cad') await stepCad(token);
       else { capture(); await displayLiveFrame(token); }
     }
   } catch (e) { if (token===epoch) { if(native)expirePose(); pause(); notice(e.message,true); } }
-  finally { inFlight=false; requestAnimationFrame(tick); }
+  finally {
+    const nextCameraFrame=inFlight && token===epoch && stream && playing && active==='instant' &&
+      !busy && !selecting && !document.hidden && cameraClock?.pending &&
+      performance.now()-cameraClock.at<=maxPoseAgeMs;
+    inFlight=false;
+    // Only the newest presentation survives while a request is in flight.
+    // Consume it immediately after the preceding draw instead of losing another refresh.
+    if(nextCameraFrame)void tick();
+    else requestAnimationFrame(tick);
+  }
 }
-window.addEventListener('pagehide',() => { pause(); stopCamera(); });
+window.addEventListener('pagehide',() => {
+  pageGen++; pause(); stopCamera();
+  if(prepared){
+    releaseFrames(); // pause() made both lookahead slots stale; free what has decoded.
+    if(visibleAtRisk()){repaintVisible(); sync();}
+  }
+});
 action('Connecting to studio…',async () => {
   const data=await api('status'); showAsset(data.asset);
   $('useProvider').disabled = !data.ai_provider_available; $('useProvider').checked = false;
   if (data.ai_provider_available) $('providerLabel').title = 'Send the prompt to the configured image provider';
-  if (placementDue===null) { for (const input of placementInputs) input.value=data.placement[input.id]; showPlacement(); }
+  if (placementDue===null) { for (const input of placementInputs) input.value=data.placement[input.id]; appliedPlacement=placementValues(); showPlacement(); }
   for (const c of data.clips) $('clips').add(new Option(`${c.name} · ${c.n_frames} frames`,c.alias));
   if (!data.clips.length) { $('clips').add(new Option('No cached targets','')); $('clips').disabled=true; $('startHint').textContent='No demo clips are cached. Use your webcam or choose a photo.'; }
   if (!data.clips.length) { $('quickDemo').hidden=true; targetTab(true); }

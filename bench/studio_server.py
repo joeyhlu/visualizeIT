@@ -15,7 +15,8 @@ from pathlib import Path
 import queue
 import tempfile
 import threading
-from time import perf_counter
+from time import monotonic, perf_counter
+from typing import Callable
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
@@ -28,10 +29,12 @@ from .gpu_model_overlay import (GpuModelOverlayCompositor, SurfaceMount, _apply_
                                 _arc_triangles, _mount_transform, _shadow_patch)
 from .live_pipeline import LiveARSession, PlacementConfig, _quad_asset, estimate_pinhole_K
 from .occlusion_mask import OcclusionResult
+from .recorded_cache import Observation, RecordedCache
 
 
 DEFAULT_CACHE = Path('.cache/hd-showcase')
 MAX_BODY = 12 * 1024 * 1024
+PREPARE_IDLE_S = 120.
 UI_PATH = Path(__file__).with_name('studio_ui.html')
 
 
@@ -113,13 +116,30 @@ def _metadata(asset):
                 preview_3d_b64=_mesh_preview(asset) if asset.mode == 'model_3d' else None)
 
 
+def _preview_jpeg(rgb):
+    if rgb.shape[1] > 800:
+        rgb = cv2.resize(rgb, (800, max(1, round(rgb.shape[0] * 800 / rgb.shape[1]))))
+    # Preserve fine artwork and color boundaries at the mask edge. Both primed
+    # previews and frames regenerated after edits use this same encoding.
+    return _image_bytes(rgb, 'JPEG', quality=86, subsampling=0)
+
+
 @dataclass
 class _RenderedFrame:
     target_mode: str
-    rgb: np.ndarray
+    _rgb: np.ndarray | None
     metrics: dict
     server_encode_ms: float | None = None  # Unknown until this particular frame has been encoded.
     snapshot_id: str = field(default_factory=lambda: uuid4().hex, init=False)
+    preview: bytes | None = None
+    restore: Callable | None = None
+
+    @property
+    def rgb(self):
+        restore = self.restore
+        if restore is not None:
+            restore(self)
+        return self._rgb
 
     @property
     def telemetry(self):
@@ -128,14 +148,21 @@ class _RenderedFrame:
 
     def _timed_jpeg(self, binary):
         start = perf_counter()
-        data = (_encode_jpeg(self.rgb, quality=80, max_width=800) if binary
-                else _image_bytes(self.rgb, 'JPEG', quality=88))
+        if binary and self.metrics.get('prepared'):
+            data = _preview_jpeg(self.rgb)
+        elif binary and self.target_mode == 'instant' and self.rgb.shape[1] <= 800:
+            # The camera already sends a bounded RGB frame. Encode it directly
+            # rather than converting to BGR and back for the JPEG response.
+            data = _image_bytes(self.rgb, 'JPEG', quality=80)
+        else:
+            data = (_encode_jpeg(self.rgb, quality=80, max_width=800) if binary
+                    else _image_bytes(self.rgb, 'JPEG', quality=88))
         self.server_encode_ms = (perf_counter() - start) * 1000
         return data
 
     @property
     def jpeg(self):
-        return self._timed_jpeg(binary=True)
+        return self.preview if self.preview is not None else self._timed_jpeg(binary=True)
 
     def as_json(self):
         jpeg = self._timed_jpeg(binary=False)
@@ -217,13 +244,14 @@ class _FramePrefetcher:
         self.clear()
         self._pending = (index, self._pool.submit(clip.read_frame, index, work_height))
 
-    def take(self, clip, index, work_height):
+    def take(self, clip, index, work_height, *, prefetch=True):
         if self._pending is None or self._pending[0] != index:
             self.schedule(clip, index, work_height)
         _, future = self._pending
         self._pending = None
         frame = future.result()
-        self.schedule(clip, (index + 1) % len(clip.frames), work_height)
+        if prefetch:
+            self.schedule(clip, (index + 1) % len(clip.frames), work_height)
         return frame
 
     def close(self):
@@ -317,9 +345,10 @@ class _StillFrame:
     K: np.ndarray
     pose: np.ndarray | None
     alpha: float
-    occlusion_result: OcclusionResult | None
+    occlusion_result: OcclusionResult | Observation | None
     split: bool
     hud: bool
+    masked: bool = True
 
     def repaint(self, compositor, *, raised):
         # Reuse the observation, not the previous asset's mask. A rejected pose
@@ -327,7 +356,8 @@ class _StillFrame:
         estimate = self.occlusion_result
         renderable = (self.pose is not None and self.alpha > 1e-3
                       and (estimate is None or estimate.valid))
-        visibility = estimate.overlay_visibility(raised=raised) if renderable and estimate is not None else None
+        visibility = (estimate.overlay_visibility(raised=raised)
+                      if renderable and estimate is not None and self.masked else None)
 
         def layer(mask):
             if not renderable:
@@ -368,6 +398,10 @@ class StudioEngine:
         self._session = None
         self._mode = 'none'
         self._clip = None
+        self._prepared = self._presented_frame = None
+        self._last_request = self._lookahead = None
+        self._sequential = False
+        self._prepare_deadline = None
         self._prefetcher = _FramePrefetcher()
         self._index = -1
         self._reference = None
@@ -386,7 +420,23 @@ class StudioEngine:
 
     def _gl_loop(self):
         while True:
-            fn, future = self._tasks.get()
+            # A tab may disappear before receiving its ID or sending cancel.
+            # Only partial analysis expires; paused ready clips stay editable.
+            deadline = self._prepare_deadline
+            timeout = None if deadline is None else max(0., deadline - monotonic())
+            try:
+                fn, future = self._tasks.get(timeout=timeout)
+            except queue.Empty:
+                future = None
+            # Check even when the queue never empties. Unrelated traffic does
+            # not renew the deadline or grant a late prepare_step admission.
+            if deadline is not None and monotonic() >= deadline:
+                try:
+                    self._drop_session()
+                except Exception:
+                    logging.exception('Failed to close abandoned preparation')
+            if future is None:
+                continue
             try:
                 result = self._drop_session() if fn is None else fn()
             except BaseException as exc:
@@ -394,6 +444,14 @@ class StudioEngine:
                 future.set_exception(exc.with_traceback(None))
             else:
                 future.set_result(result)
+                # Release the caller before doing at most one idle render.
+                if self._sequential and self._tasks.empty():
+                    try:
+                        self._render_ahead()
+                    except Exception:
+                        # A speculative failure must not fail the current request.
+                        logging.exception('Prepared lookahead failed')
+            self._sequential = False
             if fn is None:
                 return
             del fn, future
@@ -408,6 +466,10 @@ class StudioEngine:
 
     def _drop_session(self):
         self._prefetcher.clear()
+        prepared, self._prepared = self._prepared, None
+        self._prepare_deadline = None
+        self._presented_frame = None
+        self._last_request = self._lookahead = None
         old, self._session = self._session, None
         self._mode, self._index = 'none', -1
         self._clip, self._reference = None, None
@@ -415,8 +477,12 @@ class StudioEngine:
         self._previous_frame = self._latest_frame = None
         self._pose_telemetry = None
         self._revision += 1
-        if old is not None:
-            old.close()
+        try:
+            if prepared is not None:
+                prepared.close()
+        finally:
+            if old is not None:
+                old.close()
 
     def close(self):
         # Serialize admission and the final sentinel. All admitted calls finish first.
@@ -449,6 +515,7 @@ class StudioEngine:
     def _install_asset(self, asset):
         info = _metadata(asset)
         if self._session is not None:
+            self._pin_previews()
             self._session.set_asset(asset)
         self.current_asset, self._asset_info = asset, info
         self._revision += 1
@@ -505,6 +572,12 @@ class StudioEngine:
     def _publish_frame(self, rgb, metrics):
         # The previous composite can still be on screen while the next JPEG is in flight.
         frame = _RenderedFrame(self._mode, rgb.copy(), metrics)
+        return self._publish(frame)
+
+    def _publish(self, frame):
+        if self._prepared is not None:
+            # One JPEG may be decoding while another request is in flight.
+            self._presented_frame = self._previous_frame
         self._previous_frame, self._latest_frame = self._latest_frame, frame
         return self._latest_frame
 
@@ -520,7 +593,10 @@ class StudioEngine:
                     pose_age=age, tracking_source=source)
 
     @_on_gl_thread
-    def set_placement(self, *, offset_u_mm=0.0, offset_v_mm=0.0, lift_mm=0.5, rotation_deg=0.0, scale=1.0) -> dict:
+    def set_placement(self, *, offset_u_mm=0.0, offset_v_mm=0.0, lift_mm=0.5, rotation_deg=0.0, scale=1.0,
+                      repaint=True) -> dict:
+        if type(repaint) is not bool:
+            raise ValueError('repaint must be a boolean')
         for key, value, low, high in [('offset_u_mm', offset_u_mm, -150, 150), ('offset_v_mm', offset_v_mm, -150, 150),
                                       ('lift_mm', lift_mm, -5, 60), ('rotation_deg', rotation_deg, -180, 180),
                                       ('scale', scale, .25, 3)]:
@@ -529,15 +605,20 @@ class StudioEngine:
         cfg = PlacementConfig(offset_u_m=offset_u_mm / 1000, offset_v_m=offset_v_mm / 1000,
                               lift_m=lift_mm / 1000, rotation_deg=rotation_deg, scale=scale)
         if self._session is not None:
+            self._pin_previews()
             self._session.set_placement(cfg)
         if cfg != self._placement:
             self._revision += 1
         self._placement = cfg
-        return self._with_repaint(dict(ok=True, placement=_placement_info(cfg)))
+        # A prepared client re-requests its frame by index and ignores the reply
+        # frame; it may skip the otherwise unused repaint. Pinned PNGs and the
+        # revision still change above, so stale previews can never be reused.
+        return self._with_repaint(dict(ok=True, placement=_placement_info(cfg)),
+                                  repaint=repaint or self._prepared is None)
 
-    def _with_repaint(self, reply):
+    def _with_repaint(self, reply, repaint=True):
         reply['revision'] = self._revision
-        if self._still is not None:
+        if repaint and self._still is not None:
             start = perf_counter()
             rgb, painted = self._still.repaint(
                 self._session.compositor, raised=getattr(self._session, 'allow_model_overhang', False))
@@ -549,10 +630,8 @@ class StudioEngine:
             reply['frame'] = self._publish_frame(rgb, t).as_json()
         return reply
 
-    @_on_gl_thread
-    def start_cad_clip(self, alias: str, *, enable_occlusion=True, async_mode=False, work_height=720,
-                       compare_split=False) -> dict:
-        if alias not in self._clips:
+    def _open_cad(self, alias, enable_occlusion, async_mode, work_height):
+        if not isinstance(alias, str) or alias not in self._clips:
             raise ValueError('Unknown or unavailable CAD clip')
         if type(work_height) is not int or work_height < 1:
             raise ValueError('work_height must be a positive integer')
@@ -567,22 +646,200 @@ class StudioEngine:
                                                   placement=self._placement, fps_hint=fps, async_mode=async_mode,
                                                   enable_occlusion=enable_occlusion)
             self._clip, self._work_height, self._mode, self._fps = clip, work_height, 'cad', fps
+        except Exception:
+            self._drop_session()
+            raise
+
+    @_on_gl_thread
+    def start_cad_clip(self, alias: str, *, enable_occlusion=True, async_mode=False, work_height=720,
+                       compare_split=False) -> dict:
+        self._open_cad(alias, enable_occlusion, async_mode, work_height)
+        try:
             return self._next_clip(enable_occlusion, compare_split, False).as_json()
         except Exception:
             self._drop_session()
             raise
 
     @_on_gl_thread
+    def prepare(self, alias):
+        from .recorded_tracking import iter_recorded
+
+        self._open_cad(alias, True, False, 720)
+        try:
+            cache = self._prepared = RecordedCache(len(self._clip.frames), self._fps)
+            cache.iterator = iter_recorded(self._session, self._read_analysis, cache.count, cache.fps)
+            self._prepare_deadline = monotonic() + PREPARE_IDLE_S
+            return cache.progress()
+        except Exception:
+            self._drop_session()
+            raise
+
+    def _read_analysis(self, index):
+        cache = self._prepared
+        reverse = cache.done >= cache.count
+        source = cache.sources[index] if reverse else None  # The forward pass already decoded it.
+        # Prefetch only the next uncached frame of this pass: no wrap, no pass-boundary guess.
+        ahead = index + (-1 if reverse else 1)
+        ahead = ahead if 0 <= ahead < cache.count and cache.sources[ahead] is None else None
+        if source is None:
+            source = self._prefetcher.take(self._clip, index, self._work_height, prefetch=False)
+            if not reverse:
+                cache.remember_source(index, source)
+        if ahead is not None:
+            self._prefetcher.schedule(self._clip, ahead, self._work_height)
+        return source
+
+    def _prime_preview(self, index, result):
+        # Rendering and consumption are synchronous on Studio-GL: any edits
+        # between chunks change the revision, never relabel earlier previews.
+        key = self._revision, index, True, False, False
+        self._prepared.remember_preview(key, _preview_jpeg(result.composited_rgb), int(result.painted_pixels))
+
+    def _require_prepared(self, prepare_id):
+        if self._prepared is None or self._prepared.prepare_id != prepare_id:
+            raise ValueError('Stale or missing prepare_id')
+        return self._prepared
+
+    @_on_gl_thread
+    def prepare_step(self, prepare_id):
+        cache = self._require_prepared(prepare_id)
+        if cache.ready:
+            return cache.progress()
+        try:
+            progress = cache.advance(self._prime_preview)
+            # The matching GL chunk may take longer than the idle budget.
+            # Start counting only once the caller can request more progress.
+            self._prepare_deadline = None if cache.ready else monotonic() + PREPARE_IDLE_S
+            if cache.ready:
+                self._prefetcher.clear()
+                if cache.sources[0] is None:
+                    self._prefetcher.schedule(self._clip, 0, self._work_height)
+            return progress
+        except Exception:
+            self._drop_session()
+            raise
+
+    @_on_gl_thread
+    def prepare_cancel(self, prepare_id):
+        if self._prepared is not None and self._prepared.prepare_id == prepare_id:
+            self._drop_session()
+        return dict(ok=True)
+
+    def _pin_previews(self):
+        self._last_request = self._lookahead = None
+        # Before changing the compositor, freeze any still-downloadable PNGs
+        # rendered with the old design, and restore the latest editable still.
+        if self._prepared is not None:
+            for frame in (self._presented_frame, self._previous_frame, self._latest_frame):
+                if frame is not None and frame.restore is not None:
+                    frame.restore(frame)
+
+    def _restore_preview(self, prepare_id, key, frame):
+        if threading.current_thread() is not self._gl_thread:
+            return self._call(partial(self._restore_preview, prepare_id, key, frame))
+        if frame.restore is None:
+            return
+        cache = self._require_prepared(prepare_id)
+        revision, index, masked, split, hud = key
+        if revision != self._revision:
+            raise ValueError('Expired prepared preview')
+        still = self._prepared_still(cache, index, masked, split, hud)
+        frame._rgb, _ = still.repaint(self._session.compositor, raised=self._session.allow_model_overhang)
+        frame.restore = None
+        if frame is self._latest_frame:
+            self._still = still
+
+    def _prepared_still(self, cache, index, masked, split, hud):
+        source = cache.sources[index]
+        if source is None:
+            source = self._prefetcher.take(self._clip, index, self._work_height)
+        elif cache.sources[(index + 1) % cache.count] is None:
+            self._prefetcher.schedule(self._clip, (index + 1) % cache.count, self._work_height)
+        rgb, K, _ = source
+        observation = cache.observations[index]
+        return _StillFrame(rgb, K, observation.pose, observation.alpha, observation, split, hud, masked or split)
+
+    def _render_ahead(self):
+        cache = self._prepared
+        revision, index, masked, split, hud = self._last_request
+        if hud or split or cache.count < 2:
+            return
+        index = (index + 1) % cache.count
+        key = revision, index, masked, split, hud
+        # Never stall queued seeks or edits on a speculative disk read.
+        if cache.sources[index] is not None and not cache.has_preview(key):
+            self._lookahead = key, self._render_prepared(cache, index, masked, split, hud)
+
+    def _play_prepared(self, cache, index, masked, split, hud):
+        if not cache.ready:
+            raise ValueError('Clip is not ready')
+        if type(index) is not int or not 0 <= index < cache.count:
+            raise ValueError('Invalid prepared frame index')
+        start = perf_counter()
+        observation = cache.observations[index]
+        # HUD contains live timings, so never replay a stale timing overlay.
+        key = self._revision, index, masked, split, hud
+        ahead, self._lookahead = self._lookahead, None
+        previous = self._last_request
+        self._last_request = key
+        self._sequential = previous == (self._revision, (index - 1) % cache.count, masked, split, hud)
+        # Only Studio-GL mutates the LRU. One completed encode is handed
+        # back on the next request. A concurrent seek may simply miss it.
+        if cache.pending_preview is not None:
+            pending_key, pending = cache.pending_preview
+            cache.pending_preview = None
+            if pending.preview is not None:
+                cache.remember_preview(pending_key, pending.preview, pending.metrics['painted_pixels'])
+        preview = None if hud else cache.preview(key)
+        if preview is not None:
+            jpeg, painted = preview
+            metrics = dict(observation.metrics, painted_pixels=painted, track_ms=0., occlusion_ms=0.,
+                           composite_ms=0., total_ms=(perf_counter() - start) * 1000)
+            self._still, self._index = None, index
+            return self._publish(_RenderedFrame(self._mode, None, metrics, server_encode_ms=0.,
+                                                preview=jpeg, restore=partial(self._restore_preview, cache.prepare_id, key)))
+        still, frame = (ahead[1] if ahead is not None and ahead[0] == key else
+                        self._render_prepared(cache, index, masked, split, hud))
+        self._still, self._index = still, index
+        if not hud:
+            cache.pending_preview = key, frame
+        return self._publish(frame)
+
+    def _render_prepared(self, cache, index, masked, split, hud):
+        start = perf_counter()
+        observation = cache.observations[index]
+        still = self._prepared_still(cache, index, masked, split, hud)
+        before = perf_counter()
+        output, painted = still.repaint(self._session.compositor, raised=self._session.allow_model_overhang)
+        ms = (perf_counter() - before) * 1000
+        metrics = dict(observation.metrics, painted_pixels=int(painted), track_ms=0., occlusion_ms=0., composite_ms=ms)
+        if hud:
+            self._session._draw_hud(output, 0., 0., ms, metrics['display_state'], metrics['occluded_fraction'])
+        metrics['total_ms'] = (perf_counter() - start) * 1000
+        frame = _RenderedFrame(self._mode, output, metrics)
+        return still, frame
+
+    @_on_gl_thread
     def start_instant_target(self, image_bytes: bytes, bbox_xyxy: list[int], *, shape='planar',
                              physical_width_m=.14, fov_deg=60., timestamp_s=None,
-                             enable_occlusion=True, compare_split=False) -> dict:
+                             enable_occlusion=True, compare_split=False, live_camera=False) -> dict:
         _validate_capture_time(timestamp_s)
+        if type(live_camera) is not bool:
+            raise ValueError('live_camera must be a boolean')
         rgb = _decode(image_bytes)
         K = estimate_pinhole_K(rgb.shape[1], rgb.shape[0], fov_deg)
         self._drop_session()
         self._session = LiveARSession.from_instant_target(rgb, K, bbox_xyxy, shape=shape,
                                                           physical_width_m=physical_width_m, asset=self.current_asset,
-                                                          placement=self._placement)
+                                                          placement=self._placement,
+                                                          live_coverage=live_camera)
+        if live_camera:
+            # An unmeasured live frame has no evidence for a predicted pose. The
+            # timing fields stay untouched (they are also the tracker's continuity
+            # horizon); a drop goes straight to LOST and a genuine return is
+            # confirmed by the normal reacquisition path.
+            overlay = self._session.overlay
+            overlay.policy = replace(overlay.policy, allow_unmeasured_render=False)
         self._mode, self._reference = 'instant', (rgb, K)
         self._capture_time = None
         try:
@@ -605,8 +862,19 @@ class StudioEngine:
     def step_clip_frame(self, **options) -> dict:
         return self.step_clip_frame_bin(**options).as_json()
 
+    def step_clip_frame_bin(self, *, enable_occlusion=True, compare_split=False, draw_hud=False,
+                            prepare_id=..., index=...) -> _RenderedFrame:
+        frame = self._step_clip_frame_bin(enable_occlusion, compare_split, draw_hud, prepare_id, index)
+        # Encode immutable RGB on the caller while Studio-GL paints ahead.
+        if frame.metrics.get('prepared') and not draw_hud and frame.preview is None:
+            frame.preview = frame.jpeg
+        return frame
+
     @_on_gl_thread
-    def step_clip_frame_bin(self, *, enable_occlusion=True, compare_split=False, draw_hud=False) -> _RenderedFrame:
+    def _step_clip_frame_bin(self, enable_occlusion, compare_split, draw_hud, prepare_id, index):
+        if self._prepared is not None or prepare_id is not ... or index is not ...:
+            cache = self._require_prepared(prepare_id)
+            return self._play_prepared(cache, index, enable_occlusion, compare_split, draw_hud)
         return self._next_clip(enable_occlusion, compare_split, draw_hud)
 
     def step_live_frame(self, image_bytes: bytes, frame_id: int, **options) -> dict:
@@ -679,8 +947,11 @@ class StudioEngine:
         return self._reset_session()
 
     def _reset_session(self) -> dict:
+        self._last_request = self._lookahead = None
+        if self._prepared is not None and not self._prepared.ready:
+            self._drop_session()
         self._prefetcher.clear()
-        if self._session is not None:
+        if self._session is not None and self._prepared is None:
             self._session.reset()
             if self._reference is not None and self._session.tracker.shape == 'cylinder':
                 # Keep cylinder bootstrap. Replaying LOCK for planar targets would
@@ -688,12 +959,12 @@ class StudioEngine:
                 self._session.step(*self._reference, -1, enable_occlusion=False)
         self._index, self._still = -1, None
         self._capture_time = self._pose_telemetry = None
-        self._previous_frame = self._latest_frame = None
+        self._presented_frame = self._previous_frame = self._latest_frame = None
         return dict(ok=True, target_mode=self._mode)
 
     @_on_gl_thread
     def snapshot_png(self, snapshot_id: str | None = None) -> bytes | None:
-        for frame in (self._latest_frame, self._previous_frame):
+        for frame in (self._latest_frame, self._previous_frame, self._presented_frame):
             if frame is not None and (snapshot_id is None or frame.snapshot_id == snapshot_id):
                 return _image_bytes(frame.rgb, 'PNG')
         return None
@@ -712,6 +983,8 @@ class StudioEngine:
 _ROUTES = {'/api/generate/prompt': 'generate_from_prompt', '/api/generate/image': 'generate_from_image',
            '/api/generate/mesh': 'generate_from_mesh',
            '/api/session/cad': 'start_cad_clip', '/api/session/instant': 'start_instant_target',
+           '/api/session/prepare': 'prepare', '/api/session/prepare_step': 'prepare_step',
+           '/api/session/prepare_cancel': 'prepare_cancel',
            '/api/session/step_clip': 'step_clip_frame', '/api/session/step_frame': 'step_live_frame',
            '/api/session/reset': 'reset_session', '/api/session/placement': 'set_placement'}
 _IMAGES = {'generate_from_image', 'start_instant_target', 'step_live_frame'}

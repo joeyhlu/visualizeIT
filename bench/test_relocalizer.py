@@ -1260,5 +1260,154 @@ class RelocalizerTests(unittest.TestCase):
             runner.close()
 
 
+class RasterizeSurfacePointsTests(unittest.TestCase):
+    """Behavioural contract of the batched ray lift (nearest hit, zeros, bounds, batching)."""
+
+    # Unit focal length, principal point mid-frame: pixel (32 + x, 32 + y) is normalized ray (x, y, 1).
+    K = np.array([[1., 0., 32.], [0., 1., 32.], [0., 0., 1.]])
+    POSE = np.eye(4)
+
+    @staticmethod
+    def tris(*triangles):
+        verts = np.asarray(triangles, dtype=np.float64).reshape(-1, 3)
+        return verts, np.arange(len(verts)).reshape(-1, 3)
+
+    def lift(self, verts, faces, px, pose=None, width=64, height=64):
+        pose = self.POSE if pose is None else pose
+        return rasterize_surface_points(verts, faces, self.K, pose, width, height, np.asarray(px, float))
+
+    def test_nearest_of_repeated_layers_wins_and_misses_are_zero_bytes(self):
+        base = np.array([[-1., -1., 1.], [1., -1., 1.], [0., 1., 1.]])
+        layers = [base * [1, 1, z] for z in (.8, .4, .4, 2., .4)]
+        verts, faces = self.tris(*layers)
+        for order in (faces, faces[::-1]):
+            ok, pts = self.lift(verts, order, [[32., 32.], [37., 37.], [29., 32.]])
+            self.assertEqual(ok.tolist(), [True, False, False])
+            np.testing.assert_allclose(pts[0], [0., 0., .4], atol=1e-12)
+            self.assertEqual(pts[1:].tobytes(), np.zeros((2, 3)).tobytes())
+        self.assertEqual((ok.dtype, pts.dtype, pts.shape), (np.dtype(bool), np.dtype(np.float64), (3, 3)))
+
+    def test_rays_off_frame_degenerate_behind_or_inside_near_clip_return_zeros(self):
+        big = [[-9., -9., 1.], [9., -9., 1.], [0., 9., 1.]]
+        cases = {
+            'degenerate': [[0, 0, 1.], [1, 1, 1.], [2, 2, 1.]],
+            'behind': [[-9., -9., -1.], [9., -9., -1.], [0., 9., -1.]],
+            'straddles_camera': [[-9., -9., -1.], [9., -9., 1.], [0., 9., 1.]],
+            'at_clip': [[-9., -9., .03], [9., -9., .03], [0., 9., .03]],
+            'nan_vertex': [[np.nan, 0, 1.], [1, 0, 1.], [0, 1, 1.]],
+        }
+        for name, tri in cases.items():
+            with self.subTest(name):
+                ok, pts = self.lift(*self.tris(tri), [[32., 32.], [35., 35.]])
+                self.assertFalse(ok.any())
+                self.assertFalse(pts.any())
+        verts, faces = self.tris(big)
+        px = [[32., 32.], [-.001, 32.], [64., 32.], [32., 64.], [32., -1e-9], [np.inf, 32.], [32., 40.]]
+        ok, pts = self.lift(verts, faces, px, width=64, height=64)
+        self.assertEqual(ok.tolist(), [True, False, False, False, False, False, True])
+        self.assertFalse(pts[~ok].any())
+        # A NaN query pixel poisons the whole batch's bounding box: nothing is lifted.
+        ok, pts = self.lift(verts, faces, [[32., 32.], [np.nan, 1.]])
+        self.assertFalse(ok.any() or pts.any())
+        # Triangle too close to the camera (hit distance <= 0.03) is rejected even if drawn.
+        ok, _ = self.lift(*self.tris([[-1., -1., .031], [1., -1., .031], [0., 1., .031]]), [[32., 32.]])
+        self.assertTrue(ok[0])
+        ok, _ = self.lift(*self.tris([[-1., -1., .0299], [1., -1., .0299], [0., 1., .0299]]), [[32., 32.]])
+        self.assertFalse(ok[0])
+
+    def test_edge_and_vertex_hits_use_tolerance_and_shared_edges_do_not_double_count(self):
+        verts, faces = self.tris([[-1., -1., 1.], [1., -1., 1.], [-1., 1., 1.]],
+                                 [[1., -1., 1.], [1., 1., 1.], [-1., 1., 1.]])
+        # Shared diagonal, a vertex, an outer edge and just outside by more than 1e-6.
+        ok, pts = self.lift(verts, faces, [[32., 32.], [33., 31.], [32., 31.], [32., 30.999], [33.001, 32.]])
+        self.assertEqual(ok.tolist(), [True, True, True, False, False])
+        np.testing.assert_allclose(pts[:3], [[0., 0., 1.], [1., -1., 1.], [0., -1., 1.]], atol=1e-12)
+
+    def test_pose_and_intrinsics_round_trip_through_object_frame(self):
+        rng = np.random.default_rng(3)
+        verts, faces = self.tris(*(rng.uniform(-.2, .2, (3, 3)) for _ in range(40)))
+        pose = rigid(rot_y(25.) @ rot_x(-10.), [.02, -.01, .9])
+        K = np.array([[420., 0., 33.], [0., 400., 29.], [0., 0., 1.]])
+        px = rng.uniform(0, 64, (300, 2))
+        ok, pts = rasterize_surface_points(verts, faces, K, pose, 64, 64, px)
+        self.assertGreater(int(ok.sum()), 10)
+        cam = pts[ok] @ pose[:3, :3].T + pose[:3, 3]
+        uv = np.column_stack([K[0, 0] * cam[:, 0] / cam[:, 2] + K[0, 2], K[1, 1] * cam[:, 1] / cam[:, 2] + K[1, 2]])
+        np.testing.assert_allclose(uv, px[ok], atol=1e-7)
+
+    def test_mask_and_pair_batches_are_capped_and_nearest_hit_can_be_in_the_last_face_block(self):
+        from . import relocalizer as module
+        base = np.array([[-1., -1., 1.], [1., -1., 1.], [0., 1., 1.]])
+        px = [[32., 32.], [32.2, 32.], [31.8, 32.1]]
+        for nearest in (0, 5, 10):  # 11 copies covering 3 rays; mask cap 4 -> face blocks 4, 4, 3
+            depth = np.full(11, 2.) + np.arange(11) * .1
+            depth[nearest] = .5
+            verts, faces = self.tris(*(base * [1, 1, z] for z in depth))
+            with self.subTest(nearest=nearest):
+                ok, pts = self.lift(verts, faces, px)
+                (shapes, c_ok, c_pts), pairs = self.run_capped(module, verts, faces, px, mask=4, pair=2)
+                self.assertTrue(ok.all())
+                self.assertEqual((c_ok.tobytes(), c_pts.tobytes()), (ok.tobytes(), pts.tobytes()))
+                self.assertLessEqual(max(int(np.prod(m)) for m in shapes), 4)  # 2D mask size
+                self.assertGreaterEqual(len(shapes), 3 * 3)  # every ray x every face block seen
+                self.assertLessEqual(max(pairs), 2)  # pair batch size
+                np.testing.assert_allclose(pts[:, 2], .5, rtol=0, atol=1e-12)
+
+    def run_capped(self, module, verts, faces, px, *, mask, pair, chunk=64):
+        """Lift under tiny caps; return ((2D mask shapes, valid, points), pair batch sizes)."""
+        shapes, pairs = [], []
+        real_nonzero, real_hits = np.nonzero, module._nearest_pair_hits
+
+        def nonzero(a):
+            if np.ndim(a) == 2:
+                shapes.append(np.shape(a))
+            return real_nonzero(a)
+
+        def hits(ray, *args):
+            pairs.append(len(ray))
+            return real_hits(ray, *args)
+
+        with patch.object(module, '_RAY_CHUNK', chunk), patch.object(module, '_RAY_MASK_ELEMS', mask), \
+                patch.object(module, '_RAY_PAIR_BATCH', pair), patch.object(module, '_nearest_pair_hits', hits), \
+                patch.object(np, 'nonzero', nonzero):
+            ok, pts = self.lift(verts, faces, px)
+        return (shapes, ok, pts), pairs
+
+    def test_results_do_not_depend_on_batching(self):
+        from . import relocalizer as module
+        rng = np.random.default_rng(11)
+
+        def layers(n):  # large overlapping layers: every ray has many candidate triangles
+            tri = np.concatenate([rng.uniform(-.8, .8, (n, 3, 2)), rng.uniform(.3, 2., (n, 3, 1))], axis=2)
+            return tri.reshape(-1, 3), np.arange(3 * n).reshape(-1, 3)
+
+        K = np.array([[40., 0., 32.], [0., 40., 32.], [0., 0., 1.]])
+        for n, rays, caps in ((12, 15, ((1, 1, 1), (4, 3, 2), (7, 50, 13))),   # tiny caps stay small
+                              (150, 150, ((4000, 64, 97), (1 << 20, 64, 1 << 14)))):  # ordinary bounds
+            verts, faces = layers(n)
+            px = np.concatenate([rng.uniform(-5, 69, (rays, 2)), [[32., 32.]] * 3])
+            ref = rasterize_surface_points(verts, faces, K, self.POSE, 64, 64, px)
+            self.assertGreater(int(ref[0].sum()), rays // 3)
+            for mask, chunk, pair in caps:
+                with self.subTest(n=n, mask=mask, chunk=chunk, pair=pair):
+                    sizes = []
+                    real = module._nearest_pair_hits
+                    with patch.object(module, '_RAY_CHUNK', chunk), patch.object(module, '_RAY_MASK_ELEMS', mask), \
+                            patch.object(module, '_RAY_PAIR_BATCH', pair), \
+                            patch.object(module, '_nearest_pair_hits',
+                                         lambda ray, *a: (sizes.append(len(ray)), real(ray, *a))[1]):
+                        got = rasterize_surface_points(verts, faces, K, self.POSE, 64, 64, px)
+                    self.assertEqual((got[0].tobytes(), got[1].tobytes()), (ref[0].tobytes(), ref[1].tobytes()))
+                    self.assertTrue(sizes)
+                    self.assertLessEqual(max(sizes), pair)
+
+    def test_empty_inputs(self):
+        verts, faces = self.tris([[-1., -1., 1.], [1., -1., 1.], [0., 1., 1.]])
+        for v, f, px in ((verts, faces, np.empty((0, 2))), (verts, faces[:0], [[0., 0.]])):
+            ok, pts = self.lift(v, f, px)
+            self.assertEqual((ok.shape, pts.shape), ((len(px),), (len(px), 3)))
+            self.assertFalse(ok.any() or pts.any())
+
+
 if __name__ == "__main__":
     unittest.main()

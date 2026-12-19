@@ -259,6 +259,10 @@ class OverlayPolicy:
     coast_visual_gate: bool = True
     max_blend_px720: float = 4.0
     max_coast_patch_shift_px720: float = 12.0
+    # False: an unmeasured frame never yields a predicted (COASTING/FADING)
+    # render pose; it drops to LOST. Timing fields above are unchanged because
+    # callers also use them as the continuity horizon.
+    allow_unmeasured_render: bool = True
 
 
 @dataclass
@@ -1058,7 +1062,8 @@ class OverlayStateMachine:
         # No valid measurement on this frame (tracker lost/limited or mask dropped).
         self.reacq_streak = 0
         self.reacq_prev_pose = None
-        if self.state in ("LOST", "RECOVERING") or not self.filter.initialized or self.tracked_streak < p.min_tracked_before_coast:
+        if (self.state in ("LOST", "RECOVERING") or not p.allow_unmeasured_render
+                or not self.filter.initialized or self.tracked_streak < p.min_tracked_before_coast):
             self.reset()
             return OverlayFrame("LOST", m_state, None, measured_pose, 0.0, 0, False, reason or ("mask_empty" if not mask_ok else "lost"))
 

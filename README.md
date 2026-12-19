@@ -1,5 +1,25 @@
 # VisualizeIt
 
+## Run VisualizeIT AR Studio locally
+
+On Windows, double-click **[Start_VisualizeIT_Studio.bat](Start_VisualizeIT_Studio.bat)**. Leave the terminal open and use [http://127.0.0.1:8765/](http://127.0.0.1:8765/). The launcher uses `.venv` when present, then the current user's Python 3.10 installation, then `python` on PATH. To start without opening a browser or choose another port, run `./Start_VisualizeIT_Studio.bat --no-open --port 8766`.
+
+For a fresh Windows environment, run these commands from the repository root with Python 3.10 and a working OpenGL graphics driver:
+
+```powershell
+py -3.10 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install numpy==1.25.1 scipy==1.14.0 Pillow==10.0.0 opencv-python==4.10.0.84 moderngl==5.9.0 glcontext==2.5.0
+.\Start_VisualizeIT_Studio.bat
+```
+
+1. With recordings in `.cache/hd-showcase`, pick **Demo clip** → **Prepare smooth playback**. After analysis, pause and scrub to a frame. Without the optional clip cache, choose **Camera / photo** → **Open photo**, select the surface type and width, draw a box around a textured area and choose **Lock selection**.
+2. Choose **Flat decal**, enter `neon shield` and click **Generate design**. Drag the artwork to reposition it. **Foreground mask** and **Split view** let you inspect occlusion. The local design presets work without a provider key.
+3. Click **Save PNG** below the viewport to download the composited frame. The PNG link in the design panel exports the artwork alone.
+
+To verify the local server, renderer and playback cache, run `.\.venv\Scripts\python.exe -m unittest bench.test_studio_server bench.test_recorded_cache bench.test_gpu_overlay` in a separate terminal. See [recorded playback checks](bench/OFFLINE_PIPELINE.md#prepared-studio-playback) for the browser benchmark. Prepared playback uses cached measurements and is not a live-camera FPS test.
+
+## Other prototypes
+
 VisualizeIt explores how designs can be mapped onto 3D objects. The comparison viewer plays saved frames, masks, and poses from prerecorded footage; it does not track a live camera. The separate initialized prototype below provides PC frame processing and a browser camera client.
 
 Tracking and mapping results are experimental. Independent accuracy, broader object coverage, live performance, and phone validation remain unverified. The Unity mobile project is a deferred source scaffold, and the reconstruction server has not been implemented.

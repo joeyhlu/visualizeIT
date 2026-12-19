@@ -36,9 +36,14 @@ def _decal_patch(triangles, normals, origin, axes, size, max_angle_deg=55.):
     """Conservative triangle/chart overlap; a large face's center can miss the decal."""
     chart = (triangles - origin) @ axes
     extent = size * np.array([.5, .5, .92])
+    # Compare the three corners elementwise: same min/max values as reducing
+    # over axis 1, without NumPy's slow small-axis reductions.
+    a, b, c = chart[:, 0], chart[:, 1], chart[:, 2]
+    low = np.minimum(np.minimum(a, b), c) <= extent
+    high = np.maximum(np.maximum(a, b), c) >= -extent
     return ((normals @ axes[:, 2] >= math.cos(math.radians(max_angle_deg))) &
-            (chart.min(axis=1) <= extent).all(axis=1) &
-            (chart.max(axis=1) >= -extent).all(axis=1))
+            low[:, 0] & low[:, 1] & low[:, 2] &
+            high[:, 0] & high[:, 1] & high[:, 2])
 
 
 def make_cad_decal(

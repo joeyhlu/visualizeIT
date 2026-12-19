@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import cv2
 import numpy as np
@@ -10,12 +11,44 @@ from .cad_onboarding import _TexturedRenderer
 from .fast_tracker import PredictiveRigidTracker, _unmasked_pixels
 from .gpu_model_overlay import SurfaceMount
 from .motion_model import OverlayPolicy, OverlayStateMachine
-from .relocalizer import (HybridRelocalizingTracker, MultiViewRelocalizer,
+from .relocalizer import (_accepted, HybridRelocalizingTracker, MultiViewRelocalizer,
                           ReferenceView, extract_rootsift, rasterize_surface_points)
 from .tracker import TrackingResult
 
 
 _PLANAR_REPROJECTION_PX = 2.5
+
+
+def _planar_inlier_bound(xy, px, threshold, need=None):
+    """Upper bound on homography inliers; it only ever overstates.
+
+    A homography maps one source point to one pixel, so matches sharing a
+    source point can all be inliers only inside a 2*threshold window on each
+    image axis. Sort-and-window counting keeps this O(n log n).
+    """
+    _, inverse, counts = np.unique(np.asarray(xy, np.float64), axis=0,
+                                   return_inverse=True, return_counts=True)
+    bound = len(counts)
+    if need is not None and bound >= need:
+        return bound
+    inverse = inverse.ravel()
+    multi = counts[inverse] > 1
+    if not multi.any():
+        return bound
+    group, px = inverse[multi], np.asarray(px, np.float64)[multi]
+    limit = 2 * threshold + 1e-3
+    best = None
+    for axis in (0, 1):
+        value = px[:, axis] - px[:, axis].min()
+        key = group * (value.max() + 2 * limit) + value
+        order = np.argsort(key)
+        key, g = key[order], group[order]
+        within = np.searchsorted(key, key + limit, side='right') - np.arange(len(key))
+        top = np.zeros(len(counts), np.int64)
+        np.maximum.at(top, g, within)
+        best = top if best is None else np.minimum(best, top)
+    shared = counts > 1
+    return bound + int(best[shared].sum()) - int(shared.sum())
 
 
 def _visible_patch_support(reference, live, valid):
@@ -215,7 +248,13 @@ def _planar_points(pixels, K, pose):
     return pts
 
 
-def _synthesize_views(verts, uvs, faces, texture, rgb, bbox, K, pose):
+# Opt-in steep pitch coverage for live cameras. These auxiliary views feed the
+# SIFT reference bank only; the capped ORB bank never sees them.
+LIVE_PITCH_DEG = 50.
+LIVE_PITCH_VIEW_IDS = ('live_pitch_down', 'live_pitch_up')
+
+
+def _synthesize_views(verts, uvs, faces, texture, rgb, bbox, K, pose, *, live_coverage=False):
     h, w = rgb.shape[:2]
     # Keep the exact photograph as view zero; all remaining views are front-side
     # rotations of that same surface, including two near/far scale pairs.
@@ -232,6 +271,10 @@ def _synthesize_views(verts, uvs, faces, texture, rgb, bbox, K, pose):
         combos += [(yaw, pitch, scale) for yaw, pitch, scale in
                    ((0., 0., .80), (0., 0., 1.25), (-25., 0., .87),
                     (25., 0., 1.16), (0., -15., .86), (0., 15., 1.18))]
+        names = [None] * len(combos)
+        if live_coverage:
+            combos += [(0., -LIVE_PITCH_DEG, 1.), (0., LIVE_PITCH_DEG, 1.)]
+            names += list(LIVE_PITCH_VIEW_IDS)
         for idx, (yaw, pitch, scale) in enumerate(combos):
             T = pose.copy()
             ry, rx = math.radians(yaw), math.radians(pitch)
@@ -250,7 +293,8 @@ def _synthesize_views(verts, uvs, faces, texture, rgb, bbox, K, pose):
             else:
                 raw = renderer._render(Ks, T[:3, :3], T[:3, 3], (sw, sh), (sw, sh))
                 gray = cv2.cvtColor(raw[..., :3], cv2.COLOR_RGB2GRAY)
-                views.append((gray, T, Ks.copy(), raw[..., 3].copy(), f'synthetic_{idx:02d}'))
+                views.append((gray, T, Ks.copy(), raw[..., 3].copy(),
+                              names[idx] or f'synthetic_{idx:02d}'))
     return views
 
 
@@ -262,7 +306,8 @@ class InstantSurfaceTarget:
                       bbox_xyxy: tuple[int, int, int, int], *,
                       physical_width_m: float = .12, shape: str = 'planar',
                       fps_hint: float = 30., async_mode: bool = False,
-                      max_query_features: int = 1800) -> 'InstantSurfaceTarget':
+                      max_query_features: int = 1800,
+                      live_coverage: bool = False) -> 'InstantSurfaceTarget':
         rgb = np.asarray(rgb)
         K = np.asarray(K, dtype=np.float64)
         if rgb.ndim != 3 or rgb.shape[2] != 3 or rgb.dtype != np.uint8:
@@ -323,7 +368,15 @@ class InstantSurfaceTarget:
         obj._prev_obj = points[valid].copy()
         obj._last_pose = pose.copy()
         obj._identity_disputed = False
+        obj._chain_streak = 0
+        obj._chain_run = 0
+        obj._chain_adjacent = False
+        obj._prev_excluded = False
+        obj._observed_loss_s = 0.
+        obj._observed_loss_frames = 0
+        obj._sustained_loss = False
         obj._flow_gap = False
+        obj._reanchored = False
         if shape == 'cylinder':
             # Small, fixed lock-frame patch around the mount. Approximate only
             # this central region by its tangent plane, never the full cylinder.
@@ -336,8 +389,10 @@ class InstantSurfaceTarget:
             obj._anchor_plane = np.linalg.inv(K @ np.column_stack((pose[:3, :2], t))) @ np.array(
                 [[1., 0., center[0]], [0., 1., center[1]], [0., 0., 1.]])
             obj._prepare_cylinder_artwork()
+        live_bank = bool(live_coverage) and shape == 'cylinder'
         views = _synthesize_views(obj.verts, obj.uvs, obj.faces, obj.texture_rgb,
-                                  rgb, obj._bbox, K, pose)
+                                  rgb, obj._bbox, K, pose,
+                                  live_coverage=live_bank)
         # In resampled views a dense texture can saturate a small raw ORB cap
         # before quotas see the weaker cells. Use the snapshot candidate budget
         # there too, while keeping only 300 features per synthetic view.
@@ -370,8 +425,11 @@ class InstantSurfaceTarget:
             roi = np.s_[oy:bottom + 32, ox:right + 32]
             bounds = (left - ox, top - oy, right - ox, bottom - oy)
             orb_limit = 1200 if snapshot else 300
-            kps, desc = orb.detectAndCompute(im[roi], (mask if snapshot else msk)[roi])
-            kps, desc = _select_spatially_distributed_features(kps, desc, bounds, max_features=orb_limit)
+            if view_id in LIVE_PITCH_VIEW_IDS:
+                kps, desc = (), None
+            else:
+                kps, desc = orb.detectAndCompute(im[roi], (mask if snapshot else msk)[roi])
+                kps, desc = _select_spatially_distributed_features(kps, desc, bounds, max_features=orb_limit)
             if kps:
                 ok, pts = lift(kps, T, ki, im, (ox, oy))
                 if snapshot:
@@ -406,7 +464,9 @@ class InstantSurfaceTarget:
                                         descriptor_inliers=len(obj._prev_px))
         obj.relocalizer = MultiViewRelocalizer(references, obj.verts,
                                                max_query_features=max_query_features,
-                                               use_shortlist=False, top_k_views=4)
+                                               use_shortlist=False, top_k_views=4,
+                                               # Live pitch views must not newly enable the >=16-view prior crop.
+                                               allow_prior_crop=not live_bank)
         obj.hybrid = HybridRelocalizingTracker(obj.fast, obj.relocalizer,
                                                obj.verts, obj.faces, async_mode=async_mode)
         # Seed the presentation layer twice, as a confirmed snapshot lock.
@@ -452,15 +512,73 @@ class InstantSurfaceTarget:
         supported = _visible_patch_support(reference, gray[y, x], valid)
         return supported.sum() >= max(4, .2*len(pixels))
 
-    def _planar_acquire(self, gray, K, exclude_mask=None):
-        query_px, query_desc = extract_rootsift(
-            gray, mask=None if exclude_mask is None else ~exclude_mask,
-            max_features=self.relocalizer.max_query_features)
+    def _reverse_eligible(self, exclude_mask):
+        """Reverse LOCK->live search: live, soon after a real observed loss, not sustained."""
+        return bool(not self.overlay.policy.allow_unmeasured_render and not self._identity_disputed
+                    and not self._sustained_loss and self._observed_loss_frames >= 1
+                    and self.overlay.state in ('LOST', 'RECOVERING') and not self._prev_excluded
+                    and (exclude_mask is None or not exclude_mask.any()))
+
+    def _planar_acquire(self, gray, K, exclude_mask=None, *, reverse=False):
+        cached = getattr(self, '_query_cache', None)
+        if exclude_mask is None and cached is not None and cached[0] is gray:
+            query_px, query_desc = cached[1:]
+        else:
+            query_px, query_desc = extract_rootsift(
+                gray, mask=None if exclude_mask is None else ~exclude_mask,
+                max_features=self.relocalizer.max_query_features)
         if exclude_mask is not None:
             keep = _unmasked_pixels(query_px, exclude_mask)
             query_px, query_desc = query_px[keep], query_desc[keep]
         if len(query_desc) < 12:
             return None
+        for q, pts in self._lock_forward_matches(query_px, query_desc):
+            proposal = self._planar_solve(q, pts, K, prune=True)
+            if proposal is not None and self._visible_print(gray, K, proposal, exclude_mask):
+                return proposal
+        matcher = cv2.BFMatcher(cv2.NORM_L2)
+        if not (reverse and self._reverse_eligible(exclude_mask)):
+            return None
+        # Live miss only: ask each LOCK descriptor for its two nearest live features
+        # (reference->live), keeping the same ratio and one match per coordinate on
+        # both sides. Same solver and visibility gate; downstream identity gates apply.
+        for view in self.relocalizer.views:
+            if len(view.descriptors) < 12:
+                continue
+            matches = matcher.knnMatch(view.descriptors, query_desc, k=2)
+            good = [a for pair in matches if len(pair) == 2 for a, b in [pair]
+                    if a.distance < .78 * b.distance]
+            if len(good) < 12:
+                continue
+            seen_ref, seen_live, unique = set(), set(), []
+            for a in sorted(good, key=lambda m: m.distance):
+                kr = tuple(np.rint(view.points_3d[a.queryIdx][:2] * 1e5).astype(np.int64))
+                kl = tuple(np.rint(query_px[a.trainIdx]).astype(int))
+                if kr in seen_ref or kl in seen_live:
+                    continue
+                seen_ref.add(kr); seen_live.add(kl); unique.append(a)
+            if len(unique) < 12:
+                continue
+            q = query_px[[a.trainIdx for a in unique]]
+            pts = view.points_3d[[a.queryIdx for a in unique]]
+            if not (np.isfinite(q).all() and np.isfinite(pts).all()):
+                continue
+            proposal = self._planar_solve(q, pts, K, prune=True)
+            if proposal is not None and self._visible_print(gray, K, proposal, exclude_mask):
+                return proposal
+        return None
+    def _chain_allowed(self, gray, exclude_mask):
+        """Live, timed, consecutive, unmasked continuation of an established track."""
+        return not (not len(self._prev_px) or self._prev_K is None or self._identity_disputed
+                    or not self._chain_adjacent or self._chain_streak < 2
+                    or self.overlay.policy.allow_unmeasured_render
+                    or self._prev_gray.shape != gray.shape
+                    or self.overlay.state != 'TRACKING' or self._prev_excluded
+                    or self._chain_run >= 3
+                    or (exclude_mask is not None and exclude_mask.any()))
+
+    def _lock_forward_matches(self, query_px, query_desc):
+        """Per LOCK view, the ratio-tested live->view matches (12+) as (pixels, points)."""
         matcher = cv2.BFMatcher(cv2.NORM_L2)
         for view in self.relocalizer.views:
             if len(view.descriptors) < 12:
@@ -470,20 +588,284 @@ class InstantSurfaceTarget:
                     if a.distance < .78 * b.distance]
             if len(good) < 12:
                 continue
-            q = query_px[[a.queryIdx for a in good]]
-            pts = view.points_3d[[a.trainIdx for a in good]]
-            proposal = self._planar_solve(q, pts, K)
-            if proposal is not None and self._visible_print(gray, K, proposal, exclude_mask):
-                return proposal
-        return None
+            yield (query_px[[a.queryIdx for a in good]],
+                   view.points_3d[[a.trainIdx for a in good]])
 
     @staticmethod
-    def _planar_solve(px, points, K):
+    def _distinct_support(fit, need=12):
+        """Finite fit with at least `need` distinct rounded pixels and object points."""
+        pixels, points = np.asarray(fit[3]), np.asarray(fit[4])
+        return bool(np.isfinite(pixels).all() and np.isfinite(points).all()
+                    and len({tuple(p) for p in np.rint(pixels).astype(int)}) >= need
+                    and len({tuple(p) for p in np.rint(points[:, :2] * 1e5).astype(np.int64)}) >= need)
+
+    def _lock_agrees(self, gray, K, accept):
+        """True once one plausible, distinct original LOCK fit satisfies `accept(R, t)`."""
+        cached = getattr(self, '_query_cache', None)
+        if cached is not None and cached[0] is gray:
+            query_px, query_desc = cached[1:]
+        else:
+            query_px, query_desc = extract_rootsift(
+                gray, mask=None, max_features=self.relocalizer.max_query_features)
+            self._query_cache = (gray, query_px, query_desc)
+        if len(query_desc) < 12:
+            return False
+        for q, pts in self._lock_forward_matches(query_px, query_desc):
+            fit = self._planar_solve(q, pts, K, prune=True)
+            if (fit is not None and self._distinct_support(fit)
+                    and self._plausible_step(fit[1], fit[2]) and accept(fit[1], fit[2])):
+                return True
+        return False
+
+    def _planar_short_flow(self, gray, K, exclude_mask=None):
+        """Re-run LK on the same carried points with a 7 px window.
+
+        Only after the ordinary 21 px flow and the descriptor chain both failed on
+        a live, timed, adjacent, unmasked, undisputed track. It uses the ordinary
+        1 px forward-backward test, solver and step plausibility, then needs
+        confirmation from current pixels: either the prior face's own detail
+        (away from the fitted keypoints) agrees, or an original LOCK descriptor
+        fit with a plausible step agrees within 4% of the face extent. The
+        downstream identity gates still apply to the result.
+        """
+        if not self._chain_allowed(gray, exclude_mask) or len(self._prev_px) < 12:
+            return None
+        start = np.asarray(self._prev_px, np.float32).reshape(-1, 1, 2)
+        win = (7, 7)
+        nxt, ok, _ = cv2.calcOpticalFlowPyrLK(self._prev_gray, gray, start, None,
+                                               winSize=win, maxLevel=3)
+        if nxt is None:
+            return None
+        back, reverse, _ = cv2.calcOpticalFlowPyrLK(gray, self._prev_gray, nxt, None,
+                                                     winSize=win, maxLevel=3)
+        if back is None:
+            return None
+        good = ((ok.ravel() > 0) & (reverse.ravel() > 0) &
+                (np.linalg.norm(back.reshape(-1, 2) - self._prev_px, axis=1) < 1.0))
+        fit = self._planar_solve(nxt.reshape(-1, 2)[good], self._prev_obj[good], K)
+        if fit is None or not self._plausible_step(fit[1], fit[2]):
+            return None
+        # A fit with no supported overlap with the prior print must not pre-empt acquire.
+        if self._planar_disjoint(K, fit[1], fit[2], fit[3]):
+            return None
+        # Merged tracks can duplicate a point: demand distinct support on both sides.
+        if not self._distinct_support(fit):
+            return None
+        if self._chain_detail_agrees(gray, K, fit):
+            return fit
+        lo, hi = self.verts[:, :2].min(axis=0), self.verts[:, :2].max(axis=0)
+        corners = np.array([[x, y, 0.] for x in (lo[0], hi[0]) for y in (lo[1], hi[1])])
+
+        def project(R, t):
+            q = (corners @ R.T + t) @ K.T
+            return None if (q[:, 2] <= 0).any() else q[:, :2] / q[:, 2:]
+        mine = project(fit[1], fit[2])
+        if mine is None:
+            return None
+        size = min(float(np.ptp(mine, axis=0).max()), float(max(gray.shape)))
+
+        def agrees(R, t):
+            other = project(R, t)
+            return other is not None and np.linalg.norm(other - mine, axis=1).max() <= .04 * size
+        return fit if self._lock_agrees(gray, K, agrees) else None
+
+    def _prev_query_rows(self, mask, limit):
+        """Previous-image rows filtered from the stored full query, or None to extract.
+
+        Only valid for the same image object, settings and an untruncated full
+        query (a masked SIFT run could otherwise keep different top-N rows).
+        """
+        pq = getattr(self, '_prev_query', None)
+        if (pq is None or pq[0] is not self._prev_gray or pq[3] != limit
+                or self._prev_excluded or self._identity_disputed or len(pq[1]) >= limit):
+            return None
+        px = pq[1]
+        h, w = mask.shape
+        if not len(px) or not np.isfinite(px).all() or not np.isfinite(pq[2]).all():
+            return None
+
+        def keep_at(dx, dy):
+            i = np.rint(px[:, 0] + dx).astype(np.int64)
+            j = np.rint(px[:, 1] + dy).astype(np.int64)
+            ok = (i >= 0) & (i < w) & (j >= 0) & (j < h)
+            out = np.zeros(len(px), bool)
+            out[ok] = mask[j[ok], i[ok]] > 0
+            return out
+
+        keep = keep_at(0., 0.)
+        # Every rounding of x/y +/- 1e-3 must give the same binary decision.
+        for dx in (-1e-3, 0., 1e-3):
+            for dy in (-1e-3, 0., 1e-3):
+                if not np.array_equal(keep_at(dx, dy), keep):
+                    return None
+        return px[keep], pq[2][keep]
+
+    def _planar_chain(self, gray, K, exclude_mask=None):
+        """Continue a live measured track by matching the last accepted image.
+
+        Frame-to-frame descriptors survive grazing views that the frontal LOCK
+        views cannot reach, and LK cannot follow large steps. Only a live,
+        explicitly timed, consecutive, unmasked continuation of an established
+        track may use it, never across a dispute, reset or first lock. The fit
+        must agree with the prior face's pixels away from the matched keypoints;
+        the existing identity gates still apply to it afterwards.
+        """
+        if not self._chain_allowed(gray, exclude_mask):
+            return None
+        pose, prevK = self._last_pose, self._prev_K
+        face = (self.verts @ pose[:3, :3].T + pose[:3, 3]) @ prevK.T
+        if (face[:, 2] <= 0).any():
+            return None
+        hull = cv2.convexHull((face[:, :2] / face[:, 2:]).astype(np.float32))
+        mask = np.zeros(self._prev_gray.shape, np.uint8)
+        cv2.fillConvexPoly(mask, np.rint(hull).astype(np.int32).reshape(-1, 2), 255)
+        limit = self.relocalizer.max_query_features
+        reused = self._prev_query_rows(mask, limit)
+        if reused is not None:
+            old_px, old_desc = reused
+        else:
+            old_px, old_desc = extract_rootsift(self._prev_gray, mask=mask, max_features=limit)
+        new_px, new_desc = extract_rootsift(gray, mask=None, max_features=limit)
+        self._query_cache = (gray, new_px, new_desc)  # reused by an unmasked acquire
+        if len(old_desc) < 12 or len(new_desc) < 12:
+            return None
+        matches = cv2.BFMatcher(cv2.NORM_L2).knnMatch(old_desc, new_desc, k=2)
+        good = [a for pair in matches if len(pair) == 2 for a, b in [pair]
+                if a.distance < .78 * b.distance]
+        # One match per coordinate in each set: duplicate keypoints (multiple
+        # orientations) must not inflate the inlier count.
+        seen_old, seen_new, unique = set(), set(), []
+        for a in sorted(good, key=lambda m: m.distance):
+            ko = tuple(np.rint(old_px[a.queryIdx]).astype(int))
+            kn = tuple(np.rint(new_px[a.trainIdx]).astype(int))
+            if ko in seen_old or kn in seen_new:
+                continue
+            seen_old.add(ko); seen_new.add(kn); unique.append(a)
+        if len(unique) < 12:
+            return None
+        pts = _planar_points(old_px[[a.queryIdx for a in unique]], prevK, pose)
+        if not np.isfinite(pts).all():
+            return None
+        fit = self._planar_solve(new_px[[a.trainIdx for a in unique]], pts, K, prune=True)
+        if (fit is None or not self._plausible_step(fit[1], fit[2])
+                or not self._chain_detail_agrees(gray, K, fit)):
+            return None
+        return fit
+
+    def _plausible_step(self, R, t):
+        """One-frame SE3 step: under ~32 degrees and 15% of the camera distance."""
+        old = self._last_pose
+        return bool(np.trace(old[:3, :3].T @ R) > 2.7 and
+                    np.linalg.norm(old[:3, 3] - t) < .15 * t[2])
+
+    def _scene_continues(self, gray, K, fit):
+        """Veto only: same scene as the last accepted frame, else strict LOCK agreement."""
+        from .recorded_tracking import _continuous
+        try:
+            if _continuous(self._prev_gray, gray):
+                return True
+        except AttributeError:  # no flow available: no scene evidence
+            pass
+        return bool(self._snapshot_agrees(gray, K, fit[1], fit[2], None))
+    def _implausible_step_ok(self, gray, K, R, t, exclude_mask, flow):
+        """Live implausible step: same scene (and print, for descriptors) or a strong LOCK return.
+
+        An ordinary LK flow fit keeps its verified observations, so scene
+        continuity of the whole image suffices. A descriptor fit must also put
+        its centre inside the previous projected print. Masked frames and cuts
+        need strict LOCK agreement, else the step is disputed.
+        """
+        masked = self._prev_excluded or (exclude_mask is not None and exclude_mask.any())
+        if not masked and t[2] > 0 and self._prev_K is not None:
+            inside = flow
+            if not inside:
+                face = (self.verts @ self._last_pose[:3, :3].T + self._last_pose[:3, 3]) @ self._prev_K.T
+                centre = (K @ t)[:2] / t[2]
+                inside = bool((face[:, 2] > 0).all() and cv2.pointPolygonTest(
+                    cv2.convexHull((face[:, :2] / face[:, 2:]).astype(np.float32)),
+                    (float(centre[0]), float(centre[1])), False) >= 0)
+            if inside:
+                from .recorded_tracking import _continuous
+                if _continuous(self._prev_gray, gray):
+                    return True
+        return self._snapshot_agrees(gray, K, R, t, exclude_mask)
+
+    def _chain_detail_agrees(self, gray, K, fit):
+        """Check prior-face detail away from the keypoints that drove the fit."""
+        scores = self._chain_detail_scores(gray, K, fit, 8)
+        if scores is None:
+            return False
+        if len(scores) >= 4:
+            return bool(np.mean(scores > .5) > .5)
+        # Sparse original sample (1-3 usable sites, every one agreeing): the same
+        # test on the full fit at 16x16 needs >= 4 textured sites that are also
+        # separated by >= 11 px in both images. No original evidence is overridden.
+        if not len(scores) or (scores <= .5).any() or not self._distinct_support(fit):
+            return False
+        more = self._chain_detail_scores(gray, K, fit, 16, spread=True)
+        return bool(more is not None and len(more) >= 4 and np.mean(more > .5) > .5
+                    and np.median(more) >= .8)
+
+    def _chain_detail_scores(self, gray, K, fit, steps, spread=False):
+        """Prior-face detail correlations on a steps x steps grid; None if degenerate."""
+        pose, prevK = self._last_pose, self._prev_K
+        _, R, t, pixels, pts = fit
+        M0 = prevK @ np.column_stack((pose[:3, :2], pose[:3, 3]))
+        M1 = K @ np.column_stack((R[:, :2], t))
+        try:
+            H = M1 @ np.linalg.inv(M0)
+        except np.linalg.LinAlgError:
+            return None
+        lo, hi = self.verts[:, :2].min(axis=0), self.verts[:, :2].max(axis=0)
+        grid = np.linspace(.1, .9, steps)
+        plane = np.array([lo + (hi - lo) * (u, v) for v in grid for u in grid])
+        hom = (M0 @ np.column_stack((plane, np.ones(len(plane)))).T).T
+        prev_c = hom[:, :2] / hom[:, 2:]
+        used_prev = (M0 @ np.column_stack((pts[:, :2], np.ones(len(pts)))).T).T
+        used_prev = used_prev[:, :2] / used_prev[:, 2:]
+        dy, dx = np.mgrid[-5:6, -5:6]
+        h, w = gray.shape
+        scores, chosen = [], []
+        support = cv2.convexHull(used_prev.astype(np.float32))
+        for c in prev_c:
+            if len(support) < 3 or cv2.pointPolygonTest(support, (float(c[0]), float(c[1])), False) < 0:
+                continue
+            if np.linalg.norm(used_prev - c, axis=1).min() < 8 or np.linalg.norm(pixels - (cv2.perspectiveTransform(
+                    c.reshape(1, 1, 2).astype(np.float64), H)[0, 0]), axis=1).min() < 8:
+                continue
+            x = np.rint(c[0]).astype(int) + dx.ravel()
+            y = np.rint(c[1]).astype(int) + dy.ravel()
+            if x.min() < 0 or y.min() < 0 or x.max() >= w or y.max() >= h:
+                continue
+            a = self._prev_gray[y, x].astype(np.float32)
+            if a.std() < 15:
+                continue
+            q = cv2.perspectiveTransform(np.stack((x, y), -1).reshape(-1, 1, 2).astype(np.float64), H)[:, 0]
+            if (not np.isfinite(q).all() or (q < 0).any() or (q[:, 0] >= w - 1).any()
+                    or (q[:, 1] >= h - 1).any()):
+                continue
+            if spread:
+                # Chosen before the new pixels are read: separated in both images.
+                here = q[len(q) // 2]
+                if any(np.abs(c - r).max() < 11 or np.abs(here - s).max() < 11 for r, s in chosen):
+                    continue
+                chosen.append((c, here))
+            b = cv2.remap(gray, q.reshape(1, -1, 2).astype(np.float32), None, cv2.INTER_LINEAR).ravel().astype(np.float32)
+            a -= a.mean(); b -= b.mean()
+            scores.append(float((a * b).mean() / (a.std() * max(b.std(), 8))))
+        return np.array(scores)
+
+    @staticmethod
+    def _planar_solve(px, points, K, *, prune=False):
         if len(points) < 12:
             return None
         # Robust homography first rejects independent outliers without inventing
         # depth relief; IPPE then solves the true coplanar 3D-to-2D pose.
         xy = np.ascontiguousarray(points[:, :2], dtype=np.float64)
+        need = max(12, int(np.ceil(.48 * len(points))))
+        if prune and _planar_inlier_bound(xy, px, _PLANAR_REPROJECTION_PX, need) < need:
+            # RANSAC cannot reach the inlier floor; skip its degenerate resampling.
+            return None
         H, inlier_mask = cv2.findHomography(xy, np.ascontiguousarray(px, np.float64),
                                              cv2.RANSAC, _PLANAR_REPROJECTION_PX)
         if H is None or inlier_mask is None:
@@ -728,9 +1110,34 @@ class InstantSurfaceTarget:
             return candidate
         return tracked
 
+    def _account_planar_loss(self, result, dt):
+        """Track how long the print has been continuously observed as lost.
+
+        Only consecutive failed observations count (an isolated time gap with
+        no failure does not), measured in capture time (nominal frame time when
+        untimed). Beyond the overlay's coast+fade horizon a repeated panel can
+        no longer be told from the original by recent continuity, so the next
+        cold relock must pass the strict distributed identity check.
+        """
+        if result.state == 'tracking':
+            self._observed_loss_s = 0.
+            self._observed_loss_frames = 0
+            self._sustained_loss = False
+            return
+        if self._observed_loss_frames:
+            self._observed_loss_s += max(0., dt)
+        self._observed_loss_frames += 1
+        policy = self.overlay.policy
+        horizon = max(policy.max_static_coast_s, policy.max_coast_s) + policy.fade_out_frames / 15.
+        if self._observed_loss_frames >= 3 and self._observed_loss_s > horizon:
+            self._sustained_loss = True
+
     def _planar_update(self, gray, K, frame_id, exclude_mask=None):
         result = None
         flow = points = None
+        chained = False
+        descriptor = False
+        had_prev = len(self._prev_px) > 0
         if len(self._prev_px) >= 12:
             previous = np.asarray(self._prev_px, np.float32).reshape(-1, 1, 2)
             next_px, ok, _ = cv2.calcOpticalFlowPyrLK(self._prev_gray, gray, previous,
@@ -748,22 +1155,72 @@ class InstantSurfaceTarget:
                     if result is not None and not self._visible_print(gray, K, result, exclude_mask):
                         result = None
         if result is not None:
+            tracked = result
             result = self._check_planar_extrapolation(gray, K, result, flow, points, exclude_mask)
+            descriptor = result is not tracked
         else:
-            result = self._planar_acquire(gray, K, exclude_mask)
+            descriptor = True
+            result = None
+            if len(self._prev_px) >= 12:
+                # Frame-to-frame continuation first; same gates as any descriptor fit.
+                result = self._planar_chain(gray, K, exclude_mask)
+                if result is not None and not self._visible_print(gray, K, result, exclude_mask):
+                    result = None
+            chained = result is not None
+            if result is None:
+                result = self._planar_acquire(gray, K, exclude_mask, reverse=True)
+                # An existing plausible acquisition wins; only a missing or implausible
+                # one lets the confirmed short-window flow try the carried points.
+                if result is None or not self._plausible_step(result[1], result[2]):
+                    short = self._planar_short_flow(gray, K, exclude_mask)
+                    if short is not None and self._visible_print(gray, K, short, exclude_mask):
+                        result, chained = short, True
+            if (result is not None and had_prev and self._chain_adjacent
+                    and self._chain_streak >= 2 and not self._identity_disputed
+                    and not self.overlay.policy.allow_unmeasured_render
+                    and self.overlay.state == 'TRACKING' and not self._prev_excluded
+                    and (exclude_mask is None or not exclude_mask.any())
+                    and self._prev_gray.shape == gray.shape
+                    and not self._scene_continues(gray, K, result)):
+                # Any fallback descriptor fit (chain, short flow or LOCK) after the ordinary flow failed
+                # may not cross a scene cut, however plausible its step and overlap.
+                self._identity_disputed = True
+                self.overlay.reset()
+                result = None
             if result is not None and flow is not None and self._competing_face(
                     gray, K, result, flow, points, exclude_mask):
                 self._identity_disputed = True
                 self.overlay.reset()
                 result = None
+        # Live measured continuation only: an implausible one-frame step must
+        # keep the same printed surface, else it is disputed (default path unchanged).
+        if (result is not None and had_prev and self._chain_adjacent
+                and not self.overlay.policy.allow_unmeasured_render
+                and self.overlay.state == 'TRACKING'
+                and not self._plausible_step(result[1], result[2])
+                and not self._implausible_step_ok(gray, K, result[1], result[2], exclude_mask,
+                                                  not descriptor)):
+            self._identity_disputed = True
+            self.overlay.reset()
+            result = None
         # Either solver can follow only the repeated half of a panel. Without
         # supported overlap, accept a jump only if the current print agrees.
         if result is not None and (self._identity_disputed or not len(self._prev_px) or
                                    self._planar_disjoint(K, result[1], result[2], result[3])):
             rival = (self._identity_disputed and self._planar_disjoint(K, result[1], result[2], result[3])
                      and self._disputed_face_visible(gray, K, exclude_mask))
-            if not rival and self._snapshot_agrees(gray, K, result[1], result[2], exclude_mask,
-                                                   after_gap=not self._identity_disputed):
+            agreed = not rival
+            if agreed:
+                # The gap rule demands per-region majorities; the strict rule
+                # demands distributed high agreement. After a sustained observed
+                # loss the original must satisfy BOTH (never either alone).
+                if self._identity_disputed:
+                    agreed = self._snapshot_agrees(gray, K, result[1], result[2], exclude_mask)
+                else:
+                    agreed = self._snapshot_agrees(gray, K, result[1], result[2], exclude_mask, after_gap=True)
+                    if agreed and self._sustained_loss:
+                        agreed = self._snapshot_agrees(gray, K, result[1], result[2], exclude_mask)
+            if agreed:
                 self._identity_disputed = False
             else:
                 self.overlay.reset()
@@ -773,6 +1230,8 @@ class InstantSurfaceTarget:
             # convincing stale homography. Reacquire from the snapshot.
             self._prev_px = self._prev_px[:0]
             self._prev_obj = self._prev_obj[:0]
+            self._prev_query = None
+            self._chain_streak = 0
             return TrackingResult(frame_id, 'lost', 'planar_homography_unverified', None, None,
                                   {'inliers': 0, 'poseSource': 'none'})
         median, R, t, pixels, pts = result
@@ -780,7 +1239,20 @@ class InstantSurfaceTarget:
         pose[:3, :3], pose[:3, 3] = R, t
         self._last_pose = pose
         self._remember_face(K, exclude_mask)
+        self._chain_streak += 1
+        self._chain_run = self._chain_run + 1 if chained else 0
+        self._prev_excluded = exclude_mask is not None and bool(exclude_mask.any())
         self._prev_gray = gray.copy()
+        cached = getattr(self, '_query_cache', None)
+        # One unmasked full query of exactly this accepted image, keyed by the
+        # fresh _prev_gray object so any later replacement invalidates it.
+        self._prev_query = None
+        if (exclude_mask is None
+                and not self.overlay.policy.allow_unmeasured_render
+                and cached is not None and cached[0] is gray
+                and len(cached[1]) < self.relocalizer.max_query_features):
+            self._prev_query = (self._prev_gray, cached[1], cached[2],
+                                self.relocalizer.max_query_features)
         self._prev_px = pixels.copy()
         self._prev_obj = pts.copy()
         return TrackingResult(frame_id, 'tracking', None, R, t,
@@ -829,6 +1301,7 @@ class InstantSurfaceTarget:
     def _reject_cylinder_lock(self):
         """Purge rejected evidence without restarting the stream's descriptor cadence."""
         self.overlay.reset()
+        self._reanchored = False
         iteration = self.hybrid.fast.iteration
         self.hybrid.reset()  # Discard flow, pose prior and pending async generation.
         self.hybrid.fast.iteration = iteration
@@ -957,6 +1430,180 @@ class InstantSurfaceTarget:
         return TrackingResult(result.frame_id, result.state, result.reason, R, refined,
                               dict(result.statistics, anchorCorrelation=peak, anchorOffsetPixels=delta.tolist()))
 
+    def _guard_cylinder_support(self, rgb, gray, K, result, support, gap, frame_id, timestamp_s, dt, mask):
+        """One-time fresh descriptor reseed when flow support collapses and the print disagrees.
+
+        Runs only for a synchronous, live, timed, adjacent, unmasked measured update that
+        already passed every ordinary gate. Without an independent, validated solution
+        nothing changes (a reseeded lock that then collapses unverified is dropped).
+        """
+        stats = result.statistics
+        if stats.get('poseSource') != 'tracked':
+            self._reanchored = False
+            return result
+        flow = stats.get('flowInliers', 0)
+        if not (not self.overlay.policy.allow_unmeasured_render and not self.hybrid.async_mode
+                and mask is None and not gap and timestamp_s is not None
+                and self._last_frame_id is not None and self._last_frame_id + 1 == frame_id
+                and self._last_timestamp is not None and self._last_timestamp_frame_id == self._last_frame_id
+                and 0 < dt <= .25 and self.overlay.state == 'TRACKING'
+                and stats.get('freshInliers', 0) < 4 and support >= 24 and 12 <= flow < 2 * support / 3):
+            return result
+        agrees = self._cylinder_recovery_agrees(gray, K, result, None)
+        if self._anchor_conflicts == 0 and agrees:
+            return result  # the print still supports the tracked pose
+        fresh = self.relocalizer.relocalize(gray, K)
+        candidate = self._validated_fresh_pose(rgb, gray, K, result, fresh, frame_id)
+        if candidate is None:
+            registered = self._register_fresh_translation(rgb, gray, K, result, fresh, frame_id)
+            if registered is not None:
+                fresh = registered
+                candidate = self._validated_fresh_pose(rgb, gray, K, result, fresh, frame_id)
+        if candidate is None:
+            if self._reanchored and not agrees:
+                self._reject_cylinder_lock()
+                return TrackingResult(frame_id, 'lost', 'support_failed_recheck', None, None, stats)
+            return result
+        hybrid = self.hybrid  # the same synchronous reinit a hybrid relocalization performs
+        hybrid._seed_fast_from_pose(gray, K, fresh, frame_id, timestamp_s)
+        hybrid._remember_pose(candidate.rotation, candidate.translation, frame_id, timestamp_s)
+        hybrid._replenish_without_anchor = 0
+        hybrid._lock_support = fresh.inliers
+        hybrid._twin_tracks.clear()
+        self._anchor_conflicts = 0
+        self._reanchored = True
+        return candidate
+
+    def _register_fresh_translation(self, rgb, gray, K, result, fresh, frame_id):
+        """Subpixel translation-only repair of a fresh pose that fails only the central check.
+
+        The original fresh result must already be plausible, front facing, descriptor valid
+        and artwork consistent. The surrounding print ring (central patch held out) nominates
+        one unique shift, applied at most 1.5 px along its direction; depth and rotation never
+        change. The moved pose must keep all original descriptor geometry and is revalidated.
+        """
+        original = self._fresh_pose_candidate(result, fresh, frame_id, K)
+        if original is None or self._cylinder_artwork_conflicts(rgb, K, original, None):
+            return None
+        scale = max(1., gray.shape[0] / 720.)
+        R, t = original.rotation, original.translation
+        if self._fresh_geometry(fresh, K, R, t, scale) is None:
+            return None
+        r, outer = self._anchor_radius, self._anchor_patch.shape[0] // 2
+        if outer <= r:
+            return None
+        H = K @ np.column_stack((R[:, :2], t)) @ self._anchor_plane
+        y, x = np.mgrid[-outer:outer+1, -outer:outer+1]
+        ring = (np.abs(x) > r) | (np.abs(y) > r)
+        projected = np.stack((x[ring], y[ring], np.ones(int(ring.sum()))), axis=-1) @ H.T
+        if not np.isfinite(projected).all() or (projected[:, 2] <= 0).any():
+            return None
+        coords = (projected[:, :2] / projected[:, 2:]).astype(np.float32)
+        lock = self._anchor_patch[ring].astype(np.float32)
+        if lock.std() < 8:
+            return None
+        lock = (lock - lock.mean()) / lock.std()
+        h, w = gray.shape
+
+        def score(dx, dy):
+            q = coords + np.float32((dx, dy))
+            if q[:, 0].min() < 0 or q[:, 1].min() < 0 or q[:, 0].max() > w - 1 or q[:, 1].max() > h - 1:
+                return -1.
+            live = cv2.remap(gray, q.reshape(1, -1, 2), None, cv2.INTER_LINEAR).reshape(-1).astype(np.float32)
+            if live.std() < 8:
+                return -1.
+            return float((lock * (live - live.mean())).mean() / live.std())
+
+        cache = {}
+
+        def cached(dx, dy):
+            key = (round(dx, 3), round(dy, 3))
+            if key not in cache:
+                cache[key] = score(dx, dy)
+            return cache[key]
+
+        grid = range(-4, 5)
+        table = {(a, b): cached(a, b) for a in grid for b in grid}
+        (bx, by), best = max(table.items(), key=lambda kv: kv[1])
+        bx, by = float(bx), float(by)
+        for step in (.5, .25, .125):
+            cx, cy = bx, by
+            for i in (-1, 0, 1):
+                for j in (-1, 0, 1):
+                    a, b = cx + i * step, cy + j * step
+                    if a * a + b * b <= 4.5 ** 2:
+                        sc = cached(a, b)
+                        if sc > best:
+                            best, bx, by = sc, a, b
+        peak = math.hypot(bx, by)
+        rest = max((v for (a, b), v in table.items() if math.hypot(a - bx, b - by) > 1.5), default=-1.)
+        if peak < .25 or peak > 3.1 or best - rest < .08:
+            return None
+        k = min(1., 1.5 / peak)
+        dx, dy = bx * k, by * k
+        moved_score = cached(dx, dy)
+        if moved_score < .6 or moved_score - cached(0., 0.) < .1:
+            return None
+        # Live print sits at projection + (dx, dy): move the target there, depth fixed.
+        moved = t.copy()
+        moved[:2] += np.linalg.solve(K[:2, :2], np.array([dx, dy]) * t[2])
+        median = self._fresh_geometry(fresh, K, R, moved, scale)
+        if median is None:
+            return None
+        shifted = replace(fresh, translation=moved, median_reproj_px=median)
+        return shifted if self._validated_fresh_pose(rgb, gray, K, result, shifted, frame_id) is not None else None
+
+    @staticmethod
+    def _fresh_geometry(fresh, K, R, t, scale):
+        """Median reprojection error if every original inlier still fits, else None."""
+        pts = np.asarray(fresh.points_3d, np.float64)
+        pix = np.asarray(fresh.pixels, np.float64)
+        n = int(fresh.inliers)
+        if pts.shape != (n, 3) or pix.shape != (n, 2) or n < 16:
+            return None
+        if not (np.isfinite(pts).all() and np.isfinite(pix).all()):
+            return None
+        cam = pts @ R.T + t
+        if (cam[:, 2] <= 0).any():
+            return None
+        proj = cam @ K[:2].T / cam[:, 2:3]
+        err = np.linalg.norm(proj - pix, axis=1)
+        median = float(np.median(err))
+        if not np.isfinite(err).all() or err.max() > 3.5 * scale or median > 1.75 * scale:
+            return None
+        return median
+
+    def _validated_fresh_pose(self, rgb, gray, K, result, fresh, frame_id):
+        candidate = self._fresh_pose_candidate(result, fresh, frame_id, K)
+        if candidate is None:
+            return None
+        if (not self._cylinder_recovery_agrees(gray, K, candidate, None)
+                or self._cylinder_artwork_conflicts(rgb, K, candidate, None)):
+            return None
+        return candidate
+
+    def _fresh_pose_candidate(self, result, fresh, frame_id, K):
+        """Plausible, front-facing, descriptor-valid fresh pose (before print checks)."""
+        if not (_accepted(fresh) and fresh.inliers >= 16):
+            return None
+        R, t = np.asarray(fresh.rotation, np.float64), np.asarray(fresh.translation, np.float64).reshape(3)
+        if not (np.isfinite(R).all() and np.isfinite(t).all()) or t[2] <= 0 or R.shape != (3, 3):
+            return None
+        old, new = (K @ result.translation), K @ t
+        # Pose plausibility follows the planar step convention, scaled for a
+        # relock: under 60 degrees and 35% of the tracked camera distance. The artwork audit
+        # is skipped below 0.7 facing, so a fresh override must be at least that.
+        if (np.linalg.norm(new[:2] / new[2] - old[:2] / old[2]) > self._anchor_radius
+                or np.trace(result.rotation.T @ R) <= 2. or abs(result.translation[2] - t[2]) > .35 * result.translation[2]
+                or R[:, 2] @ t / np.linalg.norm(t) < .7):
+            return None
+        stats = {'correspondences': int(fresh.correspondences), 'inliers': int(fresh.inliers),
+                 'inlierRatio': float(fresh.inlier_ratio),
+                 'medianReprojectionErrorPixels': fresh.median_reproj_px,
+                 'poseSource': 'relocalized', 'anchorFreshPose': True,
+                 'trackingConfidence': 'relocalized_pnp_verified'}
+        return TrackingResult(frame_id, 'tracking', None, R.copy(), t.copy(), stats)
+
     def _prepare_cylinder_artwork(self):
         """Lift the inset lock grid once onto the estimated convex cylinder."""
         x0, y0, x1, y1 = self._bbox
@@ -1075,6 +1722,12 @@ class InstantSurfaceTarget:
                 and changed.sum() >= .75 * comparable.sum()
                 and correlation[comparable].mean() < .5)
 
+    def _grazing_acquisition_unsupported(self, gray, K, result, exclude_mask):
+        R, t = result.rotation, result.translation
+        if R[:, 2] @ t / np.linalg.norm(t) >= .4:
+            return False
+        return not self._cylinder_recovery_agrees(gray, K, result, exclude_mask)
+
     def _cylinder_recovery_agrees(self, gray, K, result, exclude_mask):
         # Flow can resume from an old frame after support collapse. A large
         # inlier count then only proves consistency with that same flow.
@@ -1152,12 +1805,25 @@ class InstantSurfaceTarget:
             if interrupted:
                 self._prev_px = self._prev_px[:0]
                 self._prev_obj = self._prev_obj[:0]
-            result = self._planar_update(gray, K, frame_id, exclude_mask)
+                self._prev_query = None
+            self._chain_adjacent = (not interrupted and timestamp_s is not None and
+                                    self._last_timestamp is not None and
+                                    self._last_frame_id is not None and
+                                    self._last_timestamp_frame_id == self._last_frame_id and
+                                    frame_id == self._last_frame_id + 1 and
+                                    0. < dt <= min(horizon, .25))
+            self._query_cache = None
+            try:
+                result = self._planar_update(gray, K, frame_id, exclude_mask)
+            finally:
+                self._query_cache = None
+            self._account_planar_loss(result, dt)
             # A weak print cannot inherit a lock or confirmation from before
             # the interruption. Keep this measurement as the new first vote.
             if (interrupted and result.state == 'tracking' and not self._snapshot_agrees(
                     gray, K, result.rotation, result.translation, exclude_mask, after_gap=False)):
                 self.overlay.reset()
+                self._chain_streak = self._chain_run = 0
             # Studio can opt into single-observation display after Reset.
             # Keep weaker gap matches as measurements for normal recovery.
             if (self.first_planar_policy is not None and self._last_frame_id is None
@@ -1171,9 +1837,11 @@ class InstantSurfaceTarget:
             if (self._last_frame_id is None and not self.hybrid.async_mode
                     and np.array_equal(rgb, self._snapshot_rgb)):
                 self.hybrid.fast.reset_temporal()
+            support = self.hybrid.fast._last_inliers
             result = self.hybrid.update(rgb, K, frame_id, timestamp_s=timestamp_s, **options)
             if result.state == 'tracking':
                 prior_conflicts = self._anchor_conflicts
+                gap = self._flow_gap
                 result = self._verify_cylinder_anchor(result, gray, K, exclude_mask)
                 if result.state == 'tracking':
                     stats = result.statistics
@@ -1193,9 +1861,23 @@ class InstantSurfaceTarget:
                             (band is not None and self._cylinder_artwork_conflicts(
                                 rgb, K, result, exclude_mask, band=band))):
                         reason = 'cylinder_artwork_conflict'
+                    elif (acquired and self._last_frame_id is not None
+                          and not self.overlay.policy.allow_unmeasured_render
+                          and self._grazing_acquisition_unsupported(gray, K, result, exclude_mask)):
+                        # The nominal artwork audit skips grazing views; a weak
+                        # descriptor-only acquisition there needs current print support.
+                        reason = 'cylinder_grazing_unsupported'
                     elif (self._flow_gap and source == 'tracked' and stats.get('freshInliers', 0) < 12
                           and not self._cylinder_recovery_agrees(gray, K, result, exclude_mask)):
                         reason = 'cylinder_flow_unverified'
+                    elif (gap and acquired and self._last_frame_id is not None
+                          and not self.overlay.policy.allow_unmeasured_render
+                          and isinstance(stats.get('inliers'), (int, np.integer))
+                          and stats['inliers'] < 16
+                          and not self._cylinder_recovery_agrees(gray, K, result, exclude_mask)):
+                        # Weak descriptor reacquisition after a live gap needs
+                        # current print support, not just a fresh pose fit.
+                        reason = 'cylinder_reacquire_unsupported'
                     if reason:
                         # A rejected pose cannot establish or resolve a conflict.
                         # Apply the gap rule to the last accepted evidence.
@@ -1204,6 +1886,8 @@ class InstantSurfaceTarget:
                         result = TrackingResult(frame_id, 'lost', reason, None, None, result.statistics)
                     else:
                         self._flow_gap = False
+                        result = self._guard_cylinder_support(
+                            rgb, gray, K, result, support, gap, frame_id, timestamp_s, dt, exclude_mask)
             else:
                 self._mark_cylinder_gap()
         if result.reason == 'out_of_order_frame':
@@ -1227,8 +1911,16 @@ class InstantSurfaceTarget:
         self.hybrid.reset()
         self._last_frame_id = self._last_timestamp = self._last_timestamp_frame_id = None
         self._anchor_conflicts = 0
-        self._identity_disputed = self._flow_gap = False
+        self._identity_disputed = self._flow_gap = self._reanchored = False
+        self._chain_streak = 0
+        self._chain_run = 0
+        self._chain_adjacent = False
+        self._prev_excluded = False
+        self._observed_loss_s = 0.
+        self._observed_loss_frames = 0
+        self._sustained_loss = False
         self._prev_gray = cv2.cvtColor(self._snapshot_rgb, cv2.COLOR_RGB2GRAY)
+        self._prev_query = None
         self._prev_px = np.empty((0, 2), np.float64)
         self._prev_obj = np.empty((0, 3), np.float64)
         self._last_pose = self.initial_pose.copy()

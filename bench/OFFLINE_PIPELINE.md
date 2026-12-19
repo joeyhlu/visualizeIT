@@ -23,6 +23,43 @@ python -m http.server 8876 --bind 127.0.0.1 --directory artifacts
 
 `mapping-improvements/index.html` compares mapping candidates. `video-tracking/index.html` contrasts supplied-pose controls with estimated-pose overlays. `video-interruptions/index.html` shows an artificial three-frame interruption. Control-only output is `video-tracking/controls.html`. Opening files directly also works. No external scripts or accounts are required.
 
+## Prepared Studio playback
+
+With local clips in `.cache/hd-showcase`, run `python scripts/run_studio_web.py`. In **Demo clip**, choose **Prepare smooth playback**. Studio analyzes the clip forward and backward, then plays it at the source rate. Scrub to pause, step through frames, or change the design and placement. **Restart clip** keeps the analysis. Switching sources discards it. **Play selected clip** starts immediately with forward tracking instead.
+
+The prepared session stores poses and visibility masks for editing, plus a bounded cache of rendered previews. Preparation includes rendering the initial masked design. Changing the artwork, placement, mask or split view can make the first pass slower while Studio renders new previews. Playback at 30 or 60 fps advances one source frame per draw, so a 20 fps clip plays faster at either setting.
+
+From the repository root, with Studio running on its default port and Node, Playwright and Chrome available:
+
+```text
+node scripts/bench_prepared_studio.js http://127.0.0.1:8765/ hope-obj05-pudding 60
+python scripts/bench_recorded_tracking.py --mode both --clips hope-obj07-corn hope-obj05-pudding
+python scripts/bench_recorded_tracking.py --panel-jump
+```
+
+Use a fresh Studio session for each browser run. The last argument selects `source`, `30` or `60`. Compare preparation time (`prepMs`) separately from the four playback rates (`maskedFps`):
+
+- `firstPass` and `warmedLoop` measure the first two laps of the prepared design, starting at frame 0.
+- `editedFirst` and `editedWarm` measure the first two laps after generating a local design while paused and restarting at 0. Timing begins at the first playing advance (frame 1), counts frame 0 on the wrap and excludes paused repaints. No trial lap precedes either pair.
+
+Each lap counts one clip's worth of ordered, distinct masked canvas draws, including frames where tracking withheld the design. The next draw closes the interval and starts the next lap. The check requires fresh snapshot IDs. `targetMet` compares each measured rate with 30 fps even at a lower source rate. Top-level playback metrics mirror the original warmed loop, not the edited result. The check also exercises seeking, placement, source switching and cancellation. It does not measure live tracking or physical display refresh.
+
+`editedStartup` reports three startup intervals separately from the lap rates, in milliseconds: `generateToPausedMs` runs from the Generate click to the last paused repaint draw, `resetToRestartMs` from the Reset click to the repaint at frame 0, and `playToFirstAdvanceMs` from the Play click to the first playing draw (frame 1). None of these is included in `editedFirst`. The first edited lap therefore excludes play startup, and its rate says nothing about how quickly playback begins.
+
+Each lap is judged against 30 fps separately through its own `targetMet`; a pass or miss on one lap does not carry to another, and the source rate (20 fps for Pudding), the requested rate (`source`, `30` or `60`) and live tracking speed are three different things. Requesting 60 on 20 fps footage only plays it faster.
+
+During the forward pass, Studio retains RGB frames and intrinsics (K) up to a 256 MiB budget. At a fixed resolution that is a prefix of the clip; if frame sizes vary, a later smaller frame can still fit after a larger one is skipped. Prepared playback, repaints and the reverse analysis pass reuse retained frames instead of decoding them again. The asynchronous reader decodes the rest, including every frame once in the forward pass. During analysis it reads ahead only to the next uncached frame of the current pass and never wraps past the clip's ends; playback still reads ahead to the next frame, wrapping at the end of the clip. When idle, the server can render one sequential frame ahead if the source is retained, its preview is missing, and split view and the HUD are off.
+
+The browser queues at most two prepared frames. It requests them in order and can fetch the second while decoding the first. The server retains three snapshots: the displayed frame and up to two newer frames. If a discarded request could push the displayed snapshot out of that window, Studio disables **Save PNG** until it repaints that frame. A paused placement edit also repaints the visible frame. While playing, an edit discards stale previews and advances one frame. During a drag, the next placement waits for the previous one to reach the canvas.
+
+The benchmark checks ordering, placement and snapshot behavior separately from speed. Runs on a loaded machine have missed 30 fps on the first edited lap. Compare results with the browser's animation callback rate on the same host: Studio presents at most one prepared frame per callback.
+
+The Python check runs separately. It compares forward tracking with offline recovery using the calibrated model (CAD) and the one-photo lock (instant). Studio's preparation button uses CAD. For instant tracking, compare accurate visible centers, hidden centers painted and errors above 10 pixels at 720p scale. CAD uses mean projected model-point error; its denominator is different.
+
+`--panel-jump` runs only a fixed 41-frame instant replay of `hope-obj17-oj` at 20 fps. It inserts blackouts before jumping to source frames 56–77 and before returning to 0–4. Reported indices are replay positions. Compare hidden paints across the entire replay with accurate visible returns at positions 36–40. A hidden paint counts one frame with painted pixels when the reference center is hidden or the input is black. Withholding all paint would avoid hidden paints but miss visible returns.
+
+The instant footprint check projects a 3×3 grid around the lock. A frame is eligible when the center and at least six neighbors are visible. `mean <=10px` counts frames whose mean error over visible probes is at most 10 pixels at 720p scale. Forward and paired totals include all eligible frames, even missed ones; repairs use only eligible newly recovered frames. `eligible painted` shows how many painted frames could be scored. Neither a good center alone nor a low footprint error establishes pixel containment; `outside/changed pixels` checks changed repair pixels against available visible masks.
+
 ## Mapping behavior
 
 Geometry and source correspondence remain unchanged. Candidates are the original metric atlas, chart scale correction, and corrected charts with adjacency-based rotation/translation alignment. Physical seam length and visibility weight the seam solver. Repeating designs allow whole-tile translations; single artwork uses absolute coordinates. The largest chart fixes the arbitrary global orientation. The solver retains the best of ten translation iterations.

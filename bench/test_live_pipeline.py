@@ -493,6 +493,82 @@ class LivePipelineTests(unittest.TestCase):
             pose[:3, :3] = np.diag([-1., 1., -1.])
             self.assertEqual(comp.composite(rgb, K, pose)[1], 0)
 
+    def test_origin_only_mount_raycast_matches_full_on_boundaries_and_degeneracies(self):
+        from bench.live_pipeline import _MountRaycast, _apply_placement
+
+        def check_origin(verts, faces, mount):
+            full = _MountRaycast(verts, faces, mount).hit(0., 0., mount.origin, mount.normal)
+            fast = _MountRaycast(verts, faces, mount, origin_only=True).hit(
+                0., 0., mount.origin, mount.normal)
+            if full is None:
+                self.assertIsNone(fast)
+            else:
+                self.assertIsNotNone(fast)
+                np.testing.assert_array_equal(fast[0], full[0])
+
+        id_mount = SurfaceMount(np.zeros(3), *np.eye(3))
+        lh_mount = SurfaceMount(np.zeros(3), np.array([-1., 0., 0.]),
+                                np.array([0., 1., 0.]), np.array([0., 0., 1.]))
+        deg_mount = SurfaceMount(np.zeros(3), np.array([1., 0., 0.]),
+                                 np.array([1., 0., 0.]), np.array([0., 0., 1.]))
+
+        # Shared edge, exact Z-tie (face-index order), and +/-1e-9 AABB boundary shifts.
+        verts_tie = np.array([
+            [0., 0., .002], [1., 0., .002], [0., 1., .002],
+            [0., 0., .002], [0., -1., .003], [1., 0., .002],
+            [0., 0., .002], [1., 0., .001], [1., 1., .003],
+        ], dtype=np.float64)
+        faces_tie = np.array([[0, 1, 2], [3, 4, 5], [6, 7, 8]], dtype=np.int32)
+        for dx, dy in (
+            (0., 0.), (.5, 0.), (.5, -1e-9), (.5, 1e-9), (.5, -1e-8), (.5, -1.1e-8),
+            (-1e-9, .01), (-1e-9 - 1e-12, .01), (-1e-9 + 1e-12, .01),
+            (.01, -1e-9), (.01, -1e-9 - 1e-12), (.01, -1e-9 + 1e-12),
+        ):
+            check_origin(verts_tie, faces_tie, SurfaceMount(np.array([dx, dy, 0.]), *np.eye(3)))
+
+        # Pad clipping (+/-0.035 for 0.1 span).
+        verts_pad = np.array([
+            [-.05, -.05, .035], [.05, -.05, .035], [0., .05, .035],
+            [-.05, -.05, .035 + 1e-12], [.05, -.05, .035 + 1e-12], [0., .05, .035 + 1e-12],
+            [-.05, -.05, -.035], [.05, -.05, -.035], [0., .05, -.035],
+        ], dtype=np.float64)
+        faces_pad = np.array([[0, 1, 2], [3, 4, 5], [6, 7, 8]], dtype=np.int32)
+        check_origin(verts_pad, faces_pad, id_mount)
+
+        # Degeneracies: zero-area, collinear, closer back-facing, grazing, empty, misses.
+        verts_deg = np.array([
+            [0., 0., 0.], [0., 0., 0.], [0., 0., 0.],
+            [-.1, 0., 0.], [.1, 0., 0.], [0., 0., 0.],
+            [-.1, -.1, .01], [0., .1, .01], [.1, -.1, .01],
+            [-.1, -.1, 0.], [.1, -.1, 0.], [0., .1, 0.],
+            [-.1, -.1, 0.], [.1, -.1, 0.], [0., -.09, .04],
+        ], dtype=np.float64)
+        faces_deg = np.array([[0, 1, 2], [3, 4, 5], [6, 7, 8], [9, 10, 11], [12, 13, 14]], dtype=np.int32)
+        for m in (id_mount, lh_mount, deg_mount,
+                  SurfaceMount(np.array([0., -.095, 0.]), *np.eye(3)),
+                  SurfaceMount(np.array([.5, .5, 0.]), *np.eye(3))):
+            check_origin(verts_deg, faces_deg, m)
+        check_origin(verts_deg, np.empty((0, 3), dtype=np.int32), id_mount)
+
+        # Analytic and non-analytic cylinder placement support/snap outcomes.
+        angles = np.linspace(-.6, .6, 13)
+        r = .04
+        c_verts = np.array([[-r*np.sin(a), y, r*(1 - np.cos(a))]
+                            for y in (-.05, .05) for a in angles])
+        n = len(angles)
+        c_faces = np.array([tri for i in range(n - 1)
+                            for tri in ((i, i+1, i+n), (i+1, i+n+1, i+n))])
+        c_mount = SurfaceMount(np.zeros(3), *np.diag([-1., 1., -1.]), cylinder_radius_m=r)
+        for analytic in (False, True):
+            for cfg, exp_sup in (
+                (PlacementConfig(offset_u_m=.015, offset_v_m=.02), True),
+                (PlacementConfig(offset_u_m=.06), False),
+                (PlacementConfig(offset_v_m=.12), False),
+            ):
+                placed, = _apply_placement((c_mount,), cfg, verts=c_verts, faces=c_faces,
+                                           analytic_cylinder=analytic)
+                self.assertEqual(placed.supported, exp_sup)
+
     def test_multiple_mounts_keep_unknown_exterior_masked(self):
         rgb = np.zeros((48, 64, 3), np.uint8)
         cad = np.zeros(rgb.shape[:2], bool)

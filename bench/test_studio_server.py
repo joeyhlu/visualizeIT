@@ -385,6 +385,64 @@ class TestStudioServer(unittest.TestCase):
                         self.engine.reset_session()
                         self.assertEqual(observe(genuine, 0), ('tracking', 'measured', True))
 
+    def test_live_camera_never_renders_unmeasured_prediction(self):
+        from .studio_server import _encode_jpeg
+        from .test_instant_target import _texture
+
+        self.serve()
+        lock = np.full((240, 400, 3), 35, np.uint8)
+        lock[40:200, 60:180] = _texture(160, 120)
+        lock_jpeg = _encode_jpeg(lock, quality=90)
+        # Unsupported motion: the print leaves the view, so nothing is measured.
+        gone = np.full_like(lock, 35)
+
+        def moving(i):
+            return np.roll(lock, 2 * i, axis=1)
+
+        def run(live, native, timed):
+            kwargs = dict(timestamp_s=5.) if timed else {}
+            self.engine.start_instant_target(lock_jpeg, [60, 40, 180, 200], live_camera=live, **kwargs)
+            send = self.engine.track_pose_bin if native else self.engine.step_live_frame
+
+            def observe(rgb, i):
+                result = send(_encode_jpeg(rgb, quality=72 if native else 84), i,
+                              **(dict(timestamp_s=5. + i / 30) if timed else {}))
+                data = result if native else result['telemetry']
+                drawn = result['pose'] is not None if native else data['painted_pixels'] > 0
+                return data['display_state'], data['tracking_source'], drawn
+
+            log = [observe(moving(i), i) for i in range(1, 5)]
+            self.assertTrue(all(row == ('TRACKING', 'measured', True) for row in log), log)
+            drops = [observe(gone, i) for i in range(5, 12)]
+            return observe, drops
+
+        for timed in (False, True):
+            for native in (False, True):
+                with self.subTest(timed=timed, native=native):
+                    # Default behavior still bridges a brief dropout with a predicted pose
+                    # (the composited path may veto it through its own occlusion guard).
+                    _, default_drops = run(False, native, timed)
+                    if native:
+                        self.assertIn(default_drops[0][0], ('COASTING', 'FADING'))
+                        self.assertTrue(default_drops[0][2])
+
+                    observe, drops = run(True, native, timed)
+                    self.assertEqual(drops, [('LOST', 'none', False)] * len(drops))
+                    if not native:
+                        # A stale repaint cannot resurrect a pose either.
+                        reply = self.api('session/placement', {'offset_u_mm': 1})
+                        self.assertEqual(reply['frame']['telemetry']['painted_pixels'], 0)
+                        self.assertEqual(reply['frame']['telemetry']['display_state'], 'LOST')
+                    # A genuine return is measured, confirmed, then displayed again.
+                    back = [observe(moving(4), 12 + i) for i in range(3)]
+                    self.assertEqual(back[0][0], 'RECOVERING')
+                    self.assertFalse(back[0][2])
+                    self.assertEqual(back[-1], ('TRACKING', 'measured', True))
+                    self.assertEqual(self.engine._session.overlay.policy.max_coast_frames, 3)
+
+        with self.assertRaises(ValueError):
+            self.engine.start_instant_target(lock_jpeg, [60, 40, 180, 200], live_camera=1)
+
     def test_weak_first_planar_print_needs_two_observations(self):
         from .studio_server import _encode_jpeg
         from .test_instant_target import _texture
@@ -694,6 +752,19 @@ class TestStudioServer(unittest.TestCase):
         self.assertIsNone(self.engine.snapshot_png(current))
         self.engine.reset_session()
         self.assertIsNone(self.engine.snapshot_png(restarted['snapshot_id']))
+
+    def test_prepared_preview_preserves_fine_colored_strokes(self):
+        from .studio_server import _RenderedFrame
+
+        # Thin red strokes against blue have similar brightness. Chroma
+        # subsampling blends them into their surroundings even at high quality.
+        rgb = np.full((48, 96, 3), (18, 116, 220), np.uint8)
+        rgb[:, 11:85:4] = (235, 48, 55)
+        frame = _RenderedFrame('cad', rgb, {'prepared': True})
+        with Image.open(io.BytesIO(frame.jpeg)) as preview:
+            error = np.abs(np.asarray(preview).astype(np.int16) - rgb)
+        self.assertLess(error[:, 11:85:4].mean(), 10.)
+        self.assertLess(error[:, 12:86:4].mean(), 10.)
 
     def test_binary_jpeg_streaming_endpoints_step_clip_and_frame(self):
         self.write_cad_clip()
