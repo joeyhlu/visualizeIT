@@ -405,6 +405,37 @@ class RelocalizerTests(unittest.TestCase):
         res.success, res.rotation, res.translation = True, np.eye(3), np.ones(3)
         self.assertEqual(hybrid.update(gray, np.eye(3), 1).state, 'lost')
 
+    def test_small_query_parallelism_keeps_candidate_order_and_tie_veto(self):
+        px, pt = np.zeros((24, 2)), np.zeros((24, 3))
+        desc = np.ones((24, 128), np.float32)
+        views = [ReferenceView(str(i), pt, desc, np.array([0., 0., -1.])) for i in range(2)]
+        gray = np.zeros((360, 480), np.uint8)
+        for enabled, support in ((False, 24), (True, 11), (True, 24)):
+            reloc = MultiViewRelocalizer(views, box_mesh()[0], parallel_small_queries=enabled)
+            ready = threading.Event()
+
+            def solve(pixels, points, K, threshold, ids, *args, **kwargs):
+                if len(ids) > 1 or support < reloc.min_inliers:
+                    return None
+                if ids == ['0'] and enabled:
+                    self.assertTrue(ready.wait(4.))
+                else:
+                    ready.set()
+                angle = 0. if ids == ['0'] else 178.
+                return PoseHypothesis(rot_y(angle), np.array([0., 0., .4]), support,
+                                      1., .3, ids, pixels, points)
+
+            with patch('bench.relocalizer.extract_rootsift', return_value=(px, desc)), \
+                    patch.object(reloc, '_match_view', return_value=(px[:support], pt[:support])), \
+                    patch.object(reloc, '_solve_hypothesis', solve), \
+                    patch.object(reloc, '_solve_groups', wraps=reloc._solve_groups) as batches:
+                result = reloc.relocalize(gray, np.eye(3))
+            self.assertEqual(batches.call_args.kwargs['parallel'], enabled and support >= 12)
+            self.assertFalse(result.success)
+            self.assertEqual(result.ambiguous, support >= 12)
+            self.assertEqual([h.source_views for h in result.hypotheses],
+                             [['0'], ['1']] if support >= 12 else [])
+
     def test_pooled_observations_and_viewpoint_support(self):
         rng = np.random.default_rng(42)
         points = rng.uniform(-.05, .05, (30, 3))

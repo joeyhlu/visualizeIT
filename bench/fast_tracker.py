@@ -265,6 +265,17 @@ class PredictiveRigidTracker(FastRigidTracker):
         v = k[1, 1] * cam[:, 1] / safe_z + k[1, 2]
         return np.column_stack([u, v]), z
 
+    @classmethod
+    def _flow_fits_agree(cls, a, b, k, scale):
+        """Cross-check the two solves on each other's measured pixels."""
+        for (pose, _, _), (_, pixels, points) in ((a, b), (b, a)):
+            uv, z = cls._project(points, k, (pose.rotation, pose.translation))
+            err = np.linalg.norm(uv - pixels, axis=1)
+            if (not np.isfinite(err).all() or not (z > .03).all()
+                    or np.mean(err <= 2.5 * scale) < .8):
+                return False
+        return True
+
     def _match_verified(self, gray, k, *, prior_pose=None, predicted_pixels=None,
                         reproj_gate: float | None = None, global_boost: bool = False,
                         force_full_frame: bool = False, exclude_mask: np.ndarray | None = None):
@@ -552,18 +563,36 @@ class PredictiveRigidTracker(FastRigidTracker):
                 else:
                     fresh_failure = pose_free(cand.reason, cand)
 
-        # Opt-in bounded retry, after ordinary ORB fusion so good fresh matches are never
-        # overridden: a sharp flow support drop that the owner's independent
-        # check does not corroborate may be a window-size artifact. Re-run flow once with
-        # a small window / shallow pyramid through the ordinary solver and guards, and keep
-        # it only with strictly stronger, independently confirmed support.
+        # A sharp support drop that fails the owner's print check can be a
+        # window-size artifact. A single ORB inlier cannot independently verify
+        # a pose, but displacing it requires two agreeing, print-confirmed fits.
         check = self.flow_retry_check
         collapsed = False
+        fresh_count = chosen[0].statistics.get('freshInliers', 0) if chosen is not None else 0
+        single = (fresh_count == 1 and not self._external_seed and exclude_mask is None
+                  and len(chosen[2]) >= 24)
         if (check is not None and chosen is not None and has_temporal and self._last_inliers >= 24
-                and chosen[0].statistics.get('freshInliers', 0) == 0
-                and chosen[0].statistics.get('flowInliers', 0) == len(chosen[2])
+                and (fresh_count == 0 or single)
+                and chosen[0].statistics.get('flowInliers', 0) == len(chosen[2]) - fresh_count
                 and len(chosen[2]) < 2 * self._last_inliers / 3 and not check(chosen[0])):
-            collapsed = True
+            collapsed = not single  # A transformed search must never override fresh matches.
+
+            def corroborated(fit):
+                if not single:
+                    return check(fit[0], True)
+                if (fit[0].statistics['medianReprojectionErrorPixels']
+                        >= chosen[0].statistics['medianReprojectionErrorPixels'] or not check(fit[0], True)):
+                    return False
+                px, pt = super(FastRigidTracker, self).flow(
+                    gray, initial_pixels=None, fb_threshold=fb_thr, max_level=1, win_size=9)
+                if len(pt) < 24:
+                    return False
+                other = self.solve(px, pt, k, frame_id, **solve_kw)
+                return (isinstance(other, tuple) and len(other[2]) >= 24
+                        and 3 * len(other[2]) >= 2 * self._last_inliers
+                        and flow_rejection(other[0]) is None and self._flow_fits_agree(fit, other, k, scale)
+                        and check(other[0], True, single_match=True))
+
             retry_px, retry_pt = super(FastRigidTracker, self).flow(
                 gray, initial_pixels=None, fb_threshold=fb_thr, max_level=1, win_size=11)
             if exclude_mask is not None and len(retry_pt):
@@ -574,7 +603,7 @@ class PredictiveRigidTracker(FastRigidTracker):
                 if isinstance(alt, tuple):
                     n_alt = len(alt[2])
                     if (n_alt >= 24 and n_alt > len(chosen[2]) and 3 * n_alt >= 2 * self._last_inliers
-                            and flow_rejection(alt[0]) is None and check(alt[0], True)):
+                            and flow_rejection(alt[0]) is None and corroborated(alt)):
                         alt[0].statistics.update(freshInliers=0, flowInliers=n_alt, flowRetry=True)
                         chosen = alt
                         collapsed = False

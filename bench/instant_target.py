@@ -471,9 +471,10 @@ class InstantSurfaceTarget:
             obj.fast.seed_external_pose(gray, obj._prev_px, obj._prev_obj, pose[:3, :3], t,
                                         descriptor_inliers=len(obj._prev_px))
         obj.relocalizer = MultiViewRelocalizer(references, obj.verts,
-                                               max_query_features=max_query_features,
-                                               use_shortlist=False, top_k_views=4,
-                                               # Live pitch views must not newly enable the >=16-view prior crop.
+                                                max_query_features=max_query_features,
+                                                use_shortlist=False, top_k_views=4,
+                                                parallel_small_queries=obj.camera is not None and shape == 'cylinder',
+                                                # Live pitch views must not newly enable the >=16-view prior crop.
                                                allow_prior_crop=not live_bank)
         obj.hybrid = HybridRelocalizingTracker(obj.fast, obj.relocalizer,
                                                obj.verts, obj.faces, async_mode=async_mode)
@@ -1987,14 +1988,24 @@ class InstantSurfaceTarget:
             fast.flow_retry_check = None
             retry_eligible = self._flow_retry_eligible(exclude_mask, frame_id, timestamp_s, dt)
             if retry_eligible:
-                def confirm_flow(r, alt=False, replacing=0):
+                def confirm_flow(r, alt=False, replacing=0, *, single_match=False):
                     # Protect a supported fit where the artwork audit is unavailable.
                     # After an oblique repair, unconfirmed flow already has to be
                     # rejected; a new print-confirmed solve can still rescue it.
                     if replacing >= 24 and not self.camera.oblique_repair and self._oblique_cylinder(r):
                         return False
-                    return (self._cylinder_recovery_agrees(gray, K, r, None)
-                            and not (alt and self._cylinder_artwork_conflicts(rgb, K, r, None)))
+                    if (not self._cylinder_recovery_agrees(gray, K, r, None)
+                            or (alt and self._cylinder_artwork_conflicts(rgb, K, r, None))):
+                        return False
+                    if single_match:
+                        # Only rescue a previously repaired lock that otherwise
+                        # fails the support recheck. A descriptor candidate or
+                        # ambiguity belongs to the ordinary recovery path.
+                        if not self._reanchored:
+                            return False
+                        fresh = self.relocalizer.relocalize(gray, K)
+                        return not (fresh.success or fresh.ambiguous or fresh.hypotheses)
+                    return True
 
                 fast.flow_retry_check = confirm_flow
                 fast.surface_flow = lambda: self.camera.surface_flow(self, gray, K)

@@ -2862,6 +2862,106 @@ class TestFlowRetryOptIn(unittest.TestCase):
         fast.surface_flow = None
         fast.flow_retry_check = None
 
+    def test_one_fresh_match_requires_two_confirmed_consistent_windows(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from . import fast_tracker
+        from .tracker import RigidTracker
+        target, image, K = self._target()
+        fast = target.hybrid.fast
+        self.assertTrue(target.relocalizer.parallel_small_queries)
+        points = np.random.default_rng(2).uniform(-.04, .04, (48, 3))
+        R, t = np.eye(3), np.array([0., 0., .5])
+        pixels, _ = fast._project(points, K, (R, t))
+
+        def run(fresh=1, second=40, shift=0., veto=0, reseed=False, residual=1., verified=False):
+            def flow(_, gray, *, win_size=21, **kw):
+                n = {21: 26, 11: 42, 9: second}[win_size]
+                return pixels[:n], points[:n]
+
+            def fuse(*args, sources_out, **kw):
+                n = 26 + fresh
+                for i, p in enumerate(points[:n]):
+                    sources_out[tuple(p)] = 'fresh' if i >= 26 else 'flow'
+                return pixels[:n], points[:n], n, {'fusionFailure': None}
+
+            def solve(px, pt, *args, **kw):
+                n = len(pt)
+                stats = dict(inliers=n, medianReprojectionErrorPixels=residual if n == 42 else 1.4)
+                moved = t + [shift if n == second else 0., 0., 0.]
+                return SimpleNamespace(rotation=R, translation=moved, statistics=stats), px, pt
+
+            fast.iteration = 6
+            fast._last_inliers = 48
+            fast._external_seed = reseed
+            fast._frames_since_fresh_anchor = 4
+            fast.previous_gray = np.zeros(image.shape[:2], np.uint8)
+            fast.previous_pixels, fast.previous_points = pixels, points
+            fast.surface_flow = Mock(side_effect=AssertionError('cannot warp over a fresh match'))
+            fast.flow_retry_check = lambda r, alt=False, **kw: verified or (alt and r.statistics['inliers'] != veto)
+            with patch.object(RigidTracker, 'flow', flow), patch.object(fast, 'solve', solve), \
+                    patch.object(fast_tracker, 'reconcile_flow_fresh', fuse), \
+                    patch.object(fast, '_match_verified', return_value=(pixels, points)):
+                i = fast._last_frame_id + 1
+                return fast.update(image, K, i, timestamp_s=i*.04).statistics
+
+        for options in (dict(fresh=2), dict(fresh=4), dict(reseed=True), dict(second=31), dict(verified=True),
+                        dict(shift=.01), dict(veto=42), dict(veto=40), dict(residual=1.4)):
+            with self.subTest(options=options):
+                stats = run(**options)
+                self.assertFalse(stats.get('flowRetry'))
+                self.assertEqual(stats['freshInliers'], options.get('fresh', 1))
+        stats = run()
+        self.assertTrue(stats['flowRetry'])
+        self.assertEqual((stats['flowInliers'], stats['freshInliers']), (42, 0))
+        self.assertEqual(fast._frames_since_fresh_anchor, 5)
+
+    def test_cross_projection_must_pass_in_both_directions(self):
+        from types import SimpleNamespace
+        from .fast_tracker import PredictiveRigidTracker
+
+        K = np.diag([400., 400., 1.])
+        pose = SimpleNamespace(rotation=np.eye(3), translation=np.array([0., 0., .4]))
+        points = np.random.default_rng(17).uniform(-.03, .03, (30, 3))
+        pixels, _ = PredictiveRigidTracker._project(points, K, (pose.rotation, pose.translation))
+        a = pose, pixels, points
+        shifted = pixels.copy()
+        b = pose, shifted, points
+        shifted[:6, 0] += 4.
+        self.assertTrue(PredictiveRigidTracker._flow_fits_agree(a, b, K, 1.))
+        shifted[6, 0] += 4.
+        for left, right in ((a, b), (b, a)):
+            self.assertFalse(PredictiveRigidTracker._flow_fits_agree(left, right, K, 1.))
+        shifted[:] = pixels
+        shifted[0, 0] = np.nan
+        self.assertFalse(PredictiveRigidTracker._flow_fits_agree(a, b, K, 1.))
+
+    def test_single_match_retry_cannot_bypass_descriptor_or_identity_checks(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        target, image, K = self._target()
+        check = self._seen(target, image, K, 1, .05)
+        with patch.object(target, '_cylinder_recovery_agrees', return_value=True) as photo, \
+                patch.object(target, '_cylinder_artwork_conflicts', return_value=False) as conflict, \
+                patch.object(target.relocalizer, 'relocalize') as search:
+            def confirm():
+                return check(object(), True, single_match=True)
+
+            target._reanchored = False
+            self.assertFalse(confirm())
+            search.assert_not_called()
+            target._reanchored = True
+            for ok, ambiguous, hyps in ((True, False, []), (False, True, []), (False, False, [object()])):
+                search.return_value = SimpleNamespace(success=ok, ambiguous=ambiguous, hypotheses=hyps)
+                self.assertFalse(confirm())
+            search.return_value = SimpleNamespace(success=False, ambiguous=False, hypotheses=[])
+            self.assertTrue(confirm())
+            conflict.return_value = True
+            self.assertFalse(confirm())
+            conflict.return_value = False
+            photo.return_value = False
+            self.assertFalse(confirm())
+
     def test_oblique_refit_rechecks_strongest_proposal_once_and_keeps_prior(self):
         from types import SimpleNamespace
         from unittest.mock import patch

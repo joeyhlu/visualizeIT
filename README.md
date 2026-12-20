@@ -22,9 +22,9 @@ To try Studio without a camera or recording, open [the sample card](docs/sample-
 
 For a live test, choose **Camera / photo** → **Start camera**, grant access, and frame a distinctive printed label. Set the surface and width, draw a tight box around the print and click **Lock selection**. Start facing the label and turn it slowly. If the artwork disappears, show the same print again. **Select again** starts a new lock without switching cameras. Fast turns and nearly edge-on labels can still lose tracking.
 
-On five development recordings at a simulated 20 Hz, V2 placed the design accurately on **65 of 70 movement frames and 26 of 103 turns**. Classic scored 58 and 23 respectively. The latest V2 update skips some expensive searches after tracking is lost and recovers two more frames of one can turn in a separate matched replay.
+On five development recordings at a simulated 20 Hz, V2 placed the design accurately on **65 of 70 movement frames and 29 of 103 turn frames**. Classic scored 58 and 23 respectively. The latest update recovered three consecutive frames of one can turn. The tracker checked the print against the original photo and hid the design again when the next frame failed that check.
 
-In a real-time Chrome run on those recordings, V2 displayed accurate overlays on **107 of 218** visible frames, including 46 of 70 movement frames and 18 of 103 turns. Chrome skipped 67 visible frames, one reply arrived late and V2 withheld 43 placements. Two runs of the previous build scored 76 and 113. Fast rotation remains unreliable. Physical-camera performance is unverified.
+In a real-time Chrome run on those recordings, V2 displayed accurate overlays on **109 of 218** visible frames, including 47 of 70 movement frames and 19 of 103 turn frames. Chrome skipped 61 visible frames and V2 withheld 48 placements. All displayed overlays passed the placement checks. Replaying the same requests with the preceding V2 build gave identical placements. Fast rotation remains unreliable, and physical-camera performance is unverified.
 
 Run `.\.venv\Scripts\python.exe scripts\check_studio_camera.py` for a synthetic movement, rotation and blackout comparison without camera access. See [Studio V2 results and limitations](docs/studio-v2.md) for the matched recording tests, browser checks and scoring rules.
 

@@ -309,8 +309,10 @@ class MultiViewRelocalizer:
         fallback_full_scan: bool = False,
         appearance_scorer: Any | None = None,
         allow_prior_crop: bool = True,
+        parallel_small_queries: bool = False,
     ):
         self.allow_prior_crop = bool(allow_prior_crop)
+        self.parallel_small_queries = bool(parallel_small_queries)
         self.views = [v for v in views if len(v.points_3d) >= 4]
         if not self.views:
             raise ValueError("MultiViewRelocalizer requires at least one non-empty reference view")
@@ -659,7 +661,12 @@ class MultiViewRelocalizer:
                 return self._solve_hypothesis(px, pt, K, reproj_thr, [x[1].view_id for x in group],
                                               [x[1].camera_dir for x in group], scale=scale)
 
-            return self._solve_groups(solve, groups, parallel=gray.size >= 640 * 480)
+            # RANSAC cost depends on the matches, even at low camera resolutions.
+            # A viable single view plus the pooled group can run independently.
+            # Keep the original order, including under-supported views and ties.
+            parallel = gray.size >= 640 * 480 or (
+                self.parallel_small_queries and any(x[0] >= self.min_inliers for x in top))
+            return self._solve_groups(solve, groups, parallel=parallel)
 
         raw_hyps = scan(candidates)
         # A noisy cold fit to one nearly planar label can explain the wrong
