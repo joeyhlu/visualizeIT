@@ -790,16 +790,18 @@ class InstantSurfaceTarget:
         return bool(self._snapshot_agrees(gray, K, fit[1], fit[2], None))
 
     def _planar_transfer_agrees(self, gray, K, fit, exclude_mask, reacquired):
-        """Guard a large translation when few tracks identify the previous panel."""
+        """Guard transfers between similar panels, including jumps in depth."""
         _, R, t, _, _ = fit
-        if len(self._prev_px) >= 24 or np.linalg.norm(self._last_pose[:3, 3] - t) < .1 * t[2]:
+        distance = np.linalg.norm(self._last_pose[:3, 3] - t)
+        jump = distance >= .15 * t[2]
+        if not jump and (len(self._prev_px) >= 24 or distance < .1 * t[2]):
             return True
-        # Two adjacent faces can share the same logo, pass the pose jump
-        # limit and overlap. Flow must still be in the same scene. A new
-        # descriptor fit also needs prior-face detail outside its inliers.
+        # Even many tracks can follow a repeated logo against a continuous
+        # background. Beyond the normal translation limit, flow also needs
+        # independent print detail or confirmation from the lock image.
         if (self._chain_adjacent and not self._prev_excluded and exclude_mask is None
                 and self._prev_gray.shape == gray.shape
-                and (not reacquired or self._chain_detail_agrees(gray, K, fit))):
+                and (not (jump or reacquired) or self._chain_detail_agrees(gray, K, fit))):
             return self._scene_continues(gray, K, fit)
         return self._snapshot_agrees(gray, K, R, t, exclude_mask)
 

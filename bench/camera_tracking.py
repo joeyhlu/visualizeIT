@@ -137,21 +137,31 @@ class CameraTracking:
         return None
 
     def dense_planar_flow(self, target, gray, K, chain):
-        """Remeasure a sparse face using corners on its last confirmed projection.
+        """Remeasure a face using corners on its last confirmed projection.
 
         A plausible descriptor chain with inadequate detail can nominate the
         face, but cannot initialize LK or contribute votes to the flow solve.
         """
-        if len(target._prev_px) >= 24 or not target._distinct_support(chain, 24):
+        if not target._distinct_support(chain, 24):
             return None
+        sparse = len(target._prev_px) < 24
+        if not sparse:
+            # A dense cluster of keypoints can leave no independent print
+            # samples. Never override a contradiction or degenerate geometry.
+            if not 0 <= chain[0] <= 1.:
+                return None
+            detail = target._chain_detail_scores(gray, K, chain, 8)
+            if detail is None or len(detail):
+                return None
         old, anchors = seed_dense_surface_tracks(target._prev_gray, target._prev_K, target._last_pose,
                                                  target.verts, target.faces, max_corners=180)
         if len(old) < 24:
             return None
-        # A narrow window can follow just one edge of the print. Only if
-        # the two solves agree but the mount lacks surrounding support,
-        # remeasure from the original corners with a wider, shallower LK.
-        for win, level in ((7, 3), (11, 2)):
+        # For a sparse track, retry with a wider window only if the two
+        # solves agree but the mount lacks surrounding support. On a dense
+        # print use one shallow search to keep adjacent edges separate.
+        windows = ((7, 3), (11, 2)) if sparse else ((13, 1),)
+        for win, level in windows:
             px, pts = RigidTracker.flow_between(target._prev_gray, gray, old, anchors,
                                                win_size=win, max_level=level)
             fit = target._planar_solve(px, pts, K)

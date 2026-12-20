@@ -3307,6 +3307,44 @@ class TestCameraViews(unittest.TestCase):
             self.assertTrue(t._planar_transfer_agrees(gray, K, fit, mask, True))
             detail.assert_not_called()
 
+    def test_large_planar_flow_jump_needs_independent_print_even_with_many_tracks(self):
+        from unittest.mock import patch
+        t, K = self.target, self.K
+        for i in range(3):
+            t.update(self.lock, K, i, timestamp_s=i / 20)
+        self.assertGreaterEqual(len(t._prev_px), 24)
+        prior = t._last_pose.copy()
+        tr = prior[:3, 3].copy()
+        tr[2] *= .82
+        fit = (.6, prior[:3, :3], tr, t._prev_px.copy(), t._prev_obj.copy())
+        gray = t._prev_gray
+        with patch.object(t, '_scene_continues', return_value=True) as scene, \
+                patch.object(t, '_snapshot_agrees', return_value=False) as original, \
+                patch.object(t, '_chain_detail_agrees', return_value=True) as detail:
+            self.assertTrue(t._planar_transfer_agrees(gray, K, fit, None, False))
+            scene.assert_called_once()
+            original.assert_not_called()
+            detail.reset_mock()
+            mask = np.zeros_like(gray, bool)
+            self.assertFalse(t._planar_transfer_agrees(gray, K, fit, mask, False))
+            detail.assert_not_called()
+            detail.return_value = False
+            original.return_value = True
+            self.assertTrue(t._planar_transfer_agrees(gray, K, fit, None, False))
+            original.return_value = False
+            with patch.object(t, '_planar_solve', return_value=fit), \
+                    patch.object(t, '_visible_print', return_value=True), \
+                    patch.object(t, '_planar_disjoint', return_value=False), \
+                    patch.object(t, '_implausible_step_ok', return_value=True):
+                result, frame = t.update(self.lock, K, 3, timestamp_s=.15)
+        self.assertEqual(result.state, 'lost')
+        self.assertTrue(t._identity_disputed)
+        self.assertIsNone(frame.render_pose)
+        self.assertIsNone(frame.measured_pose)
+        self.assertEqual(len(t._prev_px), 0)
+        self.assertIsNone(t.camera._last_good)
+        np.testing.assert_array_equal(t._last_pose, prior)
+
     def test_rejected_panel_transfer_clears_tracks_and_cannot_teach_gallery(self):
         from unittest.mock import patch
         t, K = self.target, self.K
@@ -3472,6 +3510,60 @@ class TestCameraViews(unittest.TestCase):
         res, _ = t.update(self.lock, K, 3, timestamp_s=.18)
         self.assertNotIn('denseFlow', res.statistics)
         self.assertIsNone(t.camera.dense_fit)
+
+    def test_dense_track_retries_only_a_precise_chain_without_detail_samples(self):
+        from unittest.mock import patch
+        from .tracker import RigidTracker
+        t, K = self.target, self.K
+        for i in range(3):
+            t.update(self.lock, K, i, timestamp_s=i*.06)
+        self.assertGreaterEqual(len(t._prev_px), 24)
+        pose, gray = t._last_pose, t._prev_gray
+        px = np.array([(x, y) for x in range(140, 261, 24) for y in range(120, 201, 20)], float)
+        pts = instant_target._planar_points(px, K, pose)
+        chain = (.3, pose[:3, :3], pose[:3, 3], px, pts)
+        for scores, error in ((None, .3), ([-.4], .3), ([.9], .3), ([], 1.01), ([], np.nan)):
+            with self.subTest(scores=scores, error=error), \
+                    patch.object(t, '_chain_detail_scores', return_value=scores), \
+                    patch.object(RigidTracker, 'flow_between') as flow:
+                proposal = (error, *chain[1:])
+                self.assertIsNone(t.camera.dense_planar_flow(t, gray, K, proposal))
+                flow.assert_not_called()
+
+        for measured, detail, accepted in (
+                ((*chain[:3], px + [0., 5.], pts), True, False),
+                ((*chain[:3], px[:23], pts[:23]), True, False),
+                (chain, False, False), (chain, True, True)):
+            with patch.object(t, '_chain_detail_scores', return_value=np.array([])), \
+                    patch.object(RigidTracker, 'flow_between', return_value=(px, pts)) as flow, \
+                    patch.object(t, '_planar_solve', return_value=measured), \
+                    patch.object(t, '_chain_detail_agrees', return_value=detail):
+                result = t.camera.dense_planar_flow(t, gray, K, chain)
+                flow.assert_called_once()
+                self.assertEqual(flow.call_args.kwargs, dict(win_size=13, max_level=1))
+                self.assertIs(result, measured if accepted else None)
+                self.assertIs(result, t.camera.dense_fit)
+
+    def test_dense_track_remeasurement_still_checks_for_another_panel(self):
+        from unittest.mock import DEFAULT, patch
+        t, K = self.target, self.K
+        for i in range(3):
+            t.update(self.lock, K, i, timestamp_s=i*.06)
+        self.assertGreaterEqual(len(t._prev_px), 24)
+        # Fail only the carried-point fit. Solve the chain and fresh corners
+        # on the actual image, with detail available only for the latter.
+        with patch.object(t, '_planar_solve', wraps=t._planar_solve, side_effect=[None, DEFAULT, DEFAULT]), \
+                patch.object(t, '_chain_detail_scores', side_effect=[
+                    np.array([]), np.array([]), np.ones(5)]), \
+                patch.object(t, '_competing_face', return_value=True) as rival:
+            result, frame = t.update(self.lock, K, 3, timestamp_s=.18)
+        rival.assert_called_once()
+        self.assertIsNotNone(t.camera.dense_fit)
+        self.assertIs(rival.call_args.args[2], t.camera.dense_fit)
+        self.assertTrue(t._identity_disputed)
+        self.assertEqual(result.state, 'lost')
+        self.assertIsNone(frame.render_pose)
+        self.assertIsNone(t.camera._last_good)
 
     def test_wider_planar_flow_only_retries_uncovered_mount(self):
         from unittest.mock import patch

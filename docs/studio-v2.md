@@ -46,8 +46,9 @@ Studio uses `tracking_engine: "v2"` by default for `live_camera: true`. Send `"c
 * Studio's foreground mask controls rendering. A hand covering part of the print can still contribute keypoints inside the selection, so a recovered view must also match the original print. Keep the label clear while showing the tracker new angles.
 * For flat surfaces, V2 checks for a sudden jump when fewer than one third of the previous points support the pose. If detail away from those points contradicts the jump, the tracker can match the previous frame’s print again. This `planar_chain` repair needs at least twice as many inliers, lower reprojection error, a plausible step and agreement with the surrounding image. The two views must overlap, and another visible panel can veto the change. The repair counts toward the limit of three consecutive frame-to-frame matches and cannot teach the gallery.
 * A turn can leave too few points to follow a flat face. If a plausible match to the preceding frame fails the print detail check, V2 can pick new corners on the last verified face and track them forward and back (`planar_flow`). Both fits need at least 24 distinct points. They must agree on the center within two input pixels and explain at least 80% of each other’s points within 2.5 pixels. V2 repeats the print detail check on the new fit and still requires overlap and identity checks. The repair uses the same three-match limit and cannot teach the gallery.
-* A 7 × 7 tracking window can follow points along just one edge. If the fits agree but the design center falls less than two pixels inside the outline of the supporting points, V2 tries one 11 × 11 measurement from the same original corners with a shallower image pyramid. The new fit must pass every check, including the two-pixel margin. A mismatch in pose or print detail ends the attempt.
-* Two faces of a carton can carry the same logo. When fewer than 24 tracks remain from the previous flat face and the estimated position moves by at least 10% of the camera depth, V2 checks whether the surrounding scene continues. A new descriptor match also needs detail from the previous print away from the fitted points. If that evidence is missing, the original photo must confirm the face. A failed check clears the tracks and hides the overlay.
+* With fewer than 24 points on the preceding face, a 7 × 7 tracking window can follow points along just one edge. If the fits agree but the design center falls less than two pixels inside the outline of the supporting points, V2 tries one 11 × 11 measurement from the same original corners with a shallower image pyramid. The new fit must pass every check, including the two-pixel margin. A mismatch in pose or print detail ends the attempt.
+* With at least 24 previous points, the matched features can fill the entire textured area, leaving no independent samples to verify the print. V2 makes one 13 × 13 flow measurement at pyramid levels 1 and 0 only if the descriptor fit has a median reprojection error of at most one pixel and its 8 × 8 detail grid yields **zero usable sites**. Invalid geometry or even one usable site rules out this retry. The new corners start on the last confirmed face, without using the descriptor motion to guide them. The flow fit needs a median error of at most 1.5 pixels, the same two-pixel margin, and separate confirmation from the print. A scene cut or competing panel can still veto it.
+* Two faces of a carton can carry the same logo. When fewer than 24 tracks remain from the previous flat face and the estimated position moves by at least 10% of the camera depth, V2 checks whether the surrounding scene continues. A new descriptor match also needs detail from the previous print away from the fitted points. At **15% of depth or more**, even ordinary optical flow with many surviving tracks needs that independent detail. If the evidence is missing, the original photo must confirm the face. A failed check clears the tracks and hides the overlay.
 * When more than 250 ms separates two timed planar captures, V2 discards the old tracks and checks the print again. A fresh, strong match can still recover immediately. A weaker match cannot carry the previous lock across the gap. This can cause a brief disappearance during a capture stall.
 * For cylinders, V2 can retry a sharp drop in support with an 11 × 11 optical-flow window (`narrow_flow`). A second search tries several rotations and vertical scales (`surface_flow`). A local affine fit can refine the two strongest proposals to account for shear. Reflections, extreme stretching and fits supported by fewer than 24 points are rejected.
 * A single fresh ORB match can survive even as the tracked points slip off the print. V2 can replace such a fit only on a previously repaired lock, with at least 24 inliers but less than two thirds of the previous support, when the original print fails to confirm it. A stronger 11 × 11 measurement must lower the median reprojection error. A separate 9 × 9 measurement must agree: each pose must explain at least 80% of the other window’s points within 2.5 input pixels at resolutions up to 720p. Both must retain at least two thirds of the prior support and pass the motion and original-print checks. Any candidate or ambiguity from a fresh descriptor search vetoes the replacement. The two windows use the same images, so their inlier counts are never added together.
@@ -126,15 +127,19 @@ Compared with `c1d2db2`, only **Corn frames 25–27** changed in the fixed-clock
 
 | Corn frame | Measurement | Center / mean footprint error | Session step |
 | --- | --- | ---: | ---: |
-| 25 | `narrow_flow` | 3.53 / 3.60 px | 150.8 ms |
-| 26 | `tracked` | 3.56 / 3.72 px | 17.7 ms |
-| 27 | `surface_flow` | 3.70 / 9.19 px | 61.4 ms |
+| 25 | `narrow_flow` | 3.53 / 3.60 px | 175.3 ms |
+| 26 | `tracked` | 3.56 / 3.72 px | 15.4 ms |
+| 27 | `surface_flow` | 3.70 / 9.19 px | 59.6 ms |
 
 Across all five clips, Classic withheld 90 visible frames, `538dfdb` withheld 83, `c1d2db2` withheld 80 and current V2 withheld 77. All misplaced BBQ frames 35 and 36, where the mean footprint errors were 10.47 and 12.79 pixels. All left the 377 hidden frames clear and produced zero spill pixels.
 
 In 46 of the 103 turn frames, the center was visible but fewer than seven footprint samples were visible. Both engines withheld the overlay in all 46 cases. These frames stay in the denominator as misses. On the other 57 turns, V2 made 29 accurate placements, withheld 26 and misplaced two.
 
-The separate timing report covers 595 session steps per engine. Classic took a median of 60.0 ms and a 95th percentile of 123.0 ms. V2 took 48.0 ms and 121.7 ms respectively. No step exceeded 250 ms. Classic exceeded the simulated 50 ms interval on 385 steps, V2 on 282. In particular, recovering Corn frame 25 took about three frame intervals. A real-time browser waiting for that reply could skip the next two frames.
+The fixed-clock placement report matched `4e3e5b2` byte for byte, both before and after the extra panel check. The separate timing report covers 595 session steps per engine. With the final tracker, median / 95th percentile times were **73.1 / 160.6 ms for Classic and 55.8 / 143.8 ms for V2**. Classic exceeded the simulated 50 ms interval on 448 steps and V2 on 312. Two Classic steps exceeded 250 ms, both unpainted: BBQ frame 97 (268.5 ms) and Tomato frame 44 (258.4 ms). No V2 step exceeded 250 ms. Recovering Corn frame 25 still took more than three frame intervals. A real-time browser waiting for that reply could skip several frames.
+
+In the first run with the carton recovery, Classic took 76.0 / 176.9 ms and V2 took 50.1 / 156.6 ms. Classic exceeded 50 ms on 428 steps, V2 on 299. One Classic step exceeded 250 ms: it withheld Tomato frame 36 after 254.9 ms. All V2 steps finished within 250 ms. The three Corn steps took 137.1, 12.2 and 55.6 ms.
+
+In the `4e3e5b2` run, Classic took 60.0/123.0 ms and V2 took 48.0/121.7 ms. No step exceeded 250 ms. Classic exceeded 50 ms on 385 steps and V2 on 282. The three Corn steps above took 150.8, 17.7 and 61.4 ms.
 
 In the `c1d2db2` run, Classic took 61.3/126.8 ms and V2 took 46.0/122.1 ms. Only one step exceeded 250 ms: V2 withheld Corn frame 119 after 327.9 ms. In an earlier run, the same Classic code took 101.7 ms at the median and 201.3 ms at the 95th percentile. V2 `541de6a` took 92.6 ms and 218.4 ms. Six Classic steps and eleven V2 steps exceeded 250 ms, including a correct V2 placement on Tomato frame 13 at 252.2 ms. Counting it as a miss left 135/218. The change in Classic time shows why results from different runs need a separate timing comparison.
 
@@ -151,7 +156,65 @@ Ten gains came from Corn, five from Tomato and three from orange juice. The thre
 
 The two shifted selections scored 101/155 for Classic and 111/155 for V2. All ten gains came from the Corn recording. Across the 3,653 original and 368 shifted requests, neither engine painted on a hidden target or spilled pixels outside the visible mask. V2 retained every placement that passed the Classic threshold. Among the 990 accurate Classic placements in A–K, footprint error increased on 55 and decreased on 30. The mean rose from 2.65 to 2.68 pixels.
 
-### Current V2 compared with `c1d2db2` on the same requests
+### Matched replay through T
+
+Across **8,108 requests on 23 schedules** (106 locks), current V2 gained 79 accurate placements over Classic across 32 distinct source frames. It lost one, Tomato 17 on O, for a net gain of 78. The gain over the previous V2 build was three placements, all from one carton movement. Run T added 448 requests to the historical comparison below. It introduced no further changes between V2 builds.
+
+| Last response per visible frame | Classic | V2 `4e3e5b2` | Current V2 |
+| --- | ---: | ---: | ---: |
+| Steady | 917/917 | 917/917 | 917/917 |
+| Movement | 811/985 | 848/985 | 849/985 |
+| Turn | 371/1,176 | 409/1,176 | 411/1,176 |
+| Total accurate | 2,099/3,078 | 2,174/3,078 | 2,177/3,078 |
+| Withheld | 958 | 896 | 893 |
+| Painted over the error limit | 21 | 7 | 7 |
+| Painted with too few visible probes | 0 | 1 | 1 |
+
+All 2,817 painted V2 replies used measured poses. No reply painted on any of the 4,376 hidden-target requests or changed a pixel outside the mask. The placement totals include responses that a live browser could discard for age. They also count the same source frame again when it appears on a different schedule.
+
+**Counting accurate replies that exceeded 250 ms on the server as misses** gives 2,088 for Classic, 2,173 for `4e3e5b2` and 2,175 for current V2. Both V2 builds had ten late replies. Two current replies carried accurate overlays: BBQ frame 20 on B (280.9 ms) and BBQ frame 9 on C (257.3 ms). The earlier build had one late accurate overlay, orange juice frame 22 on S. All three new placements on R met the server deadline.
+
+The final replay took longer overall. Median / 95th percentile server time went from 52.6 / 129.3 ms to 54.5 / 135.1 ms. The 3,559 flat-surface requests took 175.8 seconds on `4e3e5b2` and 191.8 seconds on current V2. The 4,549 cylinder requests took 268.0 and 268.2 seconds respectively. The runs were timed separately. These measurements do not establish a consistent speedup.
+
+### Separate 720p masking check
+
+The foreground mask timing test measures 24 estimates on a synthetic CAD scene. It failed twice on the current build: median times of 9.23 and 8.03 ms exceeded the unchanged 8 ms limit. The other 34 tests in that group passed on both attempts.
+
+We then ran the entire group four times in this order: `4e3e5b2` (5.36 ms), current V2 (5.31 ms), current V2 (5.04 ms) and `4e3e5b2` (4.32 ms). All 35 tests passed each time. The estimator and test code were identical across builds. The repeated runs show timing variability, so the 8 ms target cannot be guaranteed under load.
+
+### Matched replay through S
+
+Across 22 schedules, we checked 101 locks and **7,660 requests** against the recorded inputs: 7,622 JPEGs and 38 PNGs. This includes A–S, both shifted selections and the earlier 319-request run. The schedules reuse the same five development recordings.
+
+| Last response per visible frame | Classic | V2 `4e3e5b2` | Current V2 |
+| --- | ---: | ---: | ---: |
+| Accurate during steady views | 869/869 | 869/869 | 869/869 |
+| Accurate during movement | 774/939 | 806/939 | 807/939 |
+| Accurate during turns | 357/1,115 | 393/1,115 | 395/1,115 |
+| Total accurate | 2,000/2,923 | 2,068/2,923 | 2,071/2,923 |
+| Withheld | 902 | 847 | 844 |
+| Painted over the error limit | 21 | 7 | 7 |
+| Painted with too few visible probes | 0 | 1 | 1 |
+
+Only [orange juice frames 22, 25 and 26 on R](#why-chrome-missed-every-orange-juice-turn-on-r) changed between the two V2 builds. All three went from withheld to accurate. The remaining 7,657 responses matched apart from timing, including duplicates. All 2,672 painted responses had measured poses. V2 left all 4,122 hidden-target requests clear and produced zero spill pixels.
+
+Compared with Classic, current V2 gained 72 accurate placements across 31 distinct frames and lost one placement, Tomato 17 on O. Of the three gains on R, only frame 22 adds a new source frame to that comparison. V2 already gained frame 25 on M and frame 26 on D and O.
+
+**Fewer accurate replies met the server deadline in the first replay with carton recovery.** Counting late replies as misses gave 2,067/2,923 for `4e3e5b2` and 2,061/2,923 with the recovery. We recorded these times before adding the extra identity check for large jumps. This checks server time alone. Encoding in the browser, transport and drawing also use the 250 ms budget.
+
+| Server replay through S | V2 `4e3e5b2` | First carton recovery | Final V2 with panel check |
+| --- | ---: | ---: | ---: |
+| Median / 95th percentile | 52.7 / 129.4 ms | 70.0 / 167.5 ms | 54.2 / 133.4 ms |
+| Replies over 250 ms | 10 | 43 | 9 |
+| Late replies with paint | 1 | 11 | 2 |
+| Late replies with accurate placements | 1 | 10 | 2 |
+| Accurate within the server deadline | 2,067 | 2,061 | 2,069 |
+
+All 11 late overlays in the recovery replay had the same poses and pixels as in `4e3e5b2`. Nine accurate ones were on BBQ, and one was orange juice frame 23 on N (273.0 ms). The remaining one, Tomato 10 on L, also exceeded the placement error limit. In the older run the one late overlay was orange juice frame 22 on S. The three new placements on R all finished within budget.
+
+Adding the panel check preserved every pose and rendered image from the first recovery replay across all 7,660 requests. The builds ran at different times. Even on the 4,287 cylinder requests, which cannot take the new planar path, median server time rose from 54.9 to 73.4 ms in the first recovery run. The separate [Chrome runs](#what-chrome-actually-displayed) include display time and use different submission schedules.
+
+### Earlier matched results: `c1d2db2` to `4e3e5b2`
 
 Across A–R, the two shifted selections and the earlier 319-request schedule, the engines received **96 locks and 7,147 matching requests**. We checked the archived input bytes (7,109 JPEGs and 38 PNGs), timestamps, camera geometry, selections and mask settings. Only timing fields changed. The poses, tracking states, inlier counts and rendered images matched on every request, including duplicates. The three new Corn placements occurred only on the fixed clock.
 
@@ -166,7 +229,7 @@ All 2,510 painted responses had measured poses. Neither build painted on any of 
 
 Classic scored 1,883/2,749 on those same schedules: 822 steady, 725 movement and 336 turn placements. It withheld 846 overlays and misplaced 20. Both V2 builds gained 68 accurate placements over Classic across 30 distinct source frames. They also lost one Classic placement, Tomato frame 17 on O. The resulting net gain of 67 includes repeated observations of the same five recordings.
 
-Median / 95th percentile server times were 53.7 / 129.3 ms for `c1d2db2` and 52.4 / 122.0 ms for current V2. Seven replies exceeded 250 ms in the earlier build and four in the current build. Only one carried an overlay: Tomato frame 26 on M took 250.8 ms with `c1d2db2`. Counting late replies as misses gives 1,949 and 1,950 accurate placements respectively. These runs took place at different times. The [repeated timing comparison on Q](#timing-the-cylinder-searches-on-q) shows why the aggregate times alone cannot establish a speedup.
+Median / 95th percentile server times were 53.7 / 129.3 ms for `c1d2db2` and 52.4 / 122.0 ms for `4e3e5b2`. Seven replies exceeded 250 ms in the earlier build and four in `4e3e5b2`. Only one carried an overlay: Tomato frame 26 on M took 250.8 ms with `c1d2db2`. Counting late replies as misses gives 1,949 and 1,950 accurate placements respectively. These runs took place at different times. The [repeated timing comparison on Q](#timing-the-cylinder-searches-on-q) shows why the aggregate times alone cannot establish a speedup.
 
 ### Server processing time
 
@@ -274,14 +337,14 @@ After removing overlaps, 39 distinct `LOST` requests were associated with those 
 
 ### Timing the cylinder searches on Q
 
-We replayed the same 448 requests twice per build with 12 OpenCV threads, reversing the order in round two. The 31 requests that used parallel pose checks in current V2 define the comparison group for both builds. The solve column measures elapsed time for the whole batch, including worker startup and shutdown. All four runs reproduced the original images, tracking states and methods. No response exceeded 250 ms.
+We replayed the same 448 requests twice per build with 12 OpenCV threads, reversing the order in round two. The 31 requests that used parallel pose checks in `4e3e5b2` define the comparison group for both builds. The solve column measures elapsed time for the whole batch, including worker startup and shutdown. All four runs reproduced the original images, tracking states and methods. No response exceeded 250 ms.
 
 | Round and order | Build | Pose checks on 31 requests | Total time on those 31 | Total time on all 448 |
 | --- | --- | ---: | ---: | ---: |
-| 1 · First | Current V2 | 857 ms | 2.90 s | 22.03 s |
+| 1 · First | `4e3e5b2` | 857 ms | 2.90 s | 22.03 s |
 | 1 · Second | `c1d2db2` | 1,170 ms | 3.06 s | 21.60 s |
 | 2 · First | `c1d2db2` | 1,156 ms | 3.04 s | 20.95 s |
-| 2 · Second | Current V2 | 888 ms | 3.01 s | 22.57 s |
+| 2 · Second | `4e3e5b2` | 888 ms | 3.01 s | 22.57 s |
 
 Nine of the 39 `LOST` requests associated with missed turns used the parallel checks. They accounted for seven withheld turns and preceded 14 skipped turns. On those nine requests, solving poses was the largest cost in the initial profile (442 ms, compared with 356 ms for feature extraction). Solving those batches took 411 versus 292 ms in round one and 383 versus 319 ms in round two, with `c1d2db2` listed first. Elapsed time across all 39 requests fell from 3.38 to 3.22 seconds in round one and rose from 3.22 to 3.46 seconds in round two.
 
@@ -295,6 +358,43 @@ To isolate the cost of the pose checks, we also ran each batch four times on the
 Parallel checks took 35% less time across the 31 batches. All four passes returned the same 15 pose hypotheses in the same order, with identical inliers and geometry. The nine batches associated with missed turns returned no valid pose in any pass. Parallelism reduced the cost of rejecting those matches. The replay still reproduced all 448 original images.
 
 **The pose checks were faster, but both complete Q replays took longer.** Feature extraction remained the largest cost. Six of the seven skipped turns that passed the earlier fixed-clock test followed a request that was still tracking. Faster searches after a loss could help only part of this gap.
+
+### Why Chrome missed every orange juice turn on R
+
+On R, Chrome skipped 41 visible turn frames before submission. For 36 of them the preceding request returned `LOST`; for five it returned `TRACKING`. The 36 skips followed 29 distinct requests with a median browser request time of 102.8 ms. Some requests spanned several frames. The logs cannot tell us how much each skip depended on server time, camera sampling or browser scheduling.
+
+V2 withheld another 43 turns, all `LOST`, with a median request time of 83.3 ms. Twenty searches failed to find the print, 13 planar fits failed verification, five searches were deferred, three frames had too few correspondences, one cylinder repair failed verification and one pose solve failed. Of the 84 skips and holds, 46 had too few visible probes for a placement score. Six skipped and five withheld turns passed the fixed-clock test.
+
+After removing overlaps, 46 distinct `LOST` requests accounted for the 43 holds and preceded the 36 skips. Replaying R with 12 OpenCV threads reproduced all 474 images. Those 46 requests took 4.50 seconds, including 2.27 seconds extracting RootSIFT features, 0.76 seconds matching and 0.60 seconds solving cylinder poses.
+
+Orange juice accounted for six of the eleven missed turns that passed at the fixed clock. Chrome skipped frames 24, 27 and 29 and V2 withheld 25, 26 and 28. The other five misses were Tomato 25–28 and Corn 27.
+
+The tracker had already lost the carton during movement. At frame 19, it had 38 matches. The next submission was frame 22, 119 ms later. Only six ordinary tracks survived. Matching the previous face gave 29 distinct inliers with a median error of 0.48 pixels, but left no independent detail samples to check the print. The fallback pointed to a competing panel and the tracker cleared the lock’s active points.
+
+On the same submissions, the new measurement followed 34 fresh corners. The design center fell 4.9 input pixels inside their outline, and seven of eight independent print samples agreed. The next two submissions retained 18 and 14 inliers. The tracker withheld the next frame, 28. These are three observations of one carton movement. The recovery cannot place an overlay on a skipped frame.
+
+| R · Orange juice, server replay | `4e3e5b2` | Current V2 | Center / footprint error at 720p | First replay | Final replay |
+| --- | --- | --- | ---: | ---: | ---: |
+| 22 · Movement | Withheld | `planar_flow` | 2.29 / 2.85 px | 135.8 ms | 98.5 ms |
+| 25 · Turn | Withheld | `planar_ippe` | 4.53 / 5.04 px | 88.4 ms | 59.2 ms |
+| 26 · Turn | Withheld | `planar_ippe` | 5.46 / 5.42 px | 96.7 ms | 55.3 ms |
+
+Rescoring the saved images against the annotated mesh confirmed all nine probes were visible on each of the three frames. The overlay changed 259, 238 and 219 pixels respectively above the scoring threshold. None fell outside the visible mask. All nine probes were still visible at frame 28, where the tracker withheld the overlay. That frame counts as a miss.
+
+### Did recovering the carton save time?
+
+We replayed the 102 orange juice requests on R twice per build, reversing the order for the second round. These timings isolate the recovery change, before the additional panel check. Each column gives the combined time for the indicated requests.
+
+| Round and order | Build | Frames 22, 25 and 26 | All requests from 22 through 33 | Whole clip |
+| --- | --- | ---: | ---: | ---: |
+| 1 · First | Carton recovery | 250 ms | 623 ms | 5.12 s |
+| 1 · Second | `4e3e5b2` | 359 ms | 581 ms | 5.36 s |
+| 2 · First | `4e3e5b2` | 304 ms | 529 ms | 5.03 s |
+| 2 · Second | Carton recovery | 248 ms | 681 ms | 5.59 s |
+
+The recovery saved time on the three new placements in both rounds. The next failed attempt on frame 28 took about twice as long, and two requests for frame 33 needed additional feature searches. Over the whole clip the recovery reduced `LOST` responses from 72 to 69, with no consistent speedup. Only one reply expired in the repeats: an unpainted frame 38 at 255.6 ms in round two.
+
+On N, both builds used the existing retry for sparse tracks at orange juice frame 23. The same pose and pixels took 283.7 and 147.3 ms on `4e3e5b2`, and 180.4 and 150.4 ms with the recovery. The original 273.0 ms reply remains a miss in the deadline count.
 
 ## What Chrome actually displayed
 
@@ -310,7 +410,51 @@ For each source frame, the display score uses the last reply Chrome drew. A miss
 | O · With panel and timing checks | 34 | 30 | 12 | 76 |
 | P · Same build, separate run | 42 | 47 | 24 | 113 |
 | Q · `c1d2db2` | 43 | 46 | 18 | 107 |
-| R · Current V2 | 43 | 47 | 19 | 109 |
+| R · `4e3e5b2` | 43 | 47 | 19 | 109 |
+| S · Carton recovery | 42 | 50 | 21 | 113 |
+| T · Carton recovery and panel check | 43 | 42 | 16 | 101 |
+
+### Run T: where the 117 misses came from
+
+Chrome skipped 68 visible frames, and V2 withheld the design on 49 others. All 101 visible frames where Chrome showed the design passed both placement checks. No overlay appeared on a hidden target or spilled outside the mask. One reply arrived after 248.6 ms and never reached the display. It contained no overlay and the target was already hidden (Pudding frame 62), so it contributes nothing to visible coverage.
+
+| Turn frames by recording | Accurate in Chrome T | Skipped | Withheld |
+| --- | ---: | ---: | ---: |
+| BBQ | 3/24 | 9 | 12 |
+| Corn | 3/22 | 9 | 10 |
+| Orange juice | 2/10 | 5 | 3 |
+| Pudding | 3/21 | 9 | 9 |
+| Tomato | 5/26 | 10 | 11 |
+| All turns | 16/103 | 42 | 45 |
+
+All 16 accurate turns also passed at the fixed clock. Of the 13 other fixed-clock successes, Chrome skipped eight and V2 withheld five. Eight of those 13 were on BBQ. Of the 46 turn frames with too few visible probes, Chrome skipped 22 and V2 withheld 24.
+
+BBQ accounted for the largest drop from S to T. On S the tracker retained 76 inliers at frame 26, and Chrome showed every frame from 27 through 34 accurately. On T the tracker retained 30 inliers at 26. Chrome drew that frame at age 161.4 ms, skipped 27 and 28 and next submitted frame 29, with a 125 ms gap between captures. V2 lost the print there. It also withheld 31 and 34, and Chrome skipped 30, 32 and 33.
+
+On orange juice, Chrome went directly from frame 19 to 22 in 137.5 ms. The two JPEGs matched R byte for byte. Both runs had 38 inliers at frame 19, but they reached that frame through different earlier submissions. The estimated camera depth there was 39.5 cm on R and 38.8 cm on T. At frame 22 ordinary tracking retained 31 points on T, versus six on R.
+
+Chrome displayed frame 24 with center / footprint errors of 2.29 / 3.39 pixels and frame 26 three times, ending at 1.76 / 3.25 pixels. V2 withheld frame 27. Neither turn used the new measurement.
+
+### Earlier runs on the same recordings
+
+On S, Chrome drew 507 of 508 replies after setup. One unpainted reply for Corn frame 25 arrived at 317.1 ms and expired. No other reply went undrawn. Chrome skipped 49 visible frames, and V2 withheld 55 placements on frames that reached the screen. Every displayed overlay passed both placement checks. No overlay appeared on a hidden target or spilled outside the visible mask.
+
+| Turn frames by recording | Accurate in Chrome S | Skipped | Withheld | Expired |
+| --- | ---: | ---: | ---: | ---: |
+| BBQ | 11/24 | 4 | 9 | 0 |
+| Corn | 1/22 | 10 | 10 | 1 |
+| Orange juice | 2/10 | 2 | 6 | 0 |
+| Pudding | 2/21 | 6 | 13 | 0 |
+| Tomato | 5/26 | 12 | 9 | 0 |
+| All turns | 21/103 | 34 | 47 | 1 |
+
+Chrome showed the carton on frames 24 and 26. The center / footprint errors were 2.78 / 3.40 and 2.11 / 3.12 pixels respectively. Chrome skipped frame 25 and drew frame 26 twice. V2 lost the print at frame 27.
+
+The images for frames 19 and 22 matched across R and S. On S the interval between them was longer (164 ms), but Chrome submitted frame 21 in between. Both builds followed 12 points at frame 21 and 36 at frame 22 without the new measurement.
+
+We also tried two artificial changes to the request order. Inserting S’s frame 21 into R let both builds keep the carton through frame 26 using ordinary flow. Removing frame 21 from S also left both builds accurate through 26. The extra view helped on R, but the earlier tracking history mattered too. These two trials measured pose only and contribute nothing to the Chrome or replay totals.
+
+All 21 turns that Chrome displayed accurately on S also passed at the fixed clock. Of the other eight fixed-clock successes, Chrome skipped Corn 26–27, Pudding 26 and orange juice 25. The Corn 25 reply expired, and V2 withheld orange juice 27–29. The 46 turns with too few visible probes accounted for 19 skips and 27 withheld overlays.
 
 On R, Chrome displayed all 469 replies after setup. It skipped 61 visible frames before submission, and Studio withheld 48 overlays. Every displayed overlay passed both placement checks. There was no hidden-target paint or mask spill.
 
@@ -339,9 +483,17 @@ Schedule N tested the two recovery changes before the additional checks for pane
 
 ### Which gains came from tracking?
 
-Replaying R’s **474 requests** gave **107/162** accurate placements with Classic and **114/162** with both `c1d2db2` and current V2. Both V2 builds returned identical poses, methods, inlier counts and rendered images on all 474 requests. Their median / 95th percentile server times were 52.0 / 126.6 ms and 51.4 / 113.1 ms respectively. The only V2 server response over 250 ms was an unpainted `c1d2db2` reply on Corn frame 119.
+On T, Classic scored **99/155** and both V2 builds scored **106/155**. The two V2 builds produced identical poses, tracking states and pixels on all 448 requests, including setup and duplicates. On the subset Chrome actually drew after setup, counting all 218 visible source frames, Classic would have placed 94 accurately and both V2 builds placed 101. The seven gains over Classic were Corn 25–26 and Tomato 10, 12, 14, 16 and 20. The carton recovery on R did not repeat on T.
 
-Five requests were for setup. Using only the draws after setup and counting all visible source frames gives 102/218 for Classic and 109/218 for both V2 builds. The seven gains over Classic were Corn 25–26 and Tomato 10, 12, 14, 16 and 19. **All seven were already present in `c1d2db2`.** The rise from 107 on Q to 109 on R came with a different request schedule. It cannot establish a real-time tracking improvement.
+Median / 95th percentile server times on T were 69.3 / 170.1 ms for Classic, 51.0 / 126.1 ms for `4e3e5b2` and 61.6 / 148.1 ms for current V2. Two Classic replies and one current V2 reply exceeded 250 ms, all without paint. The late V2 reply was Pudding frame 62 (250.6 ms). That timing comes from replaying the request separately from the browser run.
+
+On S, Classic scored **117/174** and both V2 builds scored **118/174**. Using only the submissions Chrome drew after setup, with all 218 visible frames in the denominator, gives 112 for Classic and 113 for both V2 builds. V2 recovered Tomato frame 10 (3.24 / 4.23 pixels). A separate center-only check flagged BBQ frame 35: Classic placed the center within 8.07 pixels, but its footprint error reached 12.10 pixels. Both V2 builds withheld that placement. All 513 responses matched between `4e3e5b2` and current V2 apart from timing. The four extra accurate displays from R to S therefore cannot establish an improvement from this change.
+
+Server replay on S took a median / 95th percentile of 72.5 / 188.4 ms with `4e3e5b2`, 50.6 / 147.7 ms with the first carton recovery and 52.0 / 141.6 ms with the final panel check. Six older replies exceeded 250 ms, including one accurate placement on orange juice frame 22. The other two builds each had two late replies, all unpainted. Counting these as misses gives 117 versus 118 accurate placements. These runs were timed separately, and on R the timing difference went the other way.
+
+Replaying R’s **474 requests** gave **107/162** accurate placements with Classic, **114/162** with both `c1d2db2` and `4e3e5b2`, and **117/162** with current V2. Only orange juice frames 22, 25 and 26 changed. They raised the turn count from 19 to 21 and reduced withheld placements from 48 to 45. Median / 95th percentile server times were 52.0 / 126.6 ms for `c1d2db2`, 51.4 / 113.1 ms for `4e3e5b2`, 52.4 / 132.4 ms for the first carton recovery and 53.2 / 144.3 ms with the final panel check. The only V2 server response over 250 ms was an unpainted `c1d2db2` reply on Corn frame 119.
+
+Five requests were for setup. Using only the requests Chrome drew after setup and counting all visible source frames gives 102/218 for Classic, 109/218 for `c1d2db2` and `4e3e5b2`, and 112/218 for current V2. The first seven gains over Classic were Corn 25–26 and Tomato 10, 12, 14, 16 and 19. **The browser actually showed 109 accurate placements on R.** The three carton recoveries came from replaying that schedule with the updated tracker.
 
 On Q, replaying all 448 requests gave **110/156** accurate placements with Classic and **112/156** with both `541de6a` and `c1d2db2`. The two V2 builds produced the same images and poses on all 448 requests. Median server time was 54.2 ms for `541de6a` and 51.3 ms for `c1d2db2`. The 95th percentiles were 118.9 and 118.1 ms. Both finished every server response within 250 ms.
 
@@ -386,14 +538,21 @@ After counting only the last response per source frame on each schedule, accurac
 
 ### Age of displayed frames
 
-| Real-time Chrome, after setup | `538dfdb` | M · `dcd648f` | N · Recovery | O · `541de6a` | P · `541de6a` | Q · `c1d2db2` | R · Current V2 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Replies shown, including frames without paint | 310/314 | 393/396 | 343/348 | 318/324 | 422/423 | 442/443 | 469/469 |
-| Replies shown with paint, including duplicates | 98 | 133 | 137 | 105 | 163 | 152 | 151 |
-| Median displayed age | 121.8 ms | 99.4 ms | 106.7 ms | 108.9 ms | 92.8 ms | 83.9 ms | 78.3 ms |
-| 95th percentile age | 202.4 ms | 176.9 ms | 203.2 ms | 203.5 ms | 161.4 ms | 162.4 ms | 159.4 ms |
-| Maximum displayed age | 237.6 ms | 240.6 ms | 246.4 ms | 248.3 ms | 233.9 ms | 241.2 ms | 230.9 ms |
-| Refreshes showing `STALE` | 257/1,800 | 111/1,798 | 264/1,799 | 309/1,799 | 90/1,800 | 59/1,800 | 33/1,800 |
+| Real-time Chrome, after setup | Replies shown | With paint | Median age | 95th percentile | Maximum age | Refreshes showing `STALE` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `538dfdb` | 310/314 | 98 | 121.8 ms | 202.4 ms | 237.6 ms | 257/1,800 |
+| M · `dcd648f` | 393/396 | 133 | 99.4 ms | 176.9 ms | 240.6 ms | 111/1,798 |
+| N · Recovery | 343/348 | 137 | 106.7 ms | 203.2 ms | 246.4 ms | 264/1,799 |
+| O · `541de6a` | 318/324 | 105 | 108.9 ms | 203.5 ms | 248.3 ms | 309/1,799 |
+| P · `541de6a` | 422/423 | 163 | 92.8 ms | 161.4 ms | 233.9 ms | 90/1,800 |
+| Q · `c1d2db2` | 442/443 | 152 | 83.9 ms | 162.4 ms | 241.2 ms | 59/1,800 |
+| R · `4e3e5b2` | 469/469 | 151 | 78.3 ms | 159.4 ms | 230.9 ms | 33/1,800 |
+| S · Carton recovery | 507/508 | 154 | 76.4 ms | 134.6 ms | 189.9 ms | 27/1,799 |
+| T · With panel check | 442/443 | 140 | 86.4 ms | 156.4 ms | 234.9 ms | 41/1,800 |
+
+These counts include duplicate submissions. The median age of replies with an overlay was 61.8 ms on T. All five stopped streams ended in `STALE` with saving disabled.
+
+The median age of replies with an overlay was 56.0 ms on S. Corn accounted for 20 stale refreshes and Tomato for seven. All five stopped streams ended in `STALE` with saving disabled.
 
 The median age of replies with an overlay was 51.2 ms on R. The browser could show `STALE` while waiting for the next camera image or result, even though each new result reached the display within 250 ms.
 
@@ -404,6 +563,14 @@ N showed more accurate placements but also more stale refreshes than M. Corn acc
 Tomato accounted for 158 stale refreshes on O and 52 on P. Median age for replies with an overlay was 73.3 ms on O and 52.1 ms on P. All five stopped streams in each run ended in `STALE` with saving disabled. Separate browser tests passed 105 checks across seven scenarios covering delayed replies, delayed image decoding, pause, a stopped stream, engine switching and the pose-only preview.
 
 ## Interruption checks
+
+We tested the orange juice recovery on R with 13 variations. Only the original transition from frame 19 to 22 produced a measured `planar_flow` pose. The tracker withheld the overlay with a 251 ms gap, a tracking mask, disputed identity, a competing face, a scene cut, a spent chain budget, missing time, a skipped request ID, a disabled retry, missing confirmation or contradictory print detail. The recovery used one of the three allowed frame-to-frame matches and taught the gallery no new view.
+
+We also cut from frames 19, 22, 25 and 26 to 64 submissions where the original face was hidden (61 distinct images). **Five of the 256 jumps initially painted the wrong face.** All five started at frame 19, before the recovery. Replaying those five with `4e3e5b2` gave exactly the same false poses. Ordinary optical flow retained 17–26 points while the background stayed continuous. The estimated position jumped by 16–26% of camera depth. Neither the original photograph nor independent detail from the previous face confirmed the new panel.
+
+With the extra print check for large translations, V2 withheld all 256 jumps, cleared the active points and kept the genuine frame 22 recovery. These deliberate cuts are separate from the chronological replay, which showed no hidden-target paint.
+
+The check also allowed a real jump on schedule E. From orange juice frame 12 to 14 the measured translation was 16.3% of camera depth. Independent print detail confirmed the change. The 29-inlier fit retained the previous build’s pose and pixels, with 2.16 / 5.62 pixels of center / footprint error.
 
 At the fixed clock, only the unmodified Corn frame 25 test recovered the 114-point fit. V2 withheld the overlay with a full tracking mask, a 251 ms gap, failed print confirmation, conflicting artwork, a missing second flow measurement, a prior identity dispute or an ambiguous descriptor search. Clearing the prior repair flag in a separate control kept the ordinary fit and prevented replacement.
 
@@ -421,6 +588,6 @@ Another 15 sequences interrupted the tracker immediately after four cylinder rep
 
 Nine more sequences interrupted the orange juice turn after frame 26, 27 or 29 with a blackout, a different product or the opposite side of the carton. All 54 interruption frames stayed clear. In every sequence V2 withheld the first genuine return and painted the following five frames.
 
-To check the retries directly, we interrupted Corn after frames 25 and 27 on L, orange juice after frames 21, 23 and 25 on M, and Corn after the two new placements on M (27 and 29). Each cut point had three interruptions: a blackout, a different product and the opposite side. Across these 21 sequences, all **126 interruption frames** matched the incoming images pixel for pixel. V2 withheld the first return in every sequence and painted the next five, for 105 of 126 return frames.
+To check the retries directly, we interrupted Corn after frames 25 and 27 on L, orange juice after frames 21, 23 and 25 on M, Corn after frames 27 and 29 on M, and orange juice after frames 22, 25 and 26 on R. Each cut point had three interruptions: a blackout, a different product and the opposite side. Across these 30 sequences, all **180 interruption frames** matched the incoming images pixel for pixel. V2 withheld the first return in every sequence and painted the next five, for 150 of 180 return frames.
 
 The Corn recording also tests sensitivity to frame order and spacing. Replaying the first 38 requests of schedule K gave Classic 22/26 accurate visible placements and V2 24/26. Removing duplicate source frames gave 22/26 and 23/26. Keeping only even or odd requests gave both engines 14/16 or 13/17 respectively. These checks reuse the same inputs and do not count toward the main scores.
