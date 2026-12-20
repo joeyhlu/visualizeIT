@@ -2554,6 +2554,105 @@ class TestFlowRetryOptIn(unittest.TestCase):
         self.assertEqual(target.update(source, K, 0, timestamp_s=0.)[0].state, 'tracking')
         return target, source, K
 
+    def _orb_jump(self, target, image, K, *, angle=64., count=19, stamp=.2, frame_id=1,
+                  exclude_mask=None):
+        """Simulate a precise but flipped descriptor fit after flow has expired."""
+        from unittest.mock import patch
+        from .tracker import TrackingResult
+        fast = target.fast
+        rotation = fast.motion.rotation @ _pose(yaw=angle)[:3, :3]
+        points = fast.previous_points[:count].copy()
+        self.assertEqual(len(points), count)
+        t = fast.motion.translation.copy()
+        pixels, _ = fast._project(points, K, (rotation, t))
+        result = TrackingResult(frame_id, 'tracking', None, rotation, t,
+                                dict(inliers=count, featureCoverage=.5, medianReprojectionErrorPixels=.8))
+        with patch.object(fast, '_match_verified', return_value=(pixels, points)), \
+                patch.object(fast, 'solve', return_value=(result, pixels, points)) as solve:
+            output = target.update(image, K, frame_id, timestamp_s=stamp, exclude_mask=exclude_mask)
+        solve.assert_called_once()
+        self.assertIsNone(solve.call_args.kwargs['prior_pose'])
+        self.assertIsNone(fast.flow_retry_check)
+        return output
+
+    def test_weak_orb_jump_after_flow_expiry_needs_current_descriptors(self):
+        from unittest.mock import patch
+        target, image, K = self._target()
+        self.assertTrue(target.fast._external_seed)
+        previous = target.fast.motion.rotation.copy(), target.fast.motion.translation.copy()
+        moved = np.roll(image, 12, axis=1)
+        with patch.object(target.relocalizer, 'relocalize', wraps=target.relocalizer.relocalize) as scan:
+            result, frame = self._orb_jump(target, moved, K)
+        scan.assert_called_once()
+        for actual, expected in zip(scan.call_args.kwargs['prior_pose'], previous, strict=True):
+            np.testing.assert_allclose(actual, expected)
+        self.assertEqual(result.statistics['poseSource'], 'relocalized')
+        self.assertIsNotNone(frame.measured_pose)
+        self.assertIsNotNone(frame.render_pose)
+        np.testing.assert_allclose(result.rotation, previous[0], atol=.03)
+        center = K @ result.translation
+        np.testing.assert_allclose(center[:2] / center[2], [212., 160.], atol=1.)
+        self.assertTrue(target.fast._external_seed)
+
+    def test_rejected_orb_jump_cannot_seed_or_render_during_blackout(self):
+        target, image, K = self._target()
+        views = len(target.camera.views)
+        result, frame = self._orb_jump(target, np.zeros_like(image), K, count=23, stamp=.25)
+        self.assertEqual(result.reason, 'orb_rotation_unverified')
+        self.assertIsNone(result.rotation)
+        self.assertIsNone(frame.measured_pose)
+        self.assertIsNone(frame.render_pose)
+        self.assertIsNone(target.fast.previous_gray)
+        self.assertFalse(target.fast.motion.initialized)
+        self.assertEqual(len(target.camera.views), views)
+
+    def test_ambiguous_relocalization_does_not_restore_rejected_orb_pose(self):
+        from unittest.mock import patch
+        from .relocalizer import PoseHypothesis, RelocalizationResult
+        target, image, K = self._target()
+        fast = target.fast
+        hypotheses = []
+        for angle in (-22., 22.):
+            rotation = fast.motion.rotation @ _pose(yaw=angle)[:3, :3]
+            t = fast.motion.translation.copy()
+            points = fast.previous_points[:24].copy()
+            pixels, _ = fast._project(points, K, (rotation, t))
+            hypotheses.append(PoseHypothesis(rotation, t, 24, .8, .7, ['test'], pixels, points))
+        tie = RelocalizationResult(False, None, None, 0, None, True, hypotheses=hypotheses,
+                                   reason='ambiguous_symmetry_tie')
+        with patch.object(target.relocalizer, 'relocalize', return_value=tie) as scan:
+            result, frame = self._orb_jump(target, image, K)
+        scan.assert_called_once()
+        self.assertEqual(result.reason, 'resolving_symmetry_ambiguity')
+        self.assertIsNone(frame.measured_pose)
+        self.assertIsNone(frame.render_pose)
+        self.assertFalse(fast.motion.initialized)
+        self.assertIsNone(fast.previous_pixels)
+        self.assertFalse(fast._external_seed)
+
+    def test_orb_jump_check_preserves_strong_nearby_and_unrelated_acquisitions(self):
+        from unittest.mock import patch
+        for case in ({'count': 24}, {'angle': 49.9}, {'stamp': .251}, {'frame_id': 2},
+                     {'external': False}, {'masked': True}, {'previous_mask': True},
+                     {'verified': -1}, {'verified_time': None}):
+            with self.subTest(case=case):
+                target, image, K = self._target()
+                options = case.copy()
+                target._cyl_prev_masked = options.pop('previous_mask', False)
+                if options.pop('masked', False):
+                    options['exclude_mask'] = np.zeros(image.shape[:2], bool)
+                if 'external' in options:
+                    target.fast._external_seed = options.pop('external')
+                if 'verified' in options:
+                    target.fast._verified_frame_id = options.pop('verified')
+                if 'verified_time' in options:
+                    target.fast._verified_timestamp_s = options.pop('verified_time')
+                with patch.object(target.relocalizer, 'relocalize', wraps=target.relocalizer.relocalize) as scan:
+                    result, _ = self._orb_jump(target, image, K, **options)
+                scan.assert_not_called()
+                self.assertEqual(result.statistics['freshInliers'], case.get('count', 19))
+                self.assertEqual(result.statistics['flowInliers'], 0)
+
     def test_cold_cylinder_deferral_advances_clocks_but_cannot_render(self):
         from unittest.mock import patch
         t, image, K = self._target()

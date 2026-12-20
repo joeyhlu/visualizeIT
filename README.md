@@ -22,9 +22,13 @@ To try Studio without a camera or recording, open [the sample card](docs/sample-
 
 For a live test, choose **Camera / photo** → **Start camera**, grant access, and frame a distinctive printed label. Set the surface and width, draw a tight box around the print and click **Lock selection**. Start facing the label and turn it slowly. If the artwork disappears, show the same print again. **Select again** starts a new lock without switching cameras. Fast turns and nearly edge-on labels can still lose tracking.
 
-On five development recordings at a simulated 20 Hz, V2 placed the design accurately on **65 of 70 movement frames and 29 of 103 turn frames**. Classic scored 58 and 23 respectively. Those scores stayed the same in this update. On a replay of Chrome run R, tracking fresh corners on the orange juice carton recovered one movement frame and two turn frames. A separate print check prevented five wrong-face overlays in 256 deliberate jumps between carton faces.
+On five development recordings at a simulated 20 Hz, V2 placed the design accurately on **65 of 70 movement frames and 29 of 103 turn frames**. Classic scored 58 and 23 respectively. Those scores stayed the same in this update.
 
-In the latest real-time Chrome run on those recordings, V2 displayed accurate overlays on **101 of 218** visible frames, including 42 of 70 movement frames and 16 of 103 turn frames. Chrome skipped 68 visible frames and V2 withheld 49 placements. Every displayed overlay passed the placement checks. The previous run scored 113/218. Both V2 builds gave identical placements on the latest run’s requests. Fast rotation remains unreliable, and physical-camera performance is unverified.
+V2 now checks sudden rotation after a capture gap on a cylinder. Replaying the exact requests from Chrome run T reduced the BBQ bottle’s orientation error at frame 26 from **59.9° to 14.3°**. The design stayed within the placement limit on frames 29 and 31, where the previous build lost tracking. Rotation was still about 25° off on those frames, and V2 hid the design at frame 34.
+
+Across 23 historical request schedules, the check added six accurate placements on four distinct BBQ frames. The score rose from 2,177 to 2,183 out of 3,078. Counting server replies later than 250 ms as misses reduced the score from 2,175 to 2,162 in these separately timed replays.
+
+In two real-time Chrome runs on those recordings, V2 displayed accurate overlays on **57/218 and 77/218** visible frames. It covered 21/70 and 35/70 movement frames, but only 5/103 and 8/103 turns. The second run misplaced one overlay on BBQ frame 30. The previous build displayed 101/218 on a different submission schedule. The replay gains did not translate into better display coverage in these runs. Fast rotation remains unreliable, and physical-camera performance is unverified.
 
 Run `.\.venv\Scripts\python.exe scripts\check_studio_camera.py` for a synthetic movement, rotation and blackout comparison without camera access. See [Studio V2 results and limitations](docs/studio-v2.md) for the matched recording tests, browser checks and scoring rules.
 

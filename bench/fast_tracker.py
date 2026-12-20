@@ -378,7 +378,16 @@ class PredictiveRigidTracker(FastRigidTracker):
         gap_dt = self._elapsed_since_verified_s + dt
         if timestamp_s is not None and self._verified_timestamp_s is not None:
             gap_dt = timestamp_s - self._verified_timestamp_s
+        seed_rotation = None
         if gap_dt > (self.max_grace_frames + 1) / self.fps_hint + 1e-9:
+            # The live cylinder owner enables retries only on adjacent, measured
+            # frames. A recent descriptor seed can still contradict a weak ORB
+            # reacquisition after LK expires. Never reuse it to predict or fit.
+            if (self.flow_retry_check is not None and self._external_seed
+                    and self._verified_frame_id == frame_number - 1
+                    and timestamp_s is not None and self._verified_timestamp_s is not None
+                    and gap_dt <= .25 and exclude_mask is None):
+                seed_rotation = self.motion.rotation
             self.reset_temporal()
         self._last_frame_id = frame_number
         if timestamp_s is not None:
@@ -505,12 +514,17 @@ class PredictiveRigidTracker(FastRigidTracker):
                         result = cand[0]
                         stats = result.statistics
                         median = stats.get('medianReprojectionErrorPixels')
-                        if (stats['inliers'] >= 16 and stats['featureCoverage'] >= .15
+                        if not (stats['inliers'] >= 16 and stats['featureCoverage'] >= .15
                                 and median is not None and math.isfinite(median) and median <= 2.2 * scale):
+                            fresh_failure = pose_free('orb_acquisition_unverified', result)
+                        elif (seed_rotation is not None and stats['inliers'] < 24
+                              and np.trace(seed_rotation.T @ result.rotation) < 1 + 2 * math.cos(math.radians(50.))):
+                            # Outside the relocalizer's prior cone. Let it check
+                            # the current image before committing a new lock.
+                            fresh_failure = pose_free('orb_rotation_unverified', result)
+                        else:
                             stats.update(poseSource='orb_reacquired', freshInliers=len(cand[2]), flowInliers=0)
                             chosen = cand
-                        else:
-                            fresh_failure = pose_free('orb_acquisition_unverified', result)
                     else:
                         fresh_failure = pose_free(cand.reason, cand)
         elif need_fresh:
