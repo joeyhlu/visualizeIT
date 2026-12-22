@@ -87,7 +87,7 @@ class TestMapVideo(unittest.TestCase):
         design = np.full((64, 64, 4), 255, np.uint8)
         mid = len(self.poses) // 2
         output = Path(self.dir.name) / 'mapped.mp4'
-        report, tracks, scene, surface, poses = map_video(
+        report, tracks, scene, surface, poses, _ = map_video(
             self.clip, design, (.37, .3, .63, .68), output, frame=mid, out_short_side=H)
         self.assertEqual(report['design_drawn'], len(self.poses))
         self.assertTrue(output.stat().st_size)
