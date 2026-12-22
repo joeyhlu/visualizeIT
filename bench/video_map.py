@@ -1,0 +1,681 @@
+"""Attach a design to an object in a recorded video.
+
+The live tracker follows only the print inside the selected box, one frame at a
+time. A recorded clip lets us do better: follow points across the *whole* scene,
+solve every camera position together, then fix the design to the object in 3D.
+Turning away, blur, glare and plain areas on the object then matter much less,
+because the rest of the room still says where the camera is.
+
+This assumes the object stays still while the camera moves around it.
+"""
+from __future__ import annotations
+
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import queue
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+
+import cv2
+import numpy as np
+from scipy.optimize import least_squares
+
+MAX_TRACKS = 900
+GRID = 24                 # pixels between new feature points
+KEY_MOTION = 0.022        # keyframe spacing, as a fraction of the image diagonal
+KEY_GAP = 12              # never go longer than this many frames without a keyframe
+PAIR_STEPS = (1, 2, 3, 5, 8, 12, 18)
+
+
+class MappingError(RuntimeError):
+    """The clip cannot be mapped. The message is written for the person using it."""
+
+
+# ---------------------------------------------------------------- 1. follow points
+
+
+@dataclass
+class Tracks:
+    size: tuple[int, int]               # working width, height
+    fps: float
+    ids: list[np.ndarray]               # per frame: track ids
+    xy: list[np.ndarray]                # per frame: positions, same order as ids
+    keys: list[int]                     # keyframe indices
+
+
+def _open(path):
+    cap = cv2.VideoCapture(str(path))
+    if not cap.isOpened():
+        raise MappingError(f'Could not open the video {path}')
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    return cap, fps if np.isfinite(fps) and fps > 0 else 30.
+
+
+def _work_size(w, h, short_side):
+    s = min(1., short_side / min(w, h))
+    return max(2, round(w * s)), max(2, round(h * s))
+
+
+def _new_points(gray, existing, want):
+    mask = np.full(gray.shape, 255, np.uint8)
+    for x, y in existing:
+        cv2.circle(mask, (int(x), int(y)), GRID // 2, 0, -1)
+    p = cv2.goodFeaturesToTrack(gray, want, .004, GRID // 2, mask=mask, blockSize=5)
+    return np.empty((0, 2), np.float32) if p is None else p.reshape(-1, 2)
+
+
+def follow_points(path, *, short_side=540, progress=None):
+    """Track points over the full frame, checking every step forward and backward."""
+    def shrink(bgr):
+        return cv2.resize(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY),
+                          _work_size(bgr.shape[1], bgr.shape[0], short_side), interpolation=cv2.INTER_AREA)
+
+    reader = _Reader(path, shrink)
+    fps = reader.fps
+    lk = dict(winSize=(21, 21), maxLevel=4,
+              criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 20, .02))
+    ids_all, xy_all, keys = [], [], []
+    prev = None
+    ids = np.empty(0, np.int64)
+    xy = np.empty((0, 2), np.float32)
+    next_id = 0
+    key_pos = {}
+    clahe = cv2.createCLAHE(2., (8, 8))
+    try:
+        for i, small in enumerate(reader):
+            size = small.shape[1], small.shape[0]
+            gray = clahe.apply(small)
+            if prev is not None and len(xy):
+                fwd, st, _ = cv2.calcOpticalFlowPyrLK(prev, gray, xy, None, **lk)
+                back, st2, _ = cv2.calcOpticalFlowPyrLK(gray, prev, fwd, None, **lk)
+                good = ((st.ravel() > 0) & (st2.ravel() > 0) &
+                        (np.linalg.norm(back - xy, axis=1) < .7) &
+                        (fwd > 3).all(1) & (fwd < np.array(size) - 4).all(1))
+                ids, xy = ids[good], fwd[good]
+            seen = [np.linalg.norm(p - key_pos[t]) for t, p in zip(ids, xy) if t in key_pos]
+            moved = np.median(seen) if len(seen) >= 20 else np.inf
+            key = (not keys or moved > KEY_MOTION * np.hypot(*size)
+                   or len(seen) < .6 * len(key_pos) or i - keys[-1] >= KEY_GAP)
+            if key:
+                fresh = _new_points(gray, xy, MAX_TRACKS - len(xy)) if len(xy) < MAX_TRACKS else []
+                if len(fresh):
+                    xy = np.concatenate([xy, fresh]).astype(np.float32)
+                    ids = np.concatenate([ids, np.arange(next_id, next_id + len(fresh))])
+                    next_id += len(fresh)
+                keys.append(i)
+                key_pos = dict(zip(ids.tolist(), xy))
+            ids_all.append(ids)
+            xy_all.append(xy)
+            prev = gray
+            if progress and i % 30 == 29:
+                progress(f'followed {i + 1} frames')
+    finally:
+        reader.close()
+    if len(ids_all) < 10:
+        raise MappingError('The video is too short. Use at least one second of footage.')
+    if keys[-1] != len(ids_all) - 1:
+        keys.append(len(ids_all) - 1)
+    return Tracks(size, fps, ids_all, xy_all, keys)
+
+
+# ------------------------------------------------------- 2. solve camera positions
+
+
+@dataclass
+class Scene:
+    K: np.ndarray
+    k1: float
+    poses: np.ndarray                   # per frame world-to-camera 3x4; NaN when unknown
+    points: dict[int, np.ndarray]       # track id -> 3D position
+
+
+def solve_cameras(tracks, *, focal=None):
+    import pycolmap
+
+    pycolmap.logging.minloglevel = 2
+    w, h = tracks.size
+    cam = pycolmap.Camera(model='SIMPLE_RADIAL', width=w, height=h,
+                          params=[focal or 1.1 * max(w, h), w / 2, h / 2, 0.])
+    cam.has_prior_focal_length = focal is not None
+    lookup = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / 'scene.db'
+        db = pycolmap.Database.open(path)
+        cam.camera_id = db.write_camera(cam)
+        rig = pycolmap.Rig()
+        rig.add_ref_sensor(cam.sensor_id)
+        rig.rig_id = db.write_rig(rig)
+        for f in tracks.keys:
+            image = pycolmap.Image(name=f'{f:06d}', camera_id=cam.camera_id)
+            image.image_id = db.write_image(image)
+            frame = pycolmap.Frame()
+            frame.rig_id = rig.rig_id
+            frame.add_data_id(image.data_id)
+            db.write_frame(frame)
+            # COLMAP's pixel centres sit at .5
+            db.write_keypoints(image.image_id, tracks.xy[f] + .5)
+            lookup[f] = image.image_id
+        for a, fa in enumerate(tracks.keys):
+            for step in PAIR_STEPS:
+                if a + step >= len(tracks.keys):
+                    break
+                fb = tracks.keys[a + step]
+                _, ia, ib = np.intersect1d(tracks.ids[fa], tracks.ids[fb],
+                                           assume_unique=True, return_indices=True)
+                if len(ia) >= 20:
+                    db.write_matches(lookup[fa], lookup[fb], np.stack([ia, ib], 1).astype(np.uint32))
+        db.close()
+        pycolmap.geometric_verification(path)
+        opt = pycolmap.IncrementalPipelineOptions()
+        opt.extract_colors = False
+        opt.min_model_size = 5
+        opt.random_seed = 0
+        opt.ba_global_max_refinements = 2
+        opt.ba_global_frames_ratio = opt.ba_global_points_ratio = 1.4
+        opt.mapper.init_min_tri_angle = 6.
+        opt.multiple_models = False
+        out = Path(tmp) / 'out'
+        out.mkdir()
+        models = pycolmap.incremental_mapping(path, tmp, out, opt)
+        if not models:
+            raise MappingError('Could not work out the camera movement. Walk around the object '
+                               'instead of only turning on the spot, and keep some background in view.')
+        best = max(models.values(), key=lambda m: m.num_reg_images())
+        cam = best.cameras[cam.camera_id]
+        inv = {v: k for k, v in lookup.items()}
+        points, poses = {}, np.full((len(tracks.ids), 3, 4), np.nan)
+        for iid in best.reg_image_ids():
+            image, f = best.images[iid], inv[iid]
+            poses[f] = image.cam_from_world().matrix()
+            for j, p in enumerate(image.points2D):
+                if p.has_point3D():
+                    points[int(tracks.ids[f][j])] = best.points3D[p.point3D_id].xyz
+
+    # Every remaining frame: solve its own camera from the points it still sees.
+    K = np.array(cam.calibration_matrix())
+    K[:2, 2] -= .5
+    k1 = float(cam.params[3])
+    dist = np.array([k1, 0, 0, 0.])
+    last = None
+    for f, (ids, xy) in enumerate(zip(tracks.ids, tracks.xy)):
+        if np.isfinite(poses[f]).all():
+            last = poses[f]
+            continue
+        hit = np.array([t in points for t in ids.tolist()], bool)
+        if hit.sum() < 12:
+            continue
+        X = np.array([points[t] for t in ids[hit].tolist()])
+        guess = {}
+        if last is not None:
+            guess = dict(useExtrinsicGuess=True, rvec=cv2.Rodrigues(last[:, :3])[0],
+                         tvec=last[:, 3:].copy())
+        ok, r, t, inl = cv2.solvePnPRansac(X, xy[hit].astype(float), K, dist, reprojectionError=2.5,
+                                           iterationsCount=200, flags=cv2.SOLVEPNP_ITERATIVE, **guess)
+        if not ok or inl is None or len(inl) < 12:
+            continue
+        inl = inl.ravel()
+        r, t = cv2.solvePnPRefineLM(X[inl], xy[hit][inl].astype(float), K, dist, r, t)
+        poses[f] = np.hstack([cv2.Rodrigues(r)[0], t])
+        last = poses[f]
+    return Scene(K, k1, poses, points)
+
+
+# ------------------------------------------------------ 3. find the chosen surface
+
+
+@dataclass
+class Surface:
+    """Local frame: u runs right and v runs down on the surface, n points outward.
+
+    For a cylinder, origin lies on the axis, v follows the axis and n points to
+    the middle of the selected side.
+    """
+    shape: str
+    origin: np.ndarray
+    axes: np.ndarray                    # rows u, v, n
+    radius: float
+    size: tuple[float, float]           # selected width (arc length on cylinders) and height
+    support: int
+
+
+def _rays(scene, f, xy):
+    R, t = scene.poses[f][:, :3], scene.poses[f][:, 3]
+    p = cv2.undistortPoints(np.asarray(xy, float).reshape(-1, 1, 2), scene.K,
+                            np.array([scene.k1, 0, 0, 0.])).reshape(-1, 2)
+    d = np.c_[p, np.ones(len(p))] @ R
+    return -R.T @ t, d / np.linalg.norm(d, axis=1)[:, None]
+
+
+def _unit(v):
+    return v / np.linalg.norm(v)
+
+
+def fit_surface(scene, tracks, frame, box, shape):
+    """box: x0, y0, x1, y1 in working pixels on `frame`."""
+    if not np.isfinite(scene.poses[frame]).all():
+        raise MappingError('The camera position is unknown on the selected frame. Pick another frame.')
+    x0, y0, x1, y1 = map(float, box)
+    # Only use points seen around the selected moment. From later in the clip we
+    # also know points behind the object, which would pull the surface backward.
+    R, t = scene.poses[frame][:, :3], scene.poses[frame][:, 3]
+    span = max(1, round(tracks.fps / 3))
+    near = {i for f in range(max(0, frame - span), min(len(tracks.ids), frame + span + 1))
+            for i in tracks.ids[f].tolist()}
+    X = np.array([p for i, p in scene.points.items() if i in near]).reshape(-1, 3)
+    X = X[(X @ R.T + t)[:, 2] > 0]
+    px = cv2.projectPoints(X, cv2.Rodrigues(R)[0], t, scene.K, np.array([scene.k1, 0, 0, 0.]))[0][:, 0]
+    X = X[(px[:, 0] > x0) & (px[:, 0] < x1) & (px[:, 1] > y0) & (px[:, 1] < y1)]
+    if len(X) < 8:
+        raise MappingError('Too little detail was found inside the box to locate the surface. '
+                           'Draw a larger box, or add some print or tape to the object.')
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    C, d = _rays(scene, frame, [[cx, cy], [x0, cy], [x1, cy], [cx, y0], [cx, y1]])
+    down = _unit(d[4] - d[3])
+    right = _unit(d[2] - d[1])
+    depth = np.median((X - C) @ d[0])
+    if shape == 'cylinder':
+        return _fit_cylinder(X, C, d, down, right, depth)
+
+    rng = np.random.default_rng(0)
+    tol = .012 * depth
+    best = None
+    for _ in range(400):
+        a, b, c = X[rng.choice(len(X), 3, replace=False)]
+        n = np.cross(b - a, c - a)
+        if np.linalg.norm(n) < 1e-9:
+            continue
+        n = _unit(n)
+        if abs(n @ d[0]) < .15:
+            continue
+        good = np.abs((X - a) @ n) < tol
+        if best is None or good.sum() > best.sum():
+            best = good
+    if best is None or best.sum() < 8:
+        raise MappingError('The selected area does not look flat. Try the cylinder setting.')
+    P = X[best]
+    centre = P.mean(0)
+    n = np.linalg.svd(P - centre)[2][2]
+    if n @ d[0] > 0:
+        n = -n
+    def hit(ray):
+        return C + ray * (((centre - C) @ n) / (ray @ n))
+    o = hit(d[0])
+    u = _unit(hit(d[2]) - hit(d[1]))
+    v = np.cross(n, u) * -1.
+    if v @ down < 0:
+        v = -v
+    size = np.linalg.norm(hit(d[2]) - hit(d[1])), np.linalg.norm(hit(d[4]) - hit(d[3]))
+    return Surface('planar', o, np.stack([u, v, n]), 0., size, int(best.sum()))
+
+
+def _fit_cylinder(X, C, d, down, right, depth):
+    """The box sides give the outline and the 3D points give depth and tilt."""
+    half = np.arccos(np.clip(d[1] @ d[2], -1, 1)) / 2
+    mid = _unit(d[1] + d[2])
+    a0 = down
+    e1 = right
+    e2 = _unit(np.cross(a0, e1))
+
+    def unpack(p):
+        axis = _unit(a0 + p[0] * e1 + p[1] * e2)
+        return axis, C + mid * p[2] * depth + e1 * p[3] * depth, p[4] * depth
+
+    def residual(p):
+        axis, o, r = unpack(p)
+        q = X - o
+        dist = np.linalg.norm(q - np.outer(q @ axis, axis), axis=1) - r
+        # Distance from the axis to both side rays should equal the radius.
+        side = []
+        for ray in (d[1], d[2]):
+            m = np.cross(axis, ray)
+            side.append(abs((o - C) @ m) / np.linalg.norm(m) - r)
+        loss = np.tanh(dist / (.02 * depth))
+        return np.concatenate([loss / np.sqrt(len(X)) * 3, np.array(side) / (.01 * depth), p[:2] * .3])
+
+    s = np.sin(half)
+    # Background seen past the edges can outnumber the label, so start from
+    # several depths and keep the surface that the most points lie on.
+    best = None
+    for q in (5, 15, 30, 50, 70):
+        start = np.percentile((X - C) @ mid, q) / depth
+        fit = least_squares(residual, [0, 0, start * (1 + s), 0, start * s], x_scale=[.1, .1, .1, .02, .02],
+                            bounds=([-1, -1, .3, -.5, s * .2], [1, 1, 3.5, .5, s * 3.5]))
+        axis, o, r = unpack(fit.x)
+        off = X - o
+        off -= np.outer(off @ axis, axis)
+        on = (np.abs(np.linalg.norm(off, axis=1) - r) < .012 * depth) & (off @ (C - o) > 0)
+        sides = np.abs(residual(fit.x)[len(X):len(X) + 2]).max()
+        score = on.sum() - 5 * max(0., sides - 1)
+        if best is None or score > best[0]:
+            best = score, fit.x
+    axis, o, r = unpack(best[1])
+    if axis @ down < 0:
+        axis = -axis
+    o = o + axis * ((C - o) @ axis)     # slide to the height of the camera ...
+    def height(ray):                    # ... then find each edge on the near side
+        m = ray - (ray @ axis) * axis
+        q = (C - o) - ((C - o) @ axis) * axis
+        A, B, G = m @ m, m @ q, q @ q - r * r
+        k = (-B - np.sqrt(max(0., B * B - A * G))) / A
+        return (C + ray * k - o) @ axis, C + ray * k
+    (_, front), top, bottom = height(d[0]), height(d[3])[0], height(d[4])[0]
+    o = o + axis * (top + bottom) / 2
+    n = front - o
+    n = _unit(n - (n @ axis) * axis)
+    u = np.cross(axis, n)
+    if u @ right < 0:
+        u = -u
+    q = X - o
+    dist = np.abs(np.linalg.norm(q - np.outer(q @ axis, axis), axis=1) - r)
+    return Surface('cylinder', o, np.stack([u, axis, n]), r, (2 * r, abs(bottom - top)),
+                   int((dist < .02 * depth).sum()))
+
+
+# --------------------------------------------------------------- 4. draw the design
+
+
+@dataclass
+class Placement:
+    """Design size as a share of the selected box, with offsets in the same units."""
+    scale: float = .8
+    dx: float = 0.
+    dy: float = 0.
+    rotate_deg: float = 0.
+    opacity: float = 1.
+
+
+def _outline(surface, w, h, n=12):
+    """Points around and across the design, in 3D, to bound the drawn area."""
+    s, t = np.meshgrid(np.linspace(-.5, .5, n), np.linspace(-.5, .5, n))
+    return np.stack([s.ravel() * w, t.ravel() * h], 1)
+
+
+def surface_points(surface, uv):
+    """Surface coordinates (scene units) to 3D."""
+    uv = np.asarray(uv, float)
+    u, v, n = surface.axes
+    if surface.shape == 'planar':
+        return surface.origin + uv[:, :1] * u + uv[:, 1:] * v
+    a = uv[:, :1] / surface.radius
+    return surface.origin + surface.radius * (np.sin(a) * u + np.cos(a) * n) + uv[:, 1:] * v
+
+
+class Painter:
+    def __init__(self, scene, surface, design, placement, factor):
+        self.scene, self.surface, self.p = scene, surface, placement
+        self.K = scene.K.copy()
+        self.K[0] *= factor[0]
+        self.K[1] *= factor[1]
+        self.K[0, 2] += (factor[0] - 1) / 2
+        self.K[1, 2] += (factor[1] - 1) / 2
+        self.dist = np.array([scene.k1, 0, 0, 0.])
+        dh, dw = design.shape[:2]
+        fit = min(surface.size[0] / dw, surface.size[1] / dh) * placement.scale
+        self.w, self.h = dw * fit, dh * fit
+        rgba = design.astype(np.float32)
+        rgba[..., :3] *= rgba[..., 3:] / 255.
+        rgba = cv2.copyMakeBorder(rgba, 2, 2, 2, 2, cv2.BORDER_CONSTANT, value=(0, 0, 0, 0))
+        self.levels = [rgba]
+        while min(self.levels[-1].shape[:2]) > 32:
+            self.levels.append(cv2.pyrDown(self.levels[-1]))
+        a = np.radians(placement.rotate_deg)
+        self.rot = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]])
+        self.offset = np.array([placement.dx * surface.size[0], placement.dy * surface.size[1]])
+
+    def draw(self, bgr, pose):
+        """Paint the design onto bgr in place. Returns False when it faces away."""
+        R, t = pose[:, :3], pose[:, 3]
+        s = self.surface
+        C = -R.T @ t
+        grid = _outline(s, self.w, self.h) @ self.rot.T + self.offset
+        X = surface_points(s, grid)
+        if s.shape == 'planar':
+            normals = np.repeat(s.axes[2:], len(X), 0)
+        else:
+            q = X - s.origin
+            normals = q - np.outer(q @ s.axes[1], s.axes[1])
+        X = X[((C - X) * normals).sum(1) > 0]
+        z = X @ R[2] + t[2]
+        if len(X) < 3 or z.min() <= 1e-6:
+            return False
+        px = cv2.projectPoints(X, cv2.Rodrigues(R)[0], t, self.K, self.dist)[0][:, 0]
+        H, W = bgr.shape[:2]
+        pad = .12 * np.ptp(px, axis=0) + 3
+        x0, y0 = np.maximum(np.floor(px.min(0) - pad), 0).astype(int)
+        x1, y1 = np.minimum(np.ceil(px.max(0) + pad), [W, H]).astype(int)
+        if x1 - x0 < 2 or y1 - y0 < 2:
+            return False
+        # Trace each pixel back onto the surface. Rays vary slowly, so work them
+        # out on a coarse grid and interpolate.
+        rows, cols = y1 - y0, x1 - x0
+        # Coarse samples sit where cv2.resize expects them, with one spare cell
+        # all round that is cropped off again.
+        gx, gy = np.meshgrid(x0 + np.arange(-1, cols // 16 + 2) * 16 + 7.5,
+                             y0 + np.arange(-1, rows // 16 + 2) * 16 + 7.5)
+        nx, ny = (gx - self.K[0, 2]) / self.K[0, 0], (gy - self.K[1, 2]) / self.K[1, 1]
+        k = 1 / (1 + self.scene.k1 * (nx * nx + ny * ny))
+        ray = np.stack([nx * k, ny * k, np.ones_like(nx)], -1) @ (s.axes @ R.T).T
+        c = s.axes @ (C - s.origin)
+        fine = cv2.resize(ray.astype(np.float32), None, fx=16, fy=16, interpolation=cv2.INTER_LINEAR)
+        rx, ry, rz = cv2.split(fine[16:16 + rows, 16:16 + cols])
+        c0, c1, c2 = map(float, c)
+        facing = None
+        with np.errstate(divide='ignore', invalid='ignore'):
+            if s.shape == 'planar':
+                m = -c2 / rz
+                valid = m > 0
+                u, v = c0 + m * rx, c1 + m * ry
+            else:
+                A = rx * rx + rz * rz
+                B = rx * c0 + rz * c2
+                D = B * B - A * (c0 * c0 + c2 * c2 - s.radius ** 2)
+                root = np.sqrt(np.maximum(D, 0))
+                m = (-B - root) / A
+                valid = (D > 0) & (m > 0)
+                u = np.arctan2(c0 + m * rx, c2 + m * rz) * np.float32(s.radius)
+                v = c1 + m * ry
+                # Fade the last few pixels at the rim to avoid a hard flickering edge.
+                facing = np.clip(root / (np.sqrt(A) * s.radius) / .12, 0, 1)
+        u, v = u - float(self.offset[0]), v - float(self.offset[1])
+        (r00, r01), (r10, r11) = self.rot.tolist()
+        a, b = (u * r00 + v * r10) / self.w + .5, (u * r01 + v * r11) / self.h + .5
+        valid &= (a > -.05) & (a < 1.05) & (b > -.05) & (b < 1.05)
+        if not valid.any():
+            return False
+        # Pick the texture size nearest the size on screen.
+        # Sampling every few pixels is enough to measure this.
+        both = valid[::8, 1::8] & valid[::8, :-1:8]
+        du = np.abs(a[::8, 1::8] - a[::8, :-1:8])[both]
+        both = valid[1::8, ::8] & valid[:-1:8, ::8]
+        dv = np.abs(b[1::8, ::8] - b[:-1:8, ::8])[both]
+        full = self.levels[0].shape
+        step = max(np.median(du) * full[1] if len(du) else 1, np.median(dv) * full[0] if len(dv) else 1)
+        tex = self.levels[int(np.clip(np.floor(np.log2(max(step, 1)) + .3), 0, len(self.levels) - 1))]
+        edge = 2 * tex.shape[1] / full[1], 2 * tex.shape[0] / full[0]
+        mx = np.where(valid, a * (tex.shape[1] - 2 * edge[0]) + edge[0] - .5, -9).astype(np.float32)
+        my = np.where(valid, b * (tex.shape[0] - 2 * edge[1]) + edge[1] - .5, -9).astype(np.float32)
+        paint = cv2.remap(tex, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+        if self.p.opacity != 1:
+            paint *= float(self.p.opacity)
+        if facing is not None:
+            paint *= facing[..., None]
+        roi = bgr[y0:y1, x0:x1]
+        keep = cv2.merge([1 - paint[..., 3] / 255.] * 3)
+        roi[:] = cv2.add(cv2.multiply(roi, keep, dtype=cv2.CV_32F), paint[..., :3], dtype=cv2.CV_8U)
+        return bool(paint[..., 3].any())
+
+
+class _Reader:
+    """Decode and resize ahead on another thread, holding only a few frames."""
+
+    def __init__(self, path, resize):
+        self.cap, self.fps = _open(path)
+        self.resize = resize
+        self.queue = queue.Queue(8)
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _put(self, item):
+        while not self.stop.is_set():
+            try:
+                return self.queue.put(item, timeout=.1)
+            except queue.Full:
+                pass
+
+    def _run(self):
+        try:
+            while not self.stop.is_set():
+                ok, bgr = self.cap.read()
+                if not ok:
+                    break
+                self._put(self.resize(bgr))
+            self._put(None)
+        except Exception as e:  # handed to the reading thread
+            self._put(e)
+
+    def __iter__(self):
+        while (item := self.queue.get()) is not None:
+            if isinstance(item, Exception):
+                raise item
+            yield item
+
+    def close(self):
+        self.stop.set()
+        self.thread.join()
+        self.cap.release()
+
+
+def _smooth(poses):
+    """Remove frame-to-frame shake that the camera solve leaves behind."""
+    from scipy.spatial.transform import Rotation
+    out = poses.copy()
+    ok = np.isfinite(poses).all((1, 2))
+    kernel = np.array([1, 3, 4, 3, 1.])
+    for i in np.flatnonzero(ok):
+        lo, hi = i - 2, i + 3
+        if lo < 0 or hi > len(poses) or not ok[lo:hi].all():
+            continue
+        out[i, :, :3] = Rotation.from_matrix(poses[lo:hi, :, :3]).mean(kernel).as_matrix()
+        centre = -np.einsum('nji,nj->ni', poses[lo:hi, :, :3], poses[lo:hi, :, 3])
+        out[i, :, 3] = -out[i, :, :3] @ (kernel @ centre / kernel.sum())
+    return out
+
+
+class _Writer:
+    def __init__(self, path, fps, size):
+        self.proc = self.cv = None
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        exe = shutil.which('ffmpeg')
+        if exe:
+            self.proc = subprocess.Popen(
+                [exe, '-y', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'bgr24',
+                 '-s', f'{size[0]}x{size[1]}', '-r', f'{fps:.6f}', '-i', '-', '-an',
+                 '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
+                 '-pix_fmt', 'yuv420p', '-movflags', '+faststart', str(path)], stdin=subprocess.PIPE)
+        else:
+            self.cv = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*'mp4v'), fps, size)
+            if not self.cv.isOpened():
+                raise MappingError(f'Could not write {path}')
+
+    def write(self, bgr):
+        self.proc.stdin.write(bgr.tobytes()) if self.proc else self.cv.write(bgr)
+
+    def close(self):
+        if self.cv:
+            self.cv.release()
+        elif self.proc:
+            self.proc.stdin.close()
+            if self.proc.wait():
+                raise MappingError('ffmpeg could not write the video')
+
+
+def map_video(source, design_rgba, box, output, *, shape='planar', frame=0, placement=None,
+              out_short_side=1080, work_short_side=540, progress=None):
+    """Write `output` with the design attached. `box` is x0, y0, x1, y1 as shares of the frame."""
+    say = progress or (lambda _: None)
+    box = np.asarray(box, float)
+    if box.shape != (4,) or not (0 <= box[0] < box[2] <= 1 and 0 <= box[1] < box[3] <= 1):
+        raise MappingError('The box must be left,top,right,bottom, each between 0 and 1.')
+    if shape not in ('planar', 'cylinder'):
+        raise MappingError('Shape must be planar or cylinder.')
+    clock = [time.perf_counter()]
+    took = {}
+
+    def lap(name):
+        now = time.perf_counter()
+        took[name] = round(now - clock[0], 2)
+        clock[0] = now
+
+    tracks = follow_points(source, short_side=work_short_side, progress=say)
+    lap('follow_s')
+    if not 0 <= frame < len(tracks.ids):
+        raise MappingError('The selected frame is outside the video.')
+    say('solving camera positions')
+    scene = solve_cameras(tracks)
+    lap('solve_s')
+    surface = fit_surface(scene, tracks, frame, box * np.tile(tracks.size, 2), shape)
+    poses = _smooth(scene.poses)
+    lap('surface_s')
+    say('drawing the design')
+    def shrink(bgr):
+        w, h = _work_size(bgr.shape[1], bgr.shape[0], out_short_side)
+        return cv2.resize(bgr, (w // 2 * 2, h // 2 * 2), interpolation=cv2.INTER_AREA)
+
+    reader = _Reader(source, shrink)
+    fps = reader.fps
+    writer = painter = None
+    shown = np.zeros(len(poses), bool)
+
+    def paint(i, bgr):
+        if np.isfinite(poses[i]).all():
+            shown[i] = painter.draw(bgr, poses[i])
+        return bgr
+
+    # Frames are independent once the cameras are known, so draw several at a
+    # time and write them back in order.
+    workers = min(4, os.cpu_count() or 1)
+    waiting = deque()
+    pool = ThreadPoolExecutor(workers)
+    try:
+        for i, bgr in enumerate(reader):
+            if i >= len(poses):
+                break
+            if writer is None:
+                size = bgr.shape[1], bgr.shape[0]
+                writer = _Writer(output, fps, size)
+                painter = Painter(scene, surface, _bgra(design_rgba), placement or Placement(),
+                                  (size[0] / tracks.size[0], size[1] / tracks.size[1]))
+            waiting.append(pool.submit(paint, i, bgr))
+            if len(waiting) > workers:
+                writer.write(waiting.popleft().result())
+        while waiting:
+            writer.write(waiting.popleft().result())
+    finally:
+        pool.shutdown(cancel_futures=True)
+        reader.close()
+        if writer:
+            writer.close()
+    lap('draw_s')
+    known = np.isfinite(poses).all((1, 2))
+    report = dict(frames=len(poses), fps=round(fps, 3), seconds=round(len(poses) / fps, 2),
+                  camera_known=int(known.sum()), design_drawn=int(shown.sum()),
+                  keyframes=len(tracks.keys), points=len(scene.points),
+                  surface_points=surface.support, total_s=round(sum(took.values()), 2), **took)
+    return report, tracks, scene, surface, poses
+
+
+def _bgra(design):
+    design = np.asarray(design)
+    if design.ndim != 3 or design.shape[2] not in (3, 4) or design.dtype != np.uint8:
+        raise MappingError('The design must be an RGB or RGBA picture.')
+    if design.shape[2] == 3:
+        design = np.dstack([design, np.full(design.shape[:2], 255, np.uint8)])
+    return design[..., [2, 1, 0, 3]]

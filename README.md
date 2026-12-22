@@ -34,6 +34,19 @@ Run `.\.venv\Scripts\python.exe scripts\check_studio_camera.py` for a synthetic 
 
 To verify the local server, renderer and playback cache, run `.\.venv\Scripts\python.exe -m unittest bench.test_studio_server bench.test_recorded_cache bench.test_gpu_overlay` in a separate terminal. Prepared playback uses cached measurements and cannot establish live-camera speed.
 
+## Put a design into a recorded video
+
+Film a still object while you walk around it, then run:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install pycolmap
+.\.venv\Scripts\python.exe scripts\map_video.py --video walk.mp4 --design logo.png --output mapped.mp4
+```
+
+Draw a box around the area to cover and press Enter. Add `--shape cylinder` for bottles and cans, or `--prompt "neon shield"` instead of `--design`. `--frame`, `--scale`, `--dx`, `--dy` and `--rotate` adjust the placement. The output has no sound. ffmpeg is used when it is on PATH.
+
+This path (`bench/video_map.py`) solves the camera movement from the whole scene, so the object needs only a little visible detail. It assumes the object and most of the background stay still. It does not yet handle a moving object, cloth that changes shape, or hands passing in front of the design.
+
 ## Build the Studio ZIP
 
 From a checkout of `v2`, run `py -3.10 scripts\package_studio.py`. This creates `dist\VisualizeIT-Studio-V2.zip` with the launcher, sample card, Studio source and camera checks. Extract it before launching. The recipient needs the Python packages listed above. Recordings and local settings are excluded. See [recorded playback checks](bench/OFFLINE_PIPELINE.md#prepared-studio-playback) for the separate browser benchmark.

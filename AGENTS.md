@@ -13,6 +13,10 @@ These are proposed investigations. Keep each change small enough to attribute it
 3. **Keep tracking through the next turn.** Check why T frame 29 often misses the deadline and why 34 remains withheld. Compare the support at 26 with S, where Chrome showed 27–34. Then revisit Corn 27 and orange juice 25/27–29, which passed at the fixed clock and missed on T. Measure recovery after returning to the original face.
 4. **Validate on a physical camera with the user.** The user must initiate camera access. Check steady hold, translation, gradual and fast rotation, occlusion, return, a different face and a stalled stream. Record device, resolution, latency, coverage and visible failures. Until then, describe the evidence as recorded-camera or synthetic.
 
+## Recorded video
+
+`scripts/map_video.py` and `bench/video_map.py` map a recorded walk-around without the live tracker: full-frame optical flow, a COLMAP camera solve, a plane or cylinder fitted inside the selected box, then a rendered design. `run_live_tracker.py --output` is the older path. When changing the surface fit, look at rendered frames as well as scores: a design at the wrong depth can still move smoothly. Fit only points seen near the selected frame, because later views add points behind the object. Tests: `python -m unittest bench.test_video_map`.
+
 ## What shipped
 
 | Reference | Progress |
