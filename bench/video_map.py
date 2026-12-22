@@ -48,10 +48,13 @@ class Tracks:
     ids: list[np.ndarray]               # per frame: track ids
     xy: list[np.ndarray]                # per frame: positions, same order as ids
     keys: list[int]                     # keyframe indices
-    pictures: list[np.ndarray] = field(default_factory=list)   # per frame: grey JPEG, working size
+    pictures: list[np.ndarray] = field(default_factory=list)   # per frame: JPEG, working size
 
     def gray(self, i):
         return cv2.imdecode(self.pictures[i], cv2.IMREAD_GRAYSCALE)
+
+    def color(self, i):
+        return cv2.imdecode(self.pictures[i], cv2.IMREAD_COLOR)
 
 
 def _open(path):
@@ -89,8 +92,7 @@ def _flow(before, after, xy, window, tolerance):
 def follow_points(path, *, short_side=540, progress=None):
     """Track points over the full frame, checking every step forward and backward."""
     def shrink(bgr):
-        return cv2.resize(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY),
-                          _work_size(bgr.shape[1], bgr.shape[0], short_side), interpolation=cv2.INTER_AREA)
+        return cv2.resize(bgr, _work_size(bgr.shape[1], bgr.shape[0], short_side), interpolation=cv2.INTER_AREA)
 
     reader = _Reader(path, shrink)
     fps = reader.fps
@@ -105,7 +107,7 @@ def follow_points(path, *, short_side=540, progress=None):
         for i, small in enumerate(reader):
             size = small.shape[1], small.shape[0]
             pictures.append(cv2.imencode('.jpg', small, [cv2.IMWRITE_JPEG_QUALITY, 95])[1])
-            gray = clahe.apply(small)
+            gray = clahe.apply(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY))
             if prev is not None and len(xy):
                 moved_to, good = _flow(prev, gray, xy, 21, .7)
                 if good.mean() < .7:
@@ -592,6 +594,7 @@ def surface_points(surface, uv):
 class Painter:
     def __init__(self, scene, surface, design, placement, factor):
         self.scene, self.surface, self.p = scene, surface, placement
+        self.factor = np.array(factor, float)
         self.K = scene.K.copy()
         self.K[0] *= factor[0]
         self.K[1] *= factor[1]
@@ -611,8 +614,12 @@ class Painter:
         self.rot = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]])
         self.offset = np.array([placement.dx * surface.size[0], placement.dy * surface.size[1]])
 
-    def draw(self, bgr, pose, held=None):
-        """Paint the design onto bgr in place. Returns False when it faces away."""
+    def draw(self, bgr, pose, held=None, light=None, move=None):
+        """Paint the design onto bgr in place. Returns False when it faces away.
+
+        light and move come from Shading.frame. move is the movement blur in
+        working pixels.
+        """
         R, t = pose[:, :3], pose[:, 3]
         s = self.surface
         C = -R.T @ t
@@ -632,6 +639,8 @@ class Painter:
         px = cv2.projectPoints(X, cv2.Rodrigues(R)[0], t, self.K, self.dist)[0][:, 0]
         H, W = bgr.shape[:2]
         pad = .12 * np.ptp(px, axis=0) + 3
+        if move is not None:
+            pad = pad + np.abs(np.asarray(move) * self.factor)
         x0, y0 = np.maximum(np.floor(px.min(0) - pad), 0).astype(int)
         x1, y1 = np.minimum(np.ceil(px.max(0) + pad), [W, H]).astype(int)
         if x1 - x0 < 2 or y1 - y0 < 2:
@@ -689,10 +698,21 @@ class Painter:
         mx = np.where(valid, a * (tex.shape[1] - 2 * edge[0]) + edge[0] - .5, -9).astype(np.float32)
         my = np.where(valid, b * (tex.shape[0] - 2 * edge[1]) + edge[1] - .5, -9).astype(np.float32)
         paint = cv2.remap(tex, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+        if light is not None:
+            from bench.shading import EDGE, relight
+            h, w = light.shape[:2]
+            k = 1 / (1 + 2 * EDGE)
+            at = [np.where(valid, (c + EDGE) * k * n - .5, 0).astype(np.float32) for c, n in ((a, w), (b, h))]
+            relight(paint, cv2.remap(light, at[0], at[1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE))
         if self.p.opacity != 1:
             paint *= float(self.p.opacity)
         if facing is not None:
             paint *= facing[..., None]
+        if move is not None:
+            from bench.shading import streak
+            kernel = streak(np.asarray(move) * self.factor)
+            if kernel is not None:
+                paint = cv2.filter2D(paint, -1, kernel, borderType=cv2.BORDER_CONSTANT)
         roi = bgr[y0:y1, x0:x1]
         keep = cv2.merge([1 - paint[..., 3] / 255.] * 3)
         roi[:] = cv2.add(cv2.multiply(roi, keep, dtype=cv2.CV_32F), paint[..., :3], dtype=cv2.CV_8U)
@@ -938,12 +958,13 @@ class _Writer:
 
 
 def map_video(source, design_rgba, box, output, *, click=None, snap=False, shape='planar', frame=0,
-              placement=None, out_short_side=1080, work_short_side=540, progress=None):
+              placement=None, shading=True, out_short_side=1080, work_short_side=540, progress=None):
     """Write `output` with the design attached.
 
     Say where with `box` (x0, y0, x1, y1) or `click` (x, y), as shares of the frame.
     A click finds the object and its edges by itself. `snap` does the same
-    inside a rough box. Both accept shape='auto'.
+    inside a rough box. Both accept shape='auto'. `shading` gives the design the
+    light, glare and movement blur of the object under it.
     """
     say = progress or (lambda _: None)
     if click is not None:
@@ -995,12 +1016,13 @@ def map_video(source, design_rgba, box, output, *, click=None, snap=False, shape
 
     reader = _Reader(source, shrink)
     fps = reader.fps
-    writer = painter = None
+    writer = painter = lit = None
     shown = np.zeros(len(poses), bool)
 
     def paint(i, bgr):
         if np.isfinite(poses[i]).all():
-            shown[i] = painter.draw(bgr, poses[i], held[i])
+            look = lit.frame(i) if lit else None
+            shown[i] = painter.draw(bgr, poses[i], held[i], *(look or ()))
         return bgr
 
     # Frames are independent once the cameras are known, so draw several at a
@@ -1017,6 +1039,9 @@ def map_video(source, design_rgba, box, output, *, click=None, snap=False, shape
                 writer = _Writer(output, fps, size)
                 painter = Painter(scene, surface, _bgra(design_rgba), placement or Placement(),
                                   (size[0] / tracks.size[0], size[1] / tracks.size[1]))
+                if shading:
+                    from bench.shading import Shading
+                    lit = Shading(painter, tracks, poses, held, frame).prepare(pool.map)
             waiting.append(pool.submit(paint, i, bgr))
             if len(waiting) > workers:
                 writer.write(waiting.popleft().result())
