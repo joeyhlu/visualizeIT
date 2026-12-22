@@ -124,10 +124,27 @@ class TestShading(unittest.TestCase):
         same = clip(lambda i: np.full((H, W), .8), design=neon, match=0)[1]
         np.testing.assert_allclose(near(same), near(before), atol=1)
 
+    def test_sheen_on_a_dark_object_does_not_bleach_the_design(self):
+        # The scene has a white wall, and a dark seat that catches some haze at the start.
+        lit, _ = clip(lambda i: np.where(X < 60, 1.5, .04), lambda i: np.where((X > 60) & (i < 15), .05, 0.))
+        first = lit.frame(3)[0]
+        self.assertLess((first[..., :3] @ LUMA)[:, 15:].max(), 1.1)
+
     def test_relight_leaves_clear_pixels_clear(self):
         paint = np.zeros((4, 4, 4), np.float32)
         relight(paint, np.ones((4, 4, 4), np.float32))
         self.assertFalse(paint.any())
+
+    def test_shortcut_without_glare_gives_the_same_picture(self):
+        rng = np.random.default_rng(3)
+        paint = rng.uniform(0, 1, (40, 40, 4)).astype(np.float32)
+        paint[..., 3] *= 255
+        paint[..., :3] *= paint[..., 3:]
+        light = np.dstack([rng.uniform(.3, 1.4, (40, 40, 3)), np.zeros((40, 40))]).astype(np.float32)
+        lit = (paint[..., :3] / paint[..., 3:]) ** 2.2 * light[..., :3]
+        lit = np.where(lit > .8, 1 - .2 * np.exp(-(lit - .8) / .2), lit)
+        relight(paint, light)
+        np.testing.assert_allclose(paint[..., :3], lit ** (1 / 2.2) * paint[..., 3:], atol=.05)
 
 
 if __name__ == '__main__':

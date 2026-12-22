@@ -17,6 +17,8 @@ These are proposed investigations. Keep each change small enough to attribute it
 
 `scripts/map_video.py` and `bench/video_map.py` map a recorded walk-around without the live tracker: full-frame optical flow, a COLMAP camera solve, a plane or cylinder fitted inside the selected box, then a rendered design. `run_live_tracker.py --output` is the older path. When changing the surface fit, look at rendered frames as well as scores: a design at the wrong depth can still move smoothly. Fit only points seen near the selected frame, because later views add points behind the object. Never smooth the camera poses: averaging them drags the design behind a shaking camera. `SurfaceLock` corrects drift against the object's own print instead. Tests: `python -m unittest bench.test_video_map bench.test_pick_object`.
 
+Speed: time changes back to back with the previous commit on the same idle machine, since timings drift. Lighter camera solver settings can look fine on calm clips and then need slow retries on shaky ones, so check a very shaky clip and one with a gap too.
+
 `bench/shading.py` lights the design in recorded videos. The object's print never changes, so it compares each frame with the clip's typical picture, in linear light, and treats the difference as light. Glare is added only where the fine print loses contrast, and blur only where the frame itself is blurred; loosening either check causes false white patches or smearing. Colour comes from a vote among bright pixels on the object, near it and across the scene, limited to colours lamps and daylight can have. Judge colour changes with a white, black and coloured test card as well as a design. Studio live does not use it. Tests: `python -m unittest bench.test_shading`.
 
 ## Click and hand control

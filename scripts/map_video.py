@@ -155,6 +155,9 @@ def main(argv=None):
         print(f'Could not map the video: {e}', file=sys.stderr)
         return 1
     print(json.dumps(report))
+    if report['surface_points'] < 20:
+        print('Warning: there was little detail to hold on to where you clicked, so the design may float. '
+              'Flat or round sides with some print work best.', file=sys.stderr)
     if not report['camera_path_ok']:
         print('Warning: parts of the camera path are uncertain, so check the design stays in place.',
               file=sys.stderr)

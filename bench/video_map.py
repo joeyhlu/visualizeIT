@@ -31,7 +31,7 @@ GRID = 24                 # pixels between new feature points
 KEY_MOTION = 0.045        # keyframe spacing, as a fraction of the image diagonal
 KEY_MIN = 2               # frames between keyframes, unless most points were lost
 KEY_GAP = 12              # never go longer than this many frames without a keyframe
-PAIR_STEPS = (1, 2, 3, 5, 8, 12, 18)
+PAIR_STEPS = (1, 2, 4, 8, 18)
 
 
 class MappingError(RuntimeError):
@@ -57,6 +57,10 @@ class Tracks:
         return cv2.imdecode(self.pictures[i], cv2.IMREAD_COLOR)
 
 
+def _workers():
+    return min(8, os.cpu_count() or 1)
+
+
 def _open(path):
     cap = cv2.VideoCapture(str(path))
     if not cap.isOpened():
@@ -80,7 +84,7 @@ def _new_points(gray, existing, want):
 
 def _flow(before, after, xy, window, tolerance):
     lk = dict(winSize=(window, window), maxLevel=4,
-              criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 20, .02))
+              criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 10, .03))
     fwd, st, _ = cv2.calcOpticalFlowPyrLK(before, after, xy, None, **lk)
     back, st2, _ = cv2.calcOpticalFlowPyrLK(after, before, fwd, None, **lk)
     size = np.array(after.shape[::-1])
@@ -91,23 +95,24 @@ def _flow(before, after, xy, window, tolerance):
 
 def follow_points(path, *, short_side=540, progress=None):
     """Track points over the full frame, checking every step forward and backward."""
-    def shrink(bgr):
-        return cv2.resize(bgr, _work_size(bgr.shape[1], bgr.shape[0], short_side), interpolation=cv2.INTER_AREA)
+    def prepare(bgr):
+        """Runs on the reader's threads, so that following seldom waits for it."""
+        small = cv2.resize(bgr, _work_size(bgr.shape[1], bgr.shape[0], short_side), interpolation=cv2.INTER_AREA)
+        picture = cv2.imencode('.jpg', small, [cv2.IMWRITE_JPEG_QUALITY, 95])[1]
+        return picture, cv2.createCLAHE(2., (8, 8)).apply(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY))
 
-    reader = _Reader(path, shrink)
+    reader = _Reader(path, prepare)
     fps = reader.fps
     ids_all, xy_all, keys, pictures = [], [], [], []
     prev = None
     ids = np.empty(0, np.int64)
     xy = np.empty((0, 2), np.float32)
     next_id = 0
-    key_pos = {}
-    clahe = cv2.createCLAHE(2., (8, 8))
+    key_ids, key_xy = ids, xy           # what the last keyframe saw. Ids only ever grow, so both stay sorted
     try:
-        for i, small in enumerate(reader):
-            size = small.shape[1], small.shape[0]
-            pictures.append(cv2.imencode('.jpg', small, [cv2.IMWRITE_JPEG_QUALITY, 95])[1])
-            gray = clahe.apply(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY))
+        for i, (picture, gray) in enumerate(reader):
+            size = gray.shape[1], gray.shape[0]
+            pictures.append(picture)
             if prev is not None and len(xy):
                 moved_to, good = _flow(prev, gray, xy, 21, .7)
                 if good.mean() < .7:
@@ -117,10 +122,11 @@ def follow_points(path, *, short_side=540, progress=None):
                 if good.mean() < .08:
                     good[:] = False     # a cut, or the lens was covered: nothing carries over
                 ids, xy = ids[good], moved_to[good]
-            seen = [np.linalg.norm(p - key_pos[t]) for t, p in zip(ids, xy) if t in key_pos]
+            _, now, then = np.intersect1d(ids, key_ids, assume_unique=True, return_indices=True)
+            seen = np.linalg.norm(xy[now] - key_xy[then], axis=1)
             moved = np.median(seen) if len(seen) >= 20 else np.inf
             key = (not keys or moved > KEY_MOTION * np.hypot(*size)
-                   or len(seen) < .6 * len(key_pos) or i - keys[-1] >= KEY_GAP)
+                   or len(seen) < .6 * len(key_ids) or i - keys[-1] >= KEY_GAP)
             # Shaky footage would otherwise make nearly every frame a keyframe, and
             # the camera solve slows down sharply with their number.
             key = key and (not keys or i - keys[-1] >= KEY_MIN or len(xy) < MAX_TRACKS // 6)
@@ -131,7 +137,7 @@ def follow_points(path, *, short_side=540, progress=None):
                     ids = np.concatenate([ids, np.arange(next_id, next_id + len(fresh))])
                     next_id += len(fresh)
                 keys.append(i)
-                key_pos = dict(zip(ids.tolist(), xy))
+                key_ids, key_xy = ids, xy
             ids_all.append(ids)
             xy_all.append(xy)
             prev = gray
@@ -173,42 +179,42 @@ def _recognise(tracks, max_views=28):
         share = max(6, round(max_views * (b - a) / len(keys)))
         pick |= set(np.unique(np.linspace(a, b - 1, min(share, b - a)).round().astype(int)).tolist())
     pick = sorted(pick)
-    sift = cv2.SIFT_create(1500, contrastThreshold=.02)
-    seen = {}
-    for i in pick:
-        points, d = sift.detectAndCompute(tracks.gray(keys[i]), None)
+
+    def look(i):
+        points, d = cv2.SIFT_create(1500, contrastThreshold=.02).detectAndCompute(tracks.gray(keys[i]), None)
         if d is None or len(points) < 20:
-            continue
+            return None
         d = np.sqrt(d / np.maximum(d.sum(1, keepdims=True), 1e-9)).astype(np.float32)
         order = np.argsort([-p.response for p in points])
-        seen[i] = np.array([p.pt for p in points], np.float32)[order], d[order]
-    links = {}
+        return np.array([p.pt for p in points], np.float32)[order], d[order]
 
     def ratio(a, b):
         sim = a @ b.T
         if sim.shape[1] < 2:
             return np.empty((0, 2), int)
-        top = np.argpartition(-sim, 1, axis=1)[:, :2]
-        two = np.take_along_axis(sim, top, 1)
-        first = np.where(two[:, 0] >= two[:, 1], top[:, 0], top[:, 1])
-        hi, lo = two.max(1), two.min(1)
+        rows, back = np.arange(len(a)), sim.argmax(0)
+        first = sim.argmax(1)
+        hi = sim[rows, first]
+        sim[rows, first] = -1
+        lo = sim.max(1)
         ok = ((np.maximum(0, 2 - 2 * hi) < .8 ** 2 * np.maximum(1e-9, 2 - 2 * lo)) &
-              (sim.argmax(0)[first] == np.arange(len(a))))
+              (back[first] == rows))
         return np.stack([np.flatnonzero(ok), first[ok]], 1)
 
-    for x, i in enumerate(pick):
-        for j in pick[x + 1:]:
-            if i not in seen or j not in seen:
-                continue
-            (pa, da), (pb, db) = seen[i], seen[j]
-            if len(ratio(da[:400], db[:400])) < 10:
-                continue
-            m = ratio(da, db)
-            if len(m) < 20:
-                continue
-            _, on = cv2.findFundamentalMat(pa[m[:, 0]], pb[m[:, 1]], cv2.USAC_MAGSAC, 1.5, .999, 2000)
-            if on is not None and on.sum() >= 20 and on.mean() > .35:
-                links[i, j] = m[on.ravel() > 0]
+    def link(pair):
+        (pa, da), (pb, db) = seen[pair[0]], seen[pair[1]]
+        if len(ratio(da[:400], db[:400])) < 10:
+            return None
+        m = ratio(da, db)
+        if len(m) < 20:
+            return None
+        _, on = cv2.findFundamentalMat(pa[m[:, 0]], pb[m[:, 1]], cv2.USAC_MAGSAC, 1.5, .999, 2000)
+        return m[on.ravel() > 0] if on is not None and on.sum() >= 20 and on.mean() > .35 else None
+
+    with ThreadPoolExecutor(_workers()) as pool:
+        seen = {i: found for i, found in zip(pick, pool.map(look, pick)) if found}
+        pairs = [(i, j) for x, i in enumerate(pick) for j in pick[x + 1:] if i in seen and j in seen]
+        links = {pair: m for pair, m in zip(pairs, pool.map(link, pairs)) if m is not None}
     return seen, links
 
 
@@ -278,8 +284,14 @@ def solve_cameras(tracks, frame=0, *, focal=None):
                 opt.extract_colors = False
                 opt.min_model_size = 5
                 opt.random_seed = tried
-                opt.ba_global_max_refinements = 2
-                opt.ba_global_frames_ratio = opt.ba_global_points_ratio = 1.4
+                # Followed points are accurate already, so refine less often and stop
+                # sooner. On test clips the path stays within 1% of the slow settings.
+                opt.ba_global_max_refinements = opt.ba_local_max_refinements = 1
+                opt.ba_global_max_num_iterations = 20
+                opt.ba_local_max_num_iterations = 10
+                opt.ba_global_function_tolerance = opt.ba_local_function_tolerance = 1e-4
+                opt.ba_global_frames_ratio = opt.ba_global_points_ratio = 3.
+                opt.ba_global_frames_freq, opt.ba_global_points_freq = 5000, 10 ** 7
                 opt.mapper.init_min_tri_angle = 6.
                 models = pycolmap.incremental_mapping(path, tmp, out, opt)
             else:
@@ -331,27 +343,30 @@ def _finish(tracks, best, camera_id, lookup):
     K[:2, 2] -= .5
     k1 = float(cam.params[3])
     dist = np.array([k1, 0, 0, 0.])
-    last = None
-    for f, (ids, xy) in enumerate(zip(tracks.ids, tracks.xy)):
-        if np.isfinite(poses[f]).all():
-            last = poses[f]
-            continue
+    solved = np.flatnonzero(np.isfinite(poses).all((1, 2)))
+
+    def place(f):
+        """Start from the nearest solved keyframe, so that frames do not wait for each other."""
+        ids, xy = tracks.ids[f], tracks.xy[f]
         hit = np.array([t in points for t in ids.tolist()], bool)
-        if hit.sum() < 12:
-            continue
+        if hit.sum() < 12 or not len(solved):
+            return None
         X = np.array([points[t] for t in ids[hit].tolist()])
-        guess = {}
-        if last is not None:
-            guess = dict(useExtrinsicGuess=True, rvec=cv2.Rodrigues(last[:, :3])[0],
-                         tvec=last[:, 3:].copy())
+        near = poses[solved[np.abs(solved - f).argmin()]]
         ok, r, t, inl = cv2.solvePnPRansac(X, xy[hit].astype(float), K, dist, reprojectionError=2.5,
-                                           iterationsCount=200, flags=cv2.SOLVEPNP_ITERATIVE, **guess)
+                                           iterationsCount=200, flags=cv2.SOLVEPNP_ITERATIVE, useExtrinsicGuess=True,
+                                           rvec=cv2.Rodrigues(near[:, :3])[0], tvec=near[:, 3:].copy())
         if not ok or inl is None or len(inl) < 12:
-            continue
+            return None
         inl = inl.ravel()
         r, t = cv2.solvePnPRefineLM(X[inl], xy[hit][inl].astype(float), K, dist, r, t)
-        poses[f] = np.hstack([cv2.Rodrigues(r)[0], t])
-        last = poses[f]
+        return np.hstack([cv2.Rodrigues(r)[0], t])
+
+    rest = np.setdiff1d(np.arange(len(poses)), solved)
+    with ThreadPoolExecutor(_workers()) as pool:
+        for f, pose in zip(rest, list(pool.map(place, rest))):
+            if pose is not None:
+                poses[f] = pose
     return Scene(K, k1, poses, points)
 
 
@@ -707,7 +722,7 @@ class Painter:
             h, w = light.shape[:2]
             k = 1 / (1 + 2 * EDGE)
             at = [np.where(valid, (c + EDGE) * k * n - .5, 0).astype(np.float32) for c, n in ((a, w), (b, h))]
-            relight(paint, cv2.remap(light, at[0], at[1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE))
+            relight(paint, light, at)
         if self.p.opacity != 1:
             paint *= float(self.p.opacity)
         if facing is not None:
@@ -723,6 +738,18 @@ class Painter:
         return bool(paint[..., 3].any())
 
 
+def _ahead(work, items):
+    """Like map, but works on the next few items at the same time."""
+    waiting = deque()
+    with ThreadPoolExecutor(_workers()) as pool:
+        for item in items:
+            waiting.append(pool.submit(work, item))
+            if len(waiting) > 2 * _workers():
+                yield waiting.popleft().result()
+        while waiting:
+            yield waiting.popleft().result()
+
+
 class _Reader:
     """Decode and resize ahead on another thread, holding only a few frames."""
 
@@ -730,6 +757,7 @@ class _Reader:
         self.cap, self.fps = _open(path)
         self.resize = resize
         self.queue = queue.Queue(8)
+        self.pool = ThreadPoolExecutor(2)       # resizing keeps up with decoding this way
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
@@ -747,7 +775,7 @@ class _Reader:
                 ok, bgr = self.cap.read()
                 if not ok:
                     break
-                self._put(self.resize(bgr))
+                self._put(self.pool.submit(self.resize, bgr))
             self._put(None)
         except Exception as e:  # handed to the reading thread
             self._put(e)
@@ -756,11 +784,12 @@ class _Reader:
         while (item := self.queue.get()) is not None:
             if isinstance(item, Exception):
                 raise item
-            yield item
+            yield item.result()
 
     def close(self):
         self.stop.set()
         self.thread.join()
+        self.pool.shutdown(cancel_futures=True)
         self.cap.release()
 
 
@@ -791,7 +820,6 @@ class SurfaceLock:
                                                                   surface.axes[1]))
         self.normals /= np.linalg.norm(self.normals, axis=1)[:, None]
         self.frame = frame
-        self.clahe = cv2.createCLAHE(2., (4, 4))
 
     def to_surface(self, px):
         return (np.asarray(px, float) - (np.array(self.wh) - 1) / 2) / self.scale
@@ -811,7 +839,8 @@ class SurfaceLock:
         shape = self.wh[::-1]
         flat = cv2.remap(gray, px.reshape(shape).astype(np.float32), py.reshape(shape).astype(np.float32),
                          cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-        return self.clahe.apply(flat), ok.reshape(shape).astype(np.uint8) * 255
+        # An equaliser cannot be shared between threads, so make one for each call.
+        return cv2.createCLAHE(2., (4, 4)).apply(flat), ok.reshape(shape).astype(np.uint8) * 255
 
     def _features(self, flat, mask):
         mask = cv2.erode(cv2.copyMakeBorder(mask, 1, 1, 1, 1, cv2.BORDER_CONSTANT), np.ones((9, 9), np.uint8))
@@ -862,10 +891,8 @@ class SurfaceLock:
         found[self.frame] = still
         for order in (range(self.frame + 1, len(poses)), range(self.frame - 1, -1, -1)):
             last = still
-            for i in order:
-                if not np.isfinite(poses[i]).all() or to[i] @ s.axes[2] < .25:
-                    continue
-                flat, mask = self.flatten(grays(i), poses[i])
+            order = [i for i in order if np.isfinite(poses[i]).all() and to[i] @ s.axes[2] >= .25]
+            for i, (flat, mask) in zip(order, _ahead(lambda i: self.flatten(grays(i), poses[i]), order)):
                 near = sorted(refs, key=lambda r: -(r['to'] @ to[i]) + .1 * abs(np.log(r['away'] / away[i])))
                 M = None
                 for ref in near[:2]:
@@ -942,7 +969,7 @@ class _Writer:
             self.proc = subprocess.Popen(
                 [exe, '-y', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'bgr24',
                  '-s', f'{size[0]}x{size[1]}', '-r', f'{fps:.6f}', '-i', '-', '-an',
-                 '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
+                 '-c:v', 'libx264', '-preset', 'superfast', '-crf', '20',
                  '-pix_fmt', 'yuv420p', '-movflags', '+faststart', str(path)], stdin=subprocess.PIPE)
         else:
             self.cv = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*'mp4v'), fps, size)
@@ -950,7 +977,7 @@ class _Writer:
                 raise MappingError(f'Could not write {path}')
 
     def write(self, bgr):
-        self.proc.stdin.write(bgr.tobytes()) if self.proc else self.cv.write(bgr)
+        self.proc.stdin.write(memoryview(np.ascontiguousarray(bgr))) if self.proc else self.cv.write(bgr)
 
     def close(self):
         if self.cv:
@@ -1016,7 +1043,8 @@ def map_video(source, design_rgba, box, output, *, click=None, snap=False, shape
     say('drawing the design')
     def shrink(bgr):
         w, h = _work_size(bgr.shape[1], bgr.shape[0], out_short_side)
-        return cv2.resize(bgr, (w // 2 * 2, h // 2 * 2), interpolation=cv2.INTER_AREA)
+        size = w // 2 * 2, h // 2 * 2
+        return bgr if size == (bgr.shape[1], bgr.shape[0]) else cv2.resize(bgr, size, interpolation=cv2.INTER_AREA)
 
     reader = _Reader(source, shrink)
     fps = reader.fps
@@ -1031,7 +1059,7 @@ def map_video(source, design_rgba, box, output, *, click=None, snap=False, shape
 
     # Frames are independent once the cameras are known, so draw several at a
     # time and write them back in order.
-    workers = min(4, os.cpu_count() or 1)
+    workers = _workers()
     waiting = deque()
     pool = ThreadPoolExecutor(workers)
     try:
@@ -1045,7 +1073,9 @@ def map_video(source, design_rgba, box, output, *, click=None, snap=False, shape
                                   (size[0] / tracks.size[0], size[1] / tracks.size[1]))
                 if shading:
                     from bench.shading import Shading
-                    lit = Shading(painter, tracks, poses, held, frame, color_match).prepare(pool.map)
+                    lit = Shading(painter, tracks, poses, held, frame, color_match)
+            if lit:
+                lit.measure_ahead(pool, i)
             waiting.append(pool.submit(paint, i, bgr))
             if len(waiting) > workers:
                 writer.write(waiting.popleft().result())

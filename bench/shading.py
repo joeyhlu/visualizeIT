@@ -16,6 +16,7 @@ All light arithmetic is done on linear values, not on stored pixel values.
 """
 from __future__ import annotations
 
+from concurrent.futures import Future
 import warnings
 
 import cv2
@@ -27,6 +28,7 @@ SIDE = 144                              # flattened picture, longest side in pix
 EDGE = .08                              # how far it reaches past the design on each side
 LUMA = np.array([.0722, .7152, .2126], np.float32)      # BGR
 SHUTTERS = np.array([0, .08, .16, .25, .35, .5, .7, .95])
+REACH = 3                               # frames before and after that steady the light
 BOUNCE = .1                             # share of the surroundings' colour that reaches the design
 _TO_LINEAR = (np.arange(256) / 255.).astype(np.float32) ** 2.2
 
@@ -35,14 +37,38 @@ def linear(bgr):
     return _TO_LINEAR[bgr]
 
 
-def relight(paint, light):
-    """Light a premultiplied BGRA picture in place. light holds BGR shade, then glare."""
-    alpha = np.maximum(paint[..., 3:], 1e-3)
-    lit = cv2.pow(np.clip(paint[..., :3] / alpha, 0, 1), 2.2) * light[..., :3] + light[..., 3:]
-    # Roll off gently near white, as a camera does, instead of cutting bright areas flat.
+def relight(paint, light, at=None):
+    """Light a premultiplied BGRA picture in place.
+
+    light holds BGR shade, then glare. `at` gives the x and y to read light from
+    for each pixel, when light is a small grid rather than one value per pixel.
+    """
+    spread = (lambda a: a) if at is None else (
+        lambda a: cv2.remap(a, *at, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE))
+    alpha = paint[..., 3:]
+    if light[..., 3].max() < 1e-4:
+        # Without glare, light only multiplies. That can be done on stored values
+        # directly, which saves converting every pixel there and back.
+        gain = spread(cv2.pow(np.ascontiguousarray(light[..., :3]), 1 / 2.2))
+        paint[..., :3] *= gain
+        if light[..., :3].max() <= .8:
+            return
+        stored = paint[..., :3]
+        over = stored > .8 ** (1 / 2.2) * alpha
+        if over.any():
+            a = np.maximum(np.broadcast_to(alpha, stored.shape)[over], 1e-3)
+            stored[over] = _roll_off((stored[over] / a) ** 2.2) ** (1 / 2.2) * a
+        return
+    light = spread(light)
+    lit = cv2.pow(np.clip(paint[..., :3] / np.maximum(alpha, 1e-3), 0, 1), 2.2) * light[..., :3] + light[..., 3:]
     over = lit > .8
-    lit[over] = 1 - .2 * np.exp(-(lit[over] - .8) / .2)
-    paint[..., :3] = cv2.pow(lit, 1 / 2.2) * paint[..., 3:]
+    lit[over] = _roll_off(lit[over])
+    paint[..., :3] = cv2.pow(lit, 1 / 2.2) * alpha
+
+
+def _roll_off(bright):
+    """Ease values above .8 toward white, as a camera does, instead of cutting them flat."""
+    return 1 - .2 * np.exp(-(bright - .8) / .2)
 
 
 def light_colour(pixels, weight):
@@ -106,6 +132,14 @@ class Shading:
         u, v = np.meshgrid(np.arange(self.wh[0]), np.arange(self.wh[1]))
         at = (np.stack([u.ravel(), v.ravel()], 1) + .5) / self.wh * (1 + 2 * EDGE) - .5 - EDGE
         self.uv = (at * [painter.w, painter.h]) @ painter.rot.T + painter.offset
+        # A sparse grid of the same area. Positions change so gently across it that
+        # working out one point in 36 and filling in the rest gives the same picture.
+        across, down = (np.linspace(0, n - 1, (n - 1) // 6 + 2) for n in self.wh)
+        gu, gv = np.meshgrid(across, down)
+        at = (np.stack([gu.ravel(), gv.ravel()], 1) + .5) / self.wh * (1 + 2 * EDGE) - .5 - EDGE
+        self.sparse = (at * [painter.w, painter.h]) @ painter.rot.T + painter.offset
+        self.sparse_shape = gu.shape
+        self.fill = ((u / across[1]).astype(np.float32), (v / down[1]).astype(np.float32))
         self.known = np.flatnonzero(np.isfinite(poses).all((1, 2)))
         self.motion = self._motion()
         self._typical(frame)
@@ -116,6 +150,8 @@ class Shading:
         rich = richness((self.typical / self.light).reshape(-1, 3))
         self.grey = np.exp(-(rich.reshape(self.base.shape) / .4) ** 2)
         self.shutter = self._shutter()
+        self.falloff = cv2.resize(self.steady, None, fx=.25, fy=.25, interpolation=cv2.INTER_AREA)
+        self.raw, self.started = {}, 0
 
     # -- geometry
 
@@ -139,11 +175,11 @@ class Shading:
 
     def _flat(self, i):
         """Linear colour picture of the design's area, and a mask of what was visible."""
-        p, ok = self._where(i, self.uv)
-        shape = self.wh[1], self.wh[0]
-        xy = p.astype(np.float32).reshape(*shape, 2)
-        flat = cv2.remap(self.tracks.color(i), xy, None, cv2.INTER_AREA, borderMode=cv2.BORDER_REPLICATE)
-        return linear(flat), ok.reshape(shape).astype(np.float32)
+        p, ok = self._where(i, self.sparse)
+        grid = np.dstack([p.reshape(*self.sparse_shape, 2), ok.reshape(self.sparse_shape)]).astype(np.float32)
+        x, y, ok = cv2.split(cv2.remap(grid, *self.fill, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE))
+        flat = cv2.remap(self.tracks.color(i), x, y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        return linear(flat), (ok > .5).astype(np.float32)
 
     def _motion(self):
         """How far the middle of the design travels per frame, in working pixels."""
@@ -330,7 +366,12 @@ class Shading:
         base, moved = self._blurred(i, lum, mask)
         base, lum = blur(base), blur(lum)
         sigma = .07 * max(self.wh)
-        soft = lambda a: cv2.GaussianBlur(a, (0, 0), sigma, borderType=cv2.BORDER_CONSTANT)
+
+        def soft(a):
+            """Average over a wide area. That needs only a half-size picture."""
+            a = cv2.resize(a, None, fx=.5, fy=.5, interpolation=cv2.INTER_AREA)
+            return cv2.GaussianBlur(a, (0, 0), sigma / 2, borderType=cv2.BORDER_CONSTANT)
+
         n = soft(mask) + 1e-3
         overall = float((lum * mask).sum() / max((base * mask).sum(), 1e-6))
         mp, mi = soft(base * mask) / n, soft(lum * mask) / n
@@ -353,12 +394,17 @@ class Shading:
         step = lambda x, a, b: np.clip((x - a) / (b - a), 0, 1)
         trust = step(better, .4, .8) * step(match, .75, .92) * step(var / (mp * mp + 1e-4), .002, .008)
         shade = plain + trust * (slope - plain)
-        glare = np.clip(mi - shade * mp, 0, .6)
+        glare = np.clip(trust * (plain - slope) * mp, 0, .6)
         shade = np.clip(shade, .4 * overall, 2.5 * overall)
+        # A faint sheen can make something dark look several times brighter. White would not
+        # get brighter than white, so treat what is beyond that as light on top.
+        most = 1.05 * max(1., 1 / float(self.light @ LUMA))
+        glare = np.minimum(glare + np.maximum(shade - most, 0) * mp, .6)
+        shade, overall = np.minimum(shade, most), min(overall, most)
         # Fade to the overall level where the surface was not visible.
         w = np.clip(n * 2, 0, 1)
         out = np.dstack([w * shade + (1 - w) * overall, glare * w]).astype(np.float32)
-        return cv2.resize(out, None, fx=.25, fy=.25, interpolation=cv2.INTER_AREA), moved, cast
+        return cv2.resize(out, self.falloff.shape[::-1], interpolation=cv2.INTER_AREA), moved, cast
 
     def _cast(self, now, mask):
         """How the light's colour differs from usual, as when the camera shifts its white balance.
@@ -381,7 +427,7 @@ class Shading:
         full = self._on_flat(i, self.motion[i]) * self.shutter
         ok = cv2.erode(mask, np.ones((5, 5))) > 0
         length = np.linalg.norm(full)
-        if ok.sum() <= 50 or length < 1e-6:
+        if ok.sum() <= 50 or 1.5 * length < .8:         # too little movement to see
             return self.base, self.motion[i] * 0
         along = full / length
 
@@ -408,24 +454,39 @@ class Shading:
         return base, self.motion[i] * self.shutter * share
 
     def prepare(self, run=map):
-        """Measure every frame. `run` may be a pool's map. Light is steadied over a few frames."""
-        raw = dict(zip(self.known.tolist(), run(self._measure, self.known.tolist())))
-        falloff = cv2.resize(self.steady, None, fx=.25, fy=.25, interpolation=cv2.INTER_AREA)
-        self.lights = {}
-        for i, here in raw.items():
-            if here is None:
-                continue
-            total, cast, weight = np.zeros_like(here[0]), np.zeros(3), 0.
-            for step in range(-3, 4):
-                other = raw.get(i + step)
-                if other is not None:
-                    k = np.exp(-.5 * (step / 1.4) ** 2)
-                    total, cast, weight = total + k * other[0], cast + k * other[2], weight + k
-            shade, glare = cv2.split(total / weight)
-            light = np.dstack([(shade * falloff)[..., None] * (self.light * (cast / weight) ** self.match), glare]).astype(np.float32)
-            self.lights[i] = light, here[1]
+        """Measure every frame now. `run` may be a pool's map."""
+        self.raw = dict(zip(self.known.tolist(), run(self._measure, self.known.tolist())))
         return self
 
+    def measure_ahead(self, pool, i):
+        """Start measuring what frame(i) will need, and a little more.
+
+        Call it before handing frame(i) to the same pool: work starts in order,
+        so what a frame waits for is always already under way.
+        """
+        while self.started <= i + 2 * REACH:
+            if self.started < len(self.poses) and np.isfinite(self.poses[self.started]).all():
+                self.raw[self.started] = pool.submit(self._measure, self.started)
+            self.started += 1
+
+    def _measured(self, i):
+        found = self.raw.get(i)
+        return found.result() if isinstance(found, Future) else found
+
     def frame(self, i):
-        """Light to multiply the design by (BGR) with glare to add, and movement blur in working pixels."""
-        return self.lights.get(i)
+        """Light to multiply the design by (BGR) with glare to add, and movement blur in working pixels.
+
+        The light is steadied over a few frames.
+        """
+        here = self._measured(i)
+        if here is None:
+            return None
+        total, cast, weight = np.zeros_like(here[0]), np.zeros(3), 0.
+        for step in range(-REACH, REACH + 1):
+            other = self._measured(i + step)
+            if other is not None:
+                k = np.exp(-.5 * (step / 1.4) ** 2)
+                total, cast, weight = total + k * other[0], cast + k * other[2], weight + k
+        shade, glare = cv2.split(total / weight)
+        colour = self.light * (cast / weight) ** self.match
+        return np.dstack([(shade * self.falloff)[..., None] * colour, glare]).astype(np.float32), here[1]
