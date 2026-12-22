@@ -28,7 +28,8 @@ from scipy.optimize import least_squares
 
 MAX_TRACKS = 900
 GRID = 24                 # pixels between new feature points
-KEY_MOTION = 0.022        # keyframe spacing, as a fraction of the image diagonal
+KEY_MOTION = 0.045        # keyframe spacing, as a fraction of the image diagonal
+KEY_MIN = 2               # frames between keyframes, unless most points were lost
 KEY_GAP = 12              # never go longer than this many frames without a keyframe
 PAIR_STEPS = (1, 2, 3, 5, 8, 12, 18)
 
@@ -70,6 +71,17 @@ def _new_points(gray, existing, want):
     return np.empty((0, 2), np.float32) if p is None else p.reshape(-1, 2)
 
 
+def _flow(before, after, xy, window, tolerance):
+    lk = dict(winSize=(window, window), maxLevel=4,
+              criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 20, .02))
+    fwd, st, _ = cv2.calcOpticalFlowPyrLK(before, after, xy, None, **lk)
+    back, st2, _ = cv2.calcOpticalFlowPyrLK(after, before, fwd, None, **lk)
+    size = np.array(after.shape[::-1])
+    return fwd, ((st.ravel() > 0) & (st2.ravel() > 0) &
+                 (np.linalg.norm(back - xy, axis=1) < tolerance) &
+                 (fwd > 3).all(1) & (fwd < size - 4).all(1))
+
+
 def follow_points(path, *, short_side=540, progress=None):
     """Track points over the full frame, checking every step forward and backward."""
     def shrink(bgr):
@@ -78,8 +90,6 @@ def follow_points(path, *, short_side=540, progress=None):
 
     reader = _Reader(path, shrink)
     fps = reader.fps
-    lk = dict(winSize=(21, 21), maxLevel=4,
-              criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 20, .02))
     ids_all, xy_all, keys = [], [], []
     prev = None
     ids = np.empty(0, np.int64)
@@ -92,16 +102,19 @@ def follow_points(path, *, short_side=540, progress=None):
             size = small.shape[1], small.shape[0]
             gray = clahe.apply(small)
             if prev is not None and len(xy):
-                fwd, st, _ = cv2.calcOpticalFlowPyrLK(prev, gray, xy, None, **lk)
-                back, st2, _ = cv2.calcOpticalFlowPyrLK(gray, prev, fwd, None, **lk)
-                good = ((st.ravel() > 0) & (st2.ravel() > 0) &
-                        (np.linalg.norm(back - xy, axis=1) < .7) &
-                        (fwd > 3).all(1) & (fwd < np.array(size) - 4).all(1))
-                ids, xy = ids[good], fwd[good]
+                moved_to, good = _flow(prev, gray, xy, 21, .7)
+                if good.mean() < .7:
+                    # Fast or blurred frame: look with a wider window and accept
+                    # slightly looser matches rather than losing the thread.
+                    moved_to, good = _flow(prev, gray, xy, 31, 1.5)
+                ids, xy = ids[good], moved_to[good]
             seen = [np.linalg.norm(p - key_pos[t]) for t, p in zip(ids, xy) if t in key_pos]
             moved = np.median(seen) if len(seen) >= 20 else np.inf
             key = (not keys or moved > KEY_MOTION * np.hypot(*size)
                    or len(seen) < .6 * len(key_pos) or i - keys[-1] >= KEY_GAP)
+            # Shaky footage would otherwise make nearly every frame a keyframe, and
+            # the camera solve slows down sharply with their number.
+            key = key and (not keys or i - keys[-1] >= KEY_MIN or len(xy) < MAX_TRACKS // 6)
             if key:
                 fresh = _new_points(gray, xy, MAX_TRACKS - len(xy)) if len(xy) < MAX_TRACKS else []
                 if len(fresh):
@@ -133,6 +146,7 @@ class Scene:
     k1: float
     poses: np.ndarray                   # per frame world-to-camera 3x4; NaN when unknown
     points: dict[int, np.ndarray]       # track id -> 3D position
+    steady: bool = True                 # False when parts of the path are missing or leap
 
 
 def solve_cameras(tracks, *, focal=None):
@@ -172,30 +186,58 @@ def solve_cameras(tracks, *, focal=None):
                     db.write_matches(lookup[fa], lookup[fb], np.stack([ia, ib], 1).astype(np.uint32))
         db.close()
         pycolmap.geometric_verification(path)
-        opt = pycolmap.IncrementalPipelineOptions()
-        opt.extract_colors = False
-        opt.min_model_size = 5
-        opt.random_seed = 0
-        opt.ba_global_max_refinements = 2
-        opt.ba_global_frames_ratio = opt.ba_global_points_ratio = 1.4
-        opt.mapper.init_min_tri_angle = 6.
-        opt.multiple_models = False
-        out = Path(tmp) / 'out'
-        out.mkdir()
-        models = pycolmap.incremental_mapping(path, tmp, out, opt)
-        if not models:
-            raise MappingError('Could not work out the camera movement. Walk around the object '
-                               'instead of only turning on the spot, and keep some background in view.')
-        best = max(models.values(), key=lambda m: m.num_reg_images())
-        cam = best.cameras[cam.camera_id]
-        inv = {v: k for k, v in lookup.items()}
-        points, poses = {}, np.full((len(tracks.ids), 3, 4), np.nan)
-        for iid in best.reg_image_ids():
-            image, f = best.images[iid], inv[iid]
-            poses[f] = image.cam_from_world().matrix()
-            for j, p in enumerate(image.points2D):
-                if p.has_point3D():
-                    points[int(tracks.ids[f][j])] = best.points3D[p.point3D_id].xyz
+        # The solver starts from a random pair of frames and sometimes a bad start
+        # leaves a gap or a jump. Check each result and try again if needed.
+        best = (-1., None)
+        for tried, method in enumerate(('grow', 'grow', 'all at once')):
+            out = Path(tmp) / f'out{tried}'
+            out.mkdir()
+            if method == 'grow':
+                opt = pycolmap.IncrementalPipelineOptions()
+                opt.extract_colors = False
+                opt.min_model_size = 5
+                opt.random_seed = tried
+                opt.ba_global_max_refinements = 2
+                opt.ba_global_frames_ratio = opt.ba_global_points_ratio = 1.4
+                opt.mapper.init_min_tri_angle = 6.
+                models = pycolmap.incremental_mapping(path, tmp, out, opt)
+            else:
+                models = pycolmap.global_mapping(path, tmp, out)
+            if not models:
+                continue
+            model = max(models.values(), key=lambda m: m.num_reg_images())
+            scene = _finish(tracks, model, cam.camera_id, lookup)
+            score = np.isfinite(scene.poses).all((1, 2)).mean() - .5 * _jumps(scene.poses)
+            if score > best[0]:
+                best = score, scene
+            if score > .97:
+                break
+    if best[1] is None:
+        raise MappingError('Could not work out the camera movement. Walk around the object '
+                           'instead of only turning on the spot, and keep some background in view.')
+    best[1].steady = best[0] > .97
+    return best[1]
+
+
+def _jumps(poses):
+    """True when the solved camera leaps, which a hand-held camera cannot do."""
+    ok = np.isfinite(poses).all((1, 2))
+    centre = -np.einsum('nji,nj->ni', poses[:, :, :3], poses[:, :, 3])
+    step = np.linalg.norm(np.diff(centre, axis=0), axis=1)[ok[1:] & ok[:-1]]
+    return len(step) > 10 and step.max() > 4 * np.percentile(step, 90)
+
+
+def _finish(tracks, best, camera_id, lookup):
+    """Read the solved keyframes, then place every frame in between."""
+    cam = best.cameras[camera_id]
+    inv = {v: k for k, v in lookup.items()}
+    points, poses = {}, np.full((len(tracks.ids), 3, 4), np.nan)
+    for iid in best.reg_image_ids():
+        image, f = best.images[iid], inv[iid]
+        poses[f] = image.cam_from_world().matrix()
+        for j, p in enumerate(image.points2D):
+            if p.has_point3D():
+                points[int(tracks.ids[f][j])] = best.points3D[p.point3D_id].xyz
 
     # Every remaining frame: solve its own camera from the points it still sees.
     K = np.array(cam.calibration_matrix())
@@ -280,7 +322,8 @@ def fit_surface(scene, tracks, frame, box, shape):
     right = _unit(d[2] - d[1])
     depth = np.median((X - C) @ d[0])
     if shape == 'cylinder':
-        return _fit_cylinder(X, C, d, down, right, depth)
+        return _fit_cylinder(X, C, d, down, right, depth,
+                             _standing_axis(scene, C + d[0] * depth, down, right, d[0], depth))
 
     rng = np.random.default_rng(0)
     tol = .012 * depth
@@ -314,13 +357,49 @@ def fit_surface(scene, tracks, frame, box, shape):
     return Surface('planar', o, np.stack([u, v, n]), 0., size, int(best.sum()))
 
 
-def _fit_cylinder(X, C, d, down, right, depth):
+def _standing_axis(scene, centre, down, right, view, depth):
+    """Direction of the surface the object stands on, or None when there is no clear one.
+
+    A label seen from one side says little about how far a bottle tilts toward
+    the camera. The table or shelf around it says it well.
+    """
+    X = np.array(list(scene.points.values()))
+    X = X[np.linalg.norm(X - centre, axis=1) < .8 * depth]
+    if len(X) < 60:
+        return None
+    rng = np.random.default_rng(0)
+    tri = X[rng.integers(0, len(X), (1500, 3))]
+    n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    size = np.linalg.norm(n, axis=1)
+    n, a = n[size > 1e-9] / size[size > 1e-9, None], tri[size > 1e-9, 0]
+    n *= np.where(n @ down < 0, -1, 1)[:, None]
+    # It must agree with the upright box: no lean sideways, and a tilt toward the
+    # camera that is possible when looking level or down at the object.
+    lean = np.degrees(np.arcsin(np.clip(n @ right, -1, 1)))
+    pitch = np.degrees(np.arctan2(n @ view, n @ down))
+    # The object stands on it, so the surface lies below the selected area.
+    below = ((a - centre) * n).sum(1) > 0
+    keep = (np.abs(lean) < 15) & (pitch > -15) & (pitch < 65) & below
+    if not keep.any():
+        return None
+    n, a = n[keep], a[keep]
+    on = np.abs(n @ X.T - (n * a).sum(1)[:, None]) < .01 * depth
+    best = on.sum(1).argmax()
+    if on[best].sum() < max(40, .15 * len(X)):
+        return None
+    P = X[on[best]]
+    m = np.linalg.svd(P - P.mean(0), full_matrices=False)[2][2]
+    return m if m @ down > 0 else -m
+
+
+def _fit_cylinder(X, C, d, down, right, depth, standing=None):
     """The box sides give the outline and the 3D points give depth and tilt."""
     half = np.arccos(np.clip(d[1] @ d[2], -1, 1)) / 2
     mid = _unit(d[1] + d[2])
-    a0 = down
-    e1 = right
+    a0 = down if standing is None else standing
+    e1 = _unit(right - (right @ a0) * a0)
     e2 = _unit(np.cross(a0, e1))
+    trust = .3 if standing is None else 6.
 
     def unpack(p):
         axis = _unit(a0 + p[0] * e1 + p[1] * e2)
@@ -336,7 +415,7 @@ def _fit_cylinder(X, C, d, down, right, depth):
             m = np.cross(axis, ray)
             side.append(abs((o - C) @ m) / np.linalg.norm(m) - r)
         loss = np.tanh(dist / (.02 * depth))
-        return np.concatenate([loss / np.sqrt(len(X)) * 3, np.array(side) / (.01 * depth), p[:2] * .3])
+        return np.concatenate([loss / np.sqrt(len(X)) * 3, np.array(side) / (.01 * depth), p[:2] * trust])
 
     s = np.sin(half)
     # Background seen past the edges can outnumber the label, so start from
@@ -668,7 +747,8 @@ def map_video(source, design_rgba, box, output, *, shape='planar', frame=0, plac
     report = dict(frames=len(poses), fps=round(fps, 3), seconds=round(len(poses) / fps, 2),
                   camera_known=int(known.sum()), design_drawn=int(shown.sum()),
                   keyframes=len(tracks.keys), points=len(scene.points),
-                  surface_points=surface.support, total_s=round(sum(took.values()), 2), **took)
+                  surface_points=surface.support, camera_path_ok=bool(scene.steady),
+                  total_s=round(sum(took.values()), 2), **took)
     return report, tracks, scene, surface, poses
 
 

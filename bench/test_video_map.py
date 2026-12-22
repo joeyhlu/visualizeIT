@@ -11,7 +11,8 @@ try:
 except ImportError:
     pycolmap = None
 
-from bench.video_map import (MappingError, Painter, Placement, Scene, Surface, map_video, surface_points)
+from bench.video_map import (MappingError, Painter, Placement, Scene, Surface, _jumps, _standing_axis,
+                             map_video, surface_points)
 
 W, H, F = 480, 360, 420.
 K = np.array([[F, 0, W / 2 - .5], [0, F, H / 2 - .5], [0, 0, 1.]])
@@ -115,6 +116,28 @@ class TestMapVideo(unittest.TestCase):
             with self.subTest(source=source, box=box), self.assertRaises(MappingError):
                 map_video(source, design, box, target)
             self.assertFalse(target.exists())
+
+
+class TestCameraChecks(unittest.TestCase):
+    def test_leap_in_the_camera_path_is_noticed(self):
+        path = np.array([camera(y) for y in np.linspace(-30, 30, 60)])
+        self.assertFalse(_jumps(path))
+        path[40:, 0, 3] += 1.
+        self.assertTrue(_jumps(path))
+
+    def test_table_gives_the_upright_direction_but_a_wall_does_not(self):
+        rng = np.random.default_rng(4)
+        flat = np.c_[rng.uniform(-1.5, 1.5, (400, 2)), rng.normal(0, .004, 400)]
+        view = np.array([0, np.sin(.6), np.cos(.6)])       # looking down at the table
+        down = np.array([0, np.cos(.6), -np.sin(.6)])      # 'down' as it appears in the picture
+        right = np.array([1., 0, 0])
+        table = flat[:, [0, 2, 1]] + [0, .5, 0]
+        axis = _standing_axis(Scene(K, 0., None, dict(enumerate(table))), np.zeros(3), down, right, view, 3.)
+        self.assertGreater(axis @ [0, 1, 0], .999)
+        wall = flat + [0, 0, .5]
+        level = np.array([0, 0, 1.]), np.array([0, 1., 0])
+        self.assertIsNone(_standing_axis(Scene(K, 0., None, dict(enumerate(wall))), np.zeros(3),
+                                         level[1], right, level[0], 3.))
 
 
 class TestPainter(unittest.TestCase):
