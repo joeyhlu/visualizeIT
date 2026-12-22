@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import base64
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import (BrokenExecutor, Future, ProcessPoolExecutor, ThreadPoolExecutor,
+                                TimeoutError as FutureTimeout)
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial, wraps
@@ -11,6 +12,7 @@ import io
 import json
 import logging
 import math
+from multiprocessing import get_context
 from pathlib import Path
 import queue
 import tempfile
@@ -27,8 +29,10 @@ from PIL import Image
 from .design_generator import GeneratedAsset, asset_from_image, asset_from_mesh_bytes, asset_from_prompt, provider_from_env
 from .gpu_model_overlay import (GpuModelOverlayCompositor, SurfaceMount, _apply_mount_geometry,
                                 _arc_triangles, _mount_transform, _shadow_patch)
+from .hand_control import MODEL, follow, start_worker
 from .live_pipeline import LiveARSession, PlacementConfig, _quad_asset, estimate_pinhole_K
 from .occlusion_mask import OcclusionResult
+from .pick_object import MappingError, model_path, pick_box
 from .recorded_cache import Observation, RecordedCache
 
 
@@ -409,6 +413,8 @@ class StudioEngine:
         self._previous_frame = self._latest_frame = None
         self._tasks = queue.Queue()
         self._gate = threading.Lock()
+        self._vision_lock = threading.Lock()    # the click and hand models are not thread safe
+        self._hands = None
         self._closing = None
         self._gl_thread = threading.Thread(target=self._gl_loop, name='Studio-GL', daemon=True)
         self._gl_thread.start()
@@ -492,6 +498,10 @@ class StudioEngine:
                 self._tasks.put((None, self._closing))
         self._gl_thread.join()
         self._prefetcher.close()
+        with self._vision_lock:
+            if self._hands is not None:
+                self._hands.shutdown(wait=False, cancel_futures=True)
+                self._hands = None
         self._closing.result()
 
     @_on_gl_thread
@@ -612,11 +622,13 @@ class StudioEngine:
         if cfg != self._placement:
             self._revision += 1
         self._placement = cfg
+        # A live camera paints the next frame within moments, so a moving hand
+        # need not hold up tracking with an extra repaint.
         # A prepared client re-requests its frame by index and ignores the reply
         # frame; it may skip the otherwise unused repaint. Pinned PNGs and the
         # revision still change above, so stale previews can never be reused.
         return self._with_repaint(dict(ok=True, placement=_placement_info(cfg)),
-                                  repaint=repaint or self._prepared is None)
+                                  repaint=repaint or (self._prepared is None and self._capture_time is None))
 
     def _with_repaint(self, reply, repaint=True):
         reply['revision'] = self._revision
@@ -950,6 +962,34 @@ class StudioEngine:
         self._index = frame_id
         return reply
 
+    def pick(self, image_bytes, *, x, y, larger) -> dict:
+        """Turn a click into a selection box. Needs no session, so it runs on the caller's thread."""
+        bgr = cv2.cvtColor(_decode(image_bytes), cv2.COLOR_RGB2BGR)
+        if not (0 <= x < bgr.shape[1] and 0 <= y < bgr.shape[0]):
+            raise ValueError('The click is outside the picture')
+        if not 0 <= larger < 100:
+            raise ValueError('larger must be between 0 and 99')
+        with self._vision_lock:
+            box, shape, choices = pick_box(bgr, (x, y), int(larger))
+        return dict(bbox_xyxy=box, shape=shape, choices=choices)
+
+    def track_hands(self, image_bytes, *, timestamp_s) -> dict:
+        """Follow pinching hands. Stays off the graphics thread so tracking never waits for it."""
+        _validate_capture_time(timestamp_s)
+        with self._vision_lock:
+            if self._hands is None:
+                model_path(MODEL)           # download here, where a failure can be explained
+                self._hands = ProcessPoolExecutor(1, mp_context=get_context('spawn'), initializer=start_worker)
+            hands = self._hands
+        try:
+            return hands.submit(follow, image_bytes, timestamp_s).result(timeout=20)
+        except (BrokenExecutor, FutureTimeout) as exc:
+            with self._vision_lock:
+                if self._hands is hands:
+                    self._hands = None
+            hands.shutdown(wait=False, cancel_futures=True)
+            raise ValueError('The hand tracker stopped. Turn Hand control on again.') from exc
+
     @_on_gl_thread
     def reset_session(self) -> dict:
         return self._reset_session()
@@ -995,6 +1035,7 @@ _ROUTES = {'/api/generate/prompt': 'generate_from_prompt', '/api/generate/image'
            '/api/session/prepare_cancel': 'prepare_cancel',
            '/api/session/step_clip': 'step_clip_frame', '/api/session/step_frame': 'step_live_frame',
            '/api/session/reset': 'reset_session', '/api/session/placement': 'set_placement'}
+_PICTURE_ROUTES = {'/api/pick': ('pick', ('x', 'y', 'larger')), '/api/hands': ('track_hands', ('timestamp_s',))}
 _IMAGES = {'generate_from_image', 'start_instant_target', 'step_live_frame'}
 
 
@@ -1132,6 +1173,18 @@ class _StudioHandler(BaseHTTPRequestHandler):
             jpeg = frame.jpeg
             header = json.dumps(frame.telemetry, separators=(',', ':'), allow_nan=False)
             return self._send(jpeg, 'image/jpeg', telemetry=header)
+        elif url.path in _PICTURE_ROUTES:
+            command, names = _PICTURE_ROUTES[url.path]
+            raw = self._body('image/jpeg')
+            if not raw.startswith(b'\xff\xd8\xff'):
+                raise ValueError('Expected a JPEG frame')
+            query = parse_qs(url.query, keep_blank_values=True, strict_parsing=True)
+            if set(query) != set(names) or any(len(v) != 1 for v in query.values()):
+                raise ValueError('Expected ' + ', '.join(names))
+            try:
+                return self._json(getattr(engine, command)(raw, **{k: float(v[0]) for k, v in query.items()}))
+            except MappingError as exc:         # nothing under the click, or no model yet
+                raise ValueError(str(exc)) from exc
         elif url.path in _ROUTES:
             command = _ROUTES[url.path]
             return self._json(getattr(engine, command)(**self._payload(command)))

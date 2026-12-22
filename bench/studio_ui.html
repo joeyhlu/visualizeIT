@@ -49,6 +49,7 @@ summary{padding:5px 0}summary:hover,header a:hover{color:var(--ink)}details[open
 .options{border-top:1px solid var(--line);padding-top:10px;gap:6px 20px}#renderMode{margin:2px 0 10px}.meter{display:flex;flex-wrap:wrap;gap:14px 24px;margin:12px 0}.meter dt{font-size:12px}.meter dd{font:14px/1.8 ui-monospace,monospace}
 .mobile{display:none}@media(min-width:761px) and (min-height:720px){.stage:not(:has(details[open])){position:sticky;top:14px}}
 @media(max-width:760px){main{display:flex;flex-direction:column;padding-top:14px}.stage{order:-1;width:100%}aside{width:100%}.mobile{display:inline}header{padding-block:10px;gap:7px}header span{padding-left:8px}.empty{min-height:0;padding:24px 12px}.empty>svg{width:96px;margin:0}.stageHead{gap:6px;margin-bottom:10px}h1{font-size:18px}#frameNo{font-size:12px}.transport{gap:6px}.transport button{padding-inline:8px}.segments button,summary{min-height:40px}summary{padding:10px 0}input[type=text],#prompt,input[type=number],select{font-size:16px}.options{gap:6px 12px}section.controls,#placement{padding:14px}}
+.grip{position:absolute;width:22px;height:22px;margin:-11px 0 0 -11px;border:3px solid #fff;border-radius:50%;box-shadow:0 0 0 1px #0008;pointer-events:none}.grip.on{background:var(--accent);border-color:var(--accent)}
 </style>
 </head>
 <body>
@@ -109,7 +110,7 @@ summary{padding:5px 0}summary:hover,header a:hover{color:var(--ink)}details[open
     <div id="busyOverlay" class="busyOverlay" hidden><span class="spinner"></span><strong id="busyMessage"></strong>
       <progress id="prepareProgress" aria-label="Tracking analysis" hidden></progress><button id="cancelPrepare" hidden>Cancel preparation</button></div>
   </div>
-  <div class="stageTools" id="boxTools" hidden><p>Draw a box around a detailed part of your object.</p><div class="row"><button id="quickLock" class="primary" disabled>Lock selection</button><button id="redraw">Redraw</button><span class="hint" id="boxInfo">Minimum 32 × 32 px</span></div></div>
+  <div class="stageTools" id="boxTools" hidden><p>Click your object, or draw a box around a detailed part of it.</p><div class="row"><button id="quickLock" class="primary" disabled>Lock selection</button><button id="redraw">Redraw</button><span class="hint" id="boxInfo">Minimum 32 × 32 px</span></div></div>
   <div id="timeline" hidden>
     <button id="prevFrame" aria-label="Previous frame" title="Previous frame"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 3v14M16 4 7 10l9 6Z"/></svg></button>
     <input id="scrub" type="range" min="0" value="0" aria-label="Clip frame">
@@ -118,11 +119,12 @@ summary{padding:5px 0}summary:hover,header a:hover{color:var(--ink)}details[open
   </div>
   <div class="row transport" id="transport" hidden><button id="play" class="primary" disabled>Play</button><button id="reset" disabled>Reset tracking</button><button id="reselect" hidden>Select again</button><button id="snapshot" disabled><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v11m-4-4 4 4 4-4M3 13v4h14v-4"/></svg>Save PNG</button></div>
   <p id="notice" class="notice" role="status" aria-live="polite">Connecting to studio…</p>
-  <div class="row options"><label class="line"><input type="checkbox" id="occ" checked> Foreground mask</label><label class="line"><input type="checkbox" id="split"> Split view</label><a class="mobile" href="#controls">Scene &amp; design ↓</a></div>
+  <div class="row options"><label class="line"><input type="checkbox" id="occ" checked> Foreground mask</label><label class="line"><input type="checkbox" id="split"> Split view</label><label class="line"><input type="checkbox" id="hands"> Hand control</label><a class="mobile" href="#controls">Scene &amp; design ↓</a></div>
   <p class="hint" id="renderMode">Split compares unmasked left with masked right.</p>
   <details id="guide"><summary>How to use Studio &amp; shortcuts</summary><div class="stack hint">
     <p>Play a demo to try the current design. For a camera or photo, choose the surface and width, draw a box around a printed area, then lock it.</p>
     <p>Generate a new design or pick a preset to apply it. Drag the preview to move it, scroll to resize, or hold Shift and scroll to rotate. You can also use Adjust placement.</p>
+    <p>Turn on Hand control while using the camera, then pinch thumb and finger to hold the design. Move your hand to slide it. Pinch with both hands to resize and turn it. Let go to leave it there.</p>
     <p>Space: play or pause · R: reset tracking · O: mask · S: split view · Arrow keys: move 2 mm (Shift: 10 mm).</p>
   </div></details>
   <details><summary>Tracking details</summary><p class="hint" id="cachedPose" hidden></p><dl class="meter"><div><dt>Redraw / fresh pose Hz</dt><dd><span id="fps">—</span> / <span id="poseRate">—</span></dd></div><div><dt>Track / Occl / GPU ms</dt><dd id="times">— / — / —</dd></div><div><dt>Occlusion</dt><dd id="fraction">—</dd></div><div><dt>Painted px</dt><dd id="painted">—</dd></div></dl><button id="copyDiag">Copy diagnostics</button></details>
@@ -864,11 +866,77 @@ screenEl.onpointermove = e => {
 };
 screenEl.onpointerup = e => {
   if (slide?.id===e.pointerId) { moveSlide(e); endSlide(); return; }
-  if (!anchor || !e.isPrimary) return; moveBox(e); anchor=null;
+  if (!anchor || !e.isPrimary) return; moveBox(e); const start=anchor; anchor=null;
+  if (box[2]-box[0]<8 && box[3]-box[1]<8) { box=null; paintSelection(); pickObject(start); return; }
   if (box[2]-box[0]<32 || box[3]-box[1]<32) { box=null; notice('Select a box at least 32 × 32 pixels.',true); }
   else { $('boxInfo').textContent=`Selection: ${box[2]-box[0]} × ${box[3]-box[1]} px`; notice('Selection ready. Lock the target to track it.'); }
   paintSelection(); sync();
 };
+let lastPick=null;
+function pickObject([x,y]) {
+  const token=epoch;
+  // Clicking the same spot again steps out to the next larger thing around it.
+  const again=lastPick?.token===token && Math.hypot(x-lastPick.x,y-lastPick.y)<20;
+  lastPick={token,x,y,step:again ? lastPick.step+1 : 0};
+  void action('Finding the object…',async () => {
+    const body=await new Promise((resolve,reject) => source.toBlob(b => b ? resolve(b) : reject(Error('Could not read the picture')),'image/jpeg',.92));
+    const query=new URLSearchParams({x:Math.min(x,source.width-1),y:Math.min(y,source.height-1),larger:lastPick.step%100});
+    const res=await fetch('/api/pick?'+query,{method:'POST',headers:{'Content-Type':'image/jpeg'},body}), data=await res.json();
+    if (token!==epoch || !selecting) return;
+    if (!res.ok) throw Error(data.error || `HTTP ${res.status}`);
+    const b=data.bbox_xyxy;
+    if (b[2]-b[0]<32 || b[3]-b[1]<32) throw Error('That object is too small. Move closer or draw a box.');
+    box=b; $('shape').value=data.shape; paintSelection();
+    $('boxInfo').textContent=`Selection: ${b[2]-b[0]} × ${b[3]-b[1]} px`;
+    notice(`Object found (${data.shape==='planar' ? 'flat' : 'round'}). ${data.choices>1 ? 'Click the same spot again for a different size, or lock it.' : 'Lock it, or draw a box to change the area.'}`);
+  });
+}
+// Hand control runs beside tracking with its own small pictures, so neither waits for the other.
+const handCanvas=document.createElement('canvas');
+let handBusy=false, handDue=0, handHold=null, handSpan=120; // mm across the frame's short side
+function showGrips(hands) {
+  document.querySelectorAll('.grip').forEach(el => el.remove());
+  for (const h of hands) {
+    const el=document.createElement('div'); el.className='grip'+(h.pinching ? ' on' : '');
+    el.style.left=h.x*100+'%'; el.style.top=h.y*100+'%'; screenEl.append(el);
+  }
+}
+const handsLive = () => $('hands').checked && stream && active==='instant' && playing && !selecting && !document.hidden && video.readyState>=2;
+function moveByHand(data) {
+  if (!data.holding) { handHold=null; return; }
+  // Each new hold starts from the design as it is now, so sliders and hands mix freely.
+  if (!handHold || handHold.count!==data.holding) handHold={count:data.holding,from:data,at:placementValues()};
+  const {from,at}=handHold, dx=data.x-from.x, dy=data.y-from.y;
+  const du=dx*handSpan, dv=-dy*handSpan;
+  const wrap=d => ((d+180)%360+360)%360-180;
+  const wanted={offset_u_mm:at.offset_u_mm+du,offset_v_mm:at.offset_v_mm+dv,scale:at.scale*data.scale/from.scale,rotation_deg:wrap(at.rotation_deg-(data.turn-from.turn))};
+  let changed=false;
+  for (const [id,value] of Object.entries(wanted)) {
+    const input=$(id), old=input.value; input.value=clampRange(input,value); changed ||= input.value!==old;
+  }
+  if (changed) queuePlacement();
+}
+async function followHands() {
+  requestAnimationFrame(followHands);
+  const now=performance.now();
+  if (!handsLive()) { if (handHold || document.querySelector('.grip')) { handHold=null; showGrips([]); } return; }
+  if (handBusy || now<handDue) return;
+  handBusy=true; handDue=now+(document.querySelector('.grip') ? 90 : 200); // look less often while no hand is in view
+  try {
+    const k=Math.min(1,480/Math.max(video.videoWidth,video.videoHeight));
+    handCanvas.width=Math.round(video.videoWidth*k); handCanvas.height=Math.round(video.videoHeight*k);
+    handCanvas.getContext('2d').drawImage(video,0,0,handCanvas.width,handCanvas.height);
+    const body=await new Promise(resolve => handCanvas.toBlob(resolve,'image/jpeg',.8));
+    if (!body) return;
+    const res=await fetch('/api/hands?timestamp_s='+now/1000,{method:'POST',headers:{'Content-Type':'image/jpeg'},body}), data=await res.json();
+    if (!res.ok) throw Error(data.error || `HTTP ${res.status}`);
+    if (!handsLive()) return;
+    showGrips(data.hands); moveByHand(data);
+  } catch (e) { $('hands').checked=false; handHold=null; showGrips([]); notice('Hand control stopped. '+e.message,true); }
+  finally { handBusy=false; }
+}
+requestAnimationFrame(followHands);
+$('hands').onchange = e => { if (e.target.checked) notice(stream ? 'Pinch to hold the design. Use both hands to resize and turn it.' : 'Hand control starts when the camera is on.'); };
 screenEl.onpointercancel = screenEl.onlostpointercapture = e => {
   if (slide?.id===e.pointerId) endSlide();
   else if (anchor && e.isPrimary) { anchor=box=null; frozen=!!stillImage; sync(); }
@@ -899,6 +967,7 @@ $('quickLock').onclick = $('lock').onclick = () => action('Building instant targ
   const data=await api('session/instant',{image_b64:jpeg(),bbox_xyxy:box,shape:$('shape').value,physical_width_m:+$('physical').value/100,fov_deg:60,
     timestamp_s:stream?capturedAt/1000:undefined,live_camera:!!stream,...(stream?{tracking_engine:document.querySelector('input[name=trackEngine]:checked')?.value==='classic'?'classic':'v2'}:{}),enable_occlusion:$('occ').checked,compare_split:$('split').checked});
   if (stream && video.paused) await video.play();
+  handSpan=+$('physical').value*10/(box[2]-box[0])*Math.min(source.width,source.height);
   selecting=false; view.classList.remove('selecting'); frameId=0;
   active='instant';
   // A frozen selection can be seconds old by the time the reference is built.
@@ -980,7 +1049,7 @@ async function applyPlacement(token) {
   // Prepared playback requests its frame by index; skip the unused server repaint.
   const values=placementValues(), clip=prepared;
   let result;
-  try { result=await api('session/placement',clip ? {...values,repaint:false} : values); }
+  try { result=await api('session/placement',clip || handHold ? {...values,repaint:false} : values); }
   catch (e) {
     if(clip && prepared===clip){
       rejectPlacement();

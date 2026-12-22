@@ -25,6 +25,7 @@ from PIL import Image
 
 from .design_generator import asset_from_prompt
 from .gpu_model_overlay import GpuModelOverlayCompositor
+from .pick_object import MappingError
 from .studio_server import MAX_BODY, create_studio_server
 
 
@@ -572,6 +573,26 @@ class TestStudioServer(unittest.TestCase):
             self.assertEqual(len(masks), 3)
             for mask, raised in zip(masks, (True, False, False)):
                 np.testing.assert_array_equal(mask, estimate.overlay_visibility(raised=raised))
+
+    def picture(self, path, body=None):
+        body = cv2.imencode('.jpg', np.zeros((60, 80, 3), np.uint8))[1].tobytes() if body is None else body
+        with urlopen(Request(self.url + path, body, {'Content-Type': 'image/jpeg'}), timeout=20) as reply:
+            return json.load(reply)
+
+    def test_click_and_hand_endpoints_answer_and_explain_failures(self):
+        self.serve()
+        with patch('bench.studio_server.pick_box', return_value=([1, 2, 50, 55], 'planar', 2)) as pick:
+            self.assertEqual(self.picture('/api/pick?x=30&y=20&larger=1'),
+                             dict(bbox_xyxy=[1, 2, 50, 55], shape='planar', choices=2))
+            self.assertEqual(pick.call_args.args[1:], ((30., 20.), 1))
+            for query in ('x=30&y=20', 'x=90&y=20&larger=0', 'x=nan&y=1&larger=0', 'x=1&y=1&larger=-1'):
+                with self.subTest(query), self.assertRaises(HTTPError) as caught:
+                    self.picture('/api/pick?' + query)
+                self.assertEqual(caught.exception.code, 400)
+        with patch('bench.studio_server.model_path', side_effect=MappingError('Could not download')), \
+                self.assertRaises(HTTPError) as caught:
+            self.picture('/api/hands?timestamp_s=1')
+        self.assertEqual((caught.exception.code, json.load(caught.exception)), (400, {'error': 'Could not download'}))
 
     def test_placement_endpoint_updates_live_render_and_validates_bounds(self):
         self.serve()

@@ -383,10 +383,8 @@ def _unit(v):
     return v / np.linalg.norm(v)
 
 
-def fit_surface(scene, tracks, frame, box, shape):
-    """box: x0, y0, x1, y1 in working pixels on `frame`."""
-    if not np.isfinite(scene.poses[frame]).all():
-        raise MappingError('The camera position is unknown on the selected frame. Pick another frame.')
+def points_in_view(scene, tracks, frame, box):
+    """3D points inside a box on one frame, and where they appear on it."""
     x0, y0, x1, y1 = map(float, box)
     # Only use points seen around the selected moment. From later in the clip we
     # also know points behind the object, which would pull the surface backward.
@@ -407,7 +405,16 @@ def fit_surface(scene, tracks, frame, box, shape):
     X = np.array([p for i, p in scene.points.items() if i in near]).reshape(-1, 3)
     X = X[(X @ R.T + t)[:, 2] > 0]
     px = cv2.projectPoints(X, cv2.Rodrigues(R)[0], t, scene.K, np.array([scene.k1, 0, 0, 0.]))[0][:, 0]
-    X = X[(px[:, 0] > x0) & (px[:, 0] < x1) & (px[:, 1] > y0) & (px[:, 1] < y1)]
+    inside = (px[:, 0] > x0) & (px[:, 0] < x1) & (px[:, 1] > y0) & (px[:, 1] < y1)
+    return X[inside], px[inside]
+
+
+def fit_surface(scene, tracks, frame, box, shape):
+    """box: x0, y0, x1, y1 in working pixels on `frame`."""
+    if not np.isfinite(scene.poses[frame]).all():
+        raise MappingError('The camera position is unknown on the selected frame. Pick another frame.')
+    x0, y0, x1, y1 = map(float, box)
+    X, _ = points_in_view(scene, tracks, frame, box)
     if len(X) < 8:
         raise MappingError('Too little detail was found inside the box to locate the surface. '
                            'Draw a larger box, or add some print or tape to the object.')
@@ -514,8 +521,9 @@ def _fit_cylinder(X, C, d, down, right, depth, standing=None):
 
     s = np.sin(half)
     # Background seen past the edges can outnumber the label, so start from
-    # several depths and keep the surface that the most points lie on.
-    low, high = np.array([-1, -1, .3, -.5, s * .2]), np.array([1, 1, 3.5, .5, s * 3.5])
+    # several depths and keep the surface that the most points lie on. The box is
+    # upright, so the object cannot lean far sideways.
+    low, high = np.array([-.2, -1, .3, -.5, s * .2]), np.array([.2, 1, 3.5, .5, s * 3.5])
     best = None
     for q in (5, 15, 30, 50, 70):
         start = np.percentile((X - C) @ mid, q) / depth
@@ -929,14 +937,26 @@ class _Writer:
                 raise MappingError('ffmpeg could not write the video')
 
 
-def map_video(source, design_rgba, box, output, *, shape='planar', frame=0, placement=None,
-              out_short_side=1080, work_short_side=540, progress=None):
-    """Write `output` with the design attached. `box` is x0, y0, x1, y1 as shares of the frame."""
+def map_video(source, design_rgba, box, output, *, click=None, snap=False, shape='planar', frame=0,
+              placement=None, out_short_side=1080, work_short_side=540, progress=None):
+    """Write `output` with the design attached.
+
+    Say where with `box` (x0, y0, x1, y1) or `click` (x, y), as shares of the frame.
+    A click finds the object and its edges by itself. `snap` does the same
+    inside a rough box. Both accept shape='auto'.
+    """
     say = progress or (lambda _: None)
-    box = np.asarray(box, float)
-    if box.shape != (4,) or not (0 <= box[0] < box[2] <= 1 and 0 <= box[1] < box[3] <= 1):
-        raise MappingError('The box must be left,top,right,bottom, each between 0 and 1.')
-    if shape not in ('planar', 'cylinder'):
+    if click is not None:
+        click = np.asarray(click, float)
+        if click.shape != (2,) or not ((click >= 0) & (click < 1)).all():
+            raise MappingError('The click must be x,y, each between 0 and 1.')
+        box = None
+    else:
+        box = np.asarray(box, float)
+        if box.shape != (4,) or not (0 <= box[0] < box[2] <= 1 and 0 <= box[1] < box[3] <= 1):
+            raise MappingError('The box must be left,top,right,bottom, each between 0 and 1.')
+    align_it = click is not None or snap
+    if shape not in ('planar', 'cylinder') and not (shape == 'auto' and align_it):
         raise MappingError('Shape must be planar or cylinder.')
     clock = [time.perf_counter()]
     took = {}
@@ -953,7 +973,17 @@ def map_video(source, design_rgba, box, output, *, shape='planar', frame=0, plac
     say('solving camera positions')
     scene = solve_cameras(tracks, frame)
     lap('solve_s')
-    surface = fit_surface(scene, tracks, frame, box * np.tile(tracks.size, 2), shape)
+    if align_it:
+        from bench.pick_object import align
+        picture, mask = _frame(source, frame, tracks.size), None
+        if click is None:
+            x0, y0, x1, y1 = np.rint(box * np.tile(tracks.size, 2)).astype(int)
+            mask = np.zeros(picture.shape[:2], bool)
+            mask[y0:y1, x0:x1] = True
+            click = (box[:2] + box[2:]) / 2
+        surface = align(scene, tracks, frame, picture, click * tracks.size, shape, mask)
+    else:
+        surface = fit_surface(scene, tracks, frame, box * np.tile(tracks.size, 2), shape)
     lock = SurfaceLock(scene, surface, frame)
     held, locked = lock.solve(tracks.gray, scene.poses)
     poses = lock.trusted(scene.poses, locked)
@@ -1002,10 +1032,24 @@ def map_video(source, design_rgba, box, output, *, shape='planar', frame=0, plac
     report = dict(frames=len(poses), fps=round(fps, 3), seconds=round(len(poses) / fps, 2),
                   camera_known=int(known.sum()), design_drawn=int(shown.sum()),
                   keyframes=len(tracks.keys), points=len(scene.points),
-                  surface_points=surface.support, camera_path_ok=bool(scene.steady),
+                  surface_points=surface.support, shape=surface.shape, camera_path_ok=bool(scene.steady),
                   locked=int(locked.sum()),
                   total_s=round(sum(took.values()), 2), **took)
     return report, tracks, scene, surface, poses, held
+
+
+def _frame(source, index, size):
+    """One picture at working size. Reads from the start, as seeking is not exact in every file."""
+    cap, _ = _open(source)
+    try:
+        for _ in range(index):
+            cap.grab()
+        ok, bgr = cap.read()
+    finally:
+        cap.release()
+    if not ok:
+        raise MappingError('Could not read the selected frame.')
+    return cv2.resize(bgr, tuple(int(v) for v in size), interpolation=cv2.INTER_AREA)
 
 
 def _bgra(design):

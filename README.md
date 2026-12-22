@@ -43,9 +43,15 @@ Film a still object while you walk around it, then run:
 .\.venv\Scripts\python.exe scripts\map_video.py --video walk.mp4 --design logo.png --output mapped.mp4
 ```
 
-Draw a box around the area to cover and press Enter. Add `--shape cylinder` for bottles and cans, or `--prompt "neon shield"` instead of `--design`. `--frame`, `--scale`, `--dx`, `--dy` and `--rotate` adjust the placement. The output has no sound. ffmpeg is used when it is on PATH.
+Click the object and press Enter. The design lines up with the clicked side's edges, or wraps around a bottle. To choose the area yourself, draw a box instead. Without the window, use `--click 0.5,0.4` or `--box 0.3,0.2,0.7,0.8`. If a click picks up only a picture printed on the object, click a plainer spot, or pass a rough `--box` with `--snap` to line up with the edges inside it. `--shape` forces `planar` or `cylinder`. Use `--prompt "neon shield"` instead of `--design` to generate a design. `--frame`, `--scale`, `--dx`, `--dy` and `--rotate` adjust the placement. The output has no sound. ffmpeg is used when it is on PATH.
 
-This path (`bench/video_map.py`) solves the camera movement from the whole scene, so the object needs only a little visible detail. It assumes the object and most of the background stay still. It does not yet handle a moving object, cloth that changes shape, or hands passing in front of the design.
+This path (`bench/video_map.py`) solves the camera movement from the whole scene, so the object needs only a little visible detail. It then locks the design to the object's own print in every frame, and finds the place again after the object has been out of view. It assumes the object and most of the background stay still. It does not yet handle a moving object, cloth that changes shape, or hands passing in front of the design.
+
+## Click and hand control in Studio
+
+While choosing a target, click the object instead of drawing a box. Click the same spot again to step out from a printed picture to the whole cover. With the camera running, turn on **Hand control**, pinch thumb and index finger to hold the design and move your hand to slide it. Pinch with both hands to resize and turn it. A closed fist also holds. Let go to leave the design there.
+
+The click and hand models (6 MB and 8 MB, from Google MediaPipe) download on first use to `~/.cache/visualizeit`, or to the folder in `VISUALIZEIT_MODELS`. They run on your computer; camera pictures are not uploaded. Hand control has been tested on photos and a simulated camera, not yet with a physical one.
 
 ## Build the Studio ZIP
 

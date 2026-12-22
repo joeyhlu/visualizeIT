@@ -15,7 +15,11 @@ These are proposed investigations. Keep each change small enough to attribute it
 
 ## Recorded video
 
-`scripts/map_video.py` and `bench/video_map.py` map a recorded walk-around without the live tracker: full-frame optical flow, a COLMAP camera solve, a plane or cylinder fitted inside the selected box, then a rendered design. `run_live_tracker.py --output` is the older path. When changing the surface fit, look at rendered frames as well as scores: a design at the wrong depth can still move smoothly. Fit only points seen near the selected frame, because later views add points behind the object. Tests: `python -m unittest bench.test_video_map`.
+`scripts/map_video.py` and `bench/video_map.py` map a recorded walk-around without the live tracker: full-frame optical flow, a COLMAP camera solve, a plane or cylinder fitted inside the selected box, then a rendered design. `run_live_tracker.py --output` is the older path. When changing the surface fit, look at rendered frames as well as scores: a design at the wrong depth can still move smoothly. Fit only points seen near the selected frame, because later views add points behind the object. Never smooth the camera poses: averaging them drags the design behind a shaking camera. `SurfaceLock` corrects drift against the object's own print instead. Tests: `python -m unittest bench.test_video_map bench.test_pick_object`.
+
+## Click and hand control
+
+`bench/pick_object.py` turns a click into an outline, a flat or round shape and squared-up edges. `bench/hand_control.py` finds hands and turns pinches into placement. Both run MediaPipe models through OpenCV, so neither needs the `mediapipe` package. Studio serves them at `/api/pick` and `/api/hands`. The hand models run in a separate one-core process: running them inside the server took processor time from live tracking and caused `LOST`. Compare live tracking with Hand control on and off after changing it. Tests: `python -m unittest bench.test_hand_control`.
 
 ## What shipped
 
