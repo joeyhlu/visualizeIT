@@ -133,6 +133,8 @@ def main(argv=None):
     p.add_argument('--opacity', type=float, default=1.)
     p.add_argument('--no-shading', dest='shading', action='store_false',
                    help="keep the design's own colours instead of matching the light on the object")
+    p.add_argument('--color-match', type=float, default=1.,
+                   help='how far the colours follow the scene, 0 to 1 (default: 1; use less to protect brand colours)')
     p.add_argument('--size', type=int, default=1080, help='short side of the output in pixels')
     args = p.parse_args(argv)
     try:
@@ -146,7 +148,7 @@ def main(argv=None):
         shape = 'planar' if args.shape == 'auto' and not click and not args.snap else args.shape
         report = map_video(
             args.video, _design(args), box, args.output, click=click, snap=args.snap,
-            shape=shape, frame=args.frame, shading=args.shading, out_short_side=args.size,
+            shape=shape, frame=args.frame, shading=args.shading, color_match=args.color_match, out_short_side=args.size,
             placement=Placement(args.scale, args.dx, args.dy, args.rotate, args.opacity),
             progress=lambda m: print(m, file=sys.stderr))[0]
     except (MappingError, OSError) as e:

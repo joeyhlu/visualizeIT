@@ -4,7 +4,7 @@ import unittest
 import cv2
 import numpy as np
 
-from bench.shading import LUMA, Shading, linear, relight, streak
+from bench.shading import LUMA, Shading, light_colour, linear, relight, richness, streak
 from bench.video_map import Painter, Placement, Scene, Surface, Tracks
 
 W, H, F = 480, 360, 420.
@@ -21,12 +21,13 @@ def art():
     return im
 
 
-def clip(shade, glare=lambda i: 0., shift=lambda i: 0., open_=0.):
+def clip(shade, glare=lambda i: 0., shift=lambda i: 0., open_=0., colour=lambda i: 1., design=None, match=1.):
     """A flat print facing the camera. shade and glare are linear light per frame."""
     print_, poses, pictures = art(), [], []
     for i in range(40):
         x = shift(i)
         im = print_ * np.asarray(shade(i), np.float32)[..., None] + np.asarray(glare(i), np.float32)[..., None]
+        im = (im * colour(i)).astype(np.float32)
         im = cv2.warpAffine(im, np.float32([[1, 0, x], [0, 1, 0]]), (W, H), borderMode=cv2.BORDER_REFLECT)
         kernel = streak(((shift(i + 1) - shift(i - 1)) / 2 * open_, 0))
         if kernel is not None:
@@ -37,8 +38,8 @@ def clip(shade, glare=lambda i: 0., shift=lambda i: 0., open_=0.):
     tracks = Tracks((W, H), 30., [], [], [], pictures)
     surface = Surface('planar', np.zeros(3), np.diag([1., 1, -1]), 0., (2., 2.), 99)
     poses = np.array(poses)
-    painter = Painter(Scene(K, 0., poses, {}), surface, np.full((64, 64, 4), 255, np.uint8), Placement(1.), (1, 1))
-    return Shading(painter, tracks, poses, np.repeat(STILL[None], 40, 0), 0).prepare(), painter
+    painter = Painter(Scene(K, 0., poses, {}), surface, np.full((64, 64, 4), 255, np.uint8) if design is None else design, Placement(1.), (1, 1))
+    return Shading(painter, tracks, poses, np.repeat(STILL[None], 40, 0), 0, match).prepare(), painter
 
 
 X, Y = np.meshgrid(np.arange(W), np.arange(H))
@@ -88,6 +89,40 @@ class TestShading(unittest.TestCase):
             painter.draw(im, lit.poses[i], STILL, *lit.frame(i))
             out.append(linear(im[H // 2, W // 2]) @ LUMA)
         self.assertAlmostEqual(out[1] / out[0], .4, delta=.07)
+
+    def test_design_takes_the_colour_of_the_light(self):
+        flat = lambda i: np.full((H, W), .8)
+        plain = clip(flat)[0].light
+        for light in ([.55, 1, 1.35], [1.3, 1, .8]):         # lamp, open shade; BGR
+            lit = clip(flat, colour=lambda i: np.array(light))[0].light
+            got = lit / plain
+            np.testing.assert_allclose(got / got[1], light, atol=.12)
+        lit = clip(flat, colour=lambda i: np.array([.55, 1, 1.35]), match=0)[0].light
+        np.testing.assert_allclose(lit / lit[1], 1, atol=.01)
+
+    def test_colour_follows_a_change_in_white_balance(self):
+        lit, _ = clip(lambda i: np.full((H, W), .8), colour=lambda i: np.array([1, 1, 1.]) if i < 25 else np.array([.75, 1, 1.2]))
+        a, b = (lit.frame(i)[0][..., :3].mean((0, 1)) for i in (10, 35))
+        got = b / a
+        np.testing.assert_allclose(got / got[1], [.75, 1, 1.2], atol=.08)
+
+    def test_a_coloured_object_is_not_mistaken_for_coloured_light(self):
+        rng = np.random.default_rng(2)
+        red, white = np.tile([.05, .05, .6], (4000, 1)), np.tile([.7, .7, .7], (900, 1))
+        pixels = np.concatenate([red, white]) * rng.uniform(.8, 1.1, (4900, 1))
+        np.testing.assert_allclose(light_colour(pixels, np.ones(4900)), 1, atol=.05)
+
+    def test_neon_design_is_toned_down_but_keeps_its_colour(self):
+        neon = np.full((64, 64, 4), 255, np.uint8)
+        neon[..., 1:3] = 0
+        _, painter = clip(lambda i: np.full((H, W), .8), design=neon)
+        before = Painter(painter.scene, painter.surface, neon, Placement(1.), (1, 1))
+        near = lambda p: p.levels[0][30, 30, :3]
+        rich = lambda p: richness(linear(near(p).astype(np.uint8))[None])[0]
+        self.assertLess(rich(painter), rich(before) - .02)
+        self.assertGreater(rich(painter), .6)
+        same = clip(lambda i: np.full((H, W), .8), design=neon, match=0)[1]
+        np.testing.assert_allclose(near(same), near(before), atol=1)
 
     def test_relight_leaves_clear_pixels_clear(self):
         paint = np.zeros((4, 4, 4), np.float32)

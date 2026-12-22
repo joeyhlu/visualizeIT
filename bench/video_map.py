@@ -614,6 +614,10 @@ class Painter:
         self.rot = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]])
         self.offset = np.array([placement.dx * surface.size[0], placement.dy * surface.size[1]])
 
+    def recolour(self, change):
+        """Pass the design's premultiplied BGRA pictures through `change`."""
+        self.levels = [change(level) for level in self.levels]
+
     def draw(self, bgr, pose, held=None, light=None, move=None):
         """Paint the design onto bgr in place. Returns False when it faces away.
 
@@ -958,7 +962,7 @@ class _Writer:
 
 
 def map_video(source, design_rgba, box, output, *, click=None, snap=False, shape='planar', frame=0,
-              placement=None, shading=True, out_short_side=1080, work_short_side=540, progress=None):
+              placement=None, shading=True, color_match=1., out_short_side=1080, work_short_side=540, progress=None):
     """Write `output` with the design attached.
 
     Say where with `box` (x0, y0, x1, y1) or `click` (x, y), as shares of the frame.
@@ -1041,7 +1045,7 @@ def map_video(source, design_rgba, box, output, *, click=None, snap=False, shape
                                   (size[0] / tracks.size[0], size[1] / tracks.size[1]))
                 if shading:
                     from bench.shading import Shading
-                    lit = Shading(painter, tracks, poses, held, frame).prepare(pool.map)
+                    lit = Shading(painter, tracks, poses, held, frame, color_match).prepare(pool.map)
             waiting.append(pool.submit(paint, i, bgr))
             if len(waiting) > workers:
                 writer.write(waiting.popleft().result())

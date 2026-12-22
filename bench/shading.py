@@ -7,7 +7,9 @@ compared with the clip's typical picture of it. That gives
   - glare: light added on top by a shiny surface,
 
 and the typical picture itself gives the steady fall-off across the surface and
-the brightness and tint of the light. The same comparison between slow and fast
+the brightness of the light. The colour of the light comes from the object, what
+is around it and the rest of the scene, and follows the clip as it changes. The
+design's darkest and richest colours are brought into the scene's range. The same comparison between slow and fast
 frames says how much the camera blurs movement.
 
 All light arithmetic is done on linear values, not on stored pixel values.
@@ -25,6 +27,7 @@ SIDE = 144                              # flattened picture, longest side in pix
 EDGE = .08                              # how far it reaches past the design on each side
 LUMA = np.array([.0722, .7152, .2126], np.float32)      # BGR
 SHUTTERS = np.array([0, .08, .16, .25, .35, .5, .7, .95])
+BOUNCE = .1                             # share of the surroundings' colour that reaches the design
 _TO_LINEAR = (np.arange(256) / 255.).astype(np.float32) ** 2.2
 
 
@@ -40,6 +43,41 @@ def relight(paint, light):
     over = lit > .8
     lit[over] = 1 - .2 * np.exp(-(lit[over] - .8) / .2)
     paint[..., :3] = cv2.pow(lit, 1 / 2.2) * paint[..., 3:]
+
+
+def light_colour(pixels, weight):
+    """Colour of the light on these linear BGR pixels, scaled to a brightness of 1.
+
+    White and grey things show the light's own colour, but a coloured light also
+    colours them. So let bright pixels vote for the colour that most of them agree
+    on, among colours that ordinary lamps and daylight can have.
+    """
+    bins, reach = 61, 1.2
+    ok = (pixels.max(1) < .97) & (pixels.min(1) > .002)
+    if ok.sum() < 50:
+        return np.ones(3)
+    pixels, weight = pixels[ok], weight[ok] * (pixels[ok] @ LUMA) ** 1.5
+    ratio = np.log(pixels[:, [0, 2]] / pixels[:, 1:2])
+    votes, _, _ = np.histogram2d(ratio[:, 0], ratio[:, 1], bins, [[-reach, reach]] * 2, weights=weight)
+    votes = cv2.GaussianBlur(votes / max(votes.sum(), 1e-9), (0, 0), 2.5)
+    blue, red = np.meshgrid(*[np.linspace(-reach, reach, bins)] * 2, indexing='ij')
+    # Lamps run from blue to orange. Green and pink lights are rare.
+    warm, green = (red - blue) / np.sqrt(2), (red + blue) / np.sqrt(2)
+    score = (votes + 2e-4) * np.exp(-.5 * ((warm / .42) ** 2 + (green / .16) ** 2))
+    a, b = np.unravel_index(score.argmax(), score.shape)
+    near = np.exp(-.5 * ((ratio - [blue[a, b], red[a, b]]) ** 2).sum(1) / .1 ** 2) * weight
+    near = near / max(near.sum(), 1e-12)
+    if not np.isfinite(near).all() or near.sum() < .5:
+        return np.ones(3)
+    blue, red = near @ ratio
+    colour = np.array([np.exp(blue), 1., np.exp(red)])
+    return colour / (colour @ LUMA)
+
+
+def richness(pixels):
+    """How colourful each linear BGR pixel is, from 0 for grey to 1."""
+    top = pixels.max(1)
+    return (top - pixels.min(1)) / np.maximum(top, .02) * np.minimum(top / .1, 1)
 
 
 def streak(vector):
@@ -60,7 +98,7 @@ def streak(vector):
 
 
 class Shading:
-    def __init__(self, painter, tracks, poses, held, frame):
+    def __init__(self, painter, tracks, poses, held, frame, match=1.):
         self.scene, self.surface, self.tracks = painter.scene, painter.surface, tracks
         self.poses, self.held = poses, held
         size = np.array([painter.w, painter.h]) * (1 + 2 * EDGE)
@@ -72,7 +110,11 @@ class Shading:
         self.motion = self._motion()
         self._typical(frame)
         self.steady = self._falloff()
+        self.match = float(np.clip(match, 0, 1))
         self.light = self._light()
+        self._fit_design(painter)
+        rich = richness((self.typical / self.light).reshape(-1, 3))
+        self.grey = np.exp(-(rich.reshape(self.base.shape) / .4) ** 2)
         self.shutter = self._shutter()
 
     # -- geometry
@@ -185,8 +227,7 @@ class Shading:
 
     def _light(self):
         """Colour that a white print would have here in a typical frame."""
-        w, h = self.uv.max(0) - self.uv.min(0)
-        near = []
+        near, wide = [], []
         for k in np.linspace(0, len(self.sample) - 1, min(10, len(self.sample))).astype(int):
             i = self.sample[k]
             p, ok = self._where(i, self.uv)
@@ -196,22 +237,54 @@ class Shading:
             pad = .5 * (high - low)
             x0, y0 = np.maximum(low - pad, 0).astype(int)
             x1, y1 = (high + pad).astype(int) + 1
-            near.append(linear(self.tracks.color(i)[y0:y1:3, x0:x1:3]).reshape(-1, 3) / self.sample_gain[k])
+            picture = self.tracks.color(i)
+            near.append(linear(picture[y0:y1:3, x0:x1:3]).reshape(-1, 3) / self.sample_gain[k])
+            wide.append(linear(cv2.resize(picture, None, fx=.125, fy=.125, interpolation=cv2.INTER_AREA)).reshape(-1, 3)
+                        / self.sample_gain[k])
+        self.black, self.rich = np.zeros(3), 1.
         if not near:
             return np.full(3, .8, np.float32)
-        near = np.concatenate(near)
+        near, wide = np.concatenate(near), np.concatenate(wide)
         lum = near @ LUMA
         # A strongly coloured print is bright in one channel only, so its brightness
         # says too little and its brightest channel too much. Settle in between.
         level = np.sqrt(np.percentile(lum, 95) * np.percentile(near.max(1), 95))
         level = np.clip(level, .3, .95)
-        # Take the tint from bright, nearly colourless things and lean halfway to neutral.
-        pale = (near.min(1) > .72 * near.max(1)) & (lum > .35 * level) & (near.max(1) < .97)
-        tint = np.ones(3)
-        if pale.sum() > 100:
-            tint = near[pale].mean(0)
-            tint = np.clip(tint / (tint @ LUMA), .7, 1.4) ** .5
-        return (level * tint / (tint @ LUMA)).astype(np.float32)
+        own = self.typical.reshape(-1, 3)
+        both = np.concatenate([own, near, wide])
+        # The object's own print says most, then what touches it, then the rest of the scene.
+        share = np.concatenate([np.full(len(a), k / len(a)) for a, k in ((own, .45), (near, .35), (wide, .2))])
+        tint = light_colour(both, share)
+        # Coloured things nearby also throw some of their own colour back.
+        around = near.mean(0) + wide.mean(0)
+        around = np.clip(around / (around @ LUMA) / tint, .3, 3)
+        tint = np.clip(tint * around ** BOUNCE, .45, 1.8) ** self.match
+        tint /= tint @ LUMA
+        # Average the darkest things there are. Taking the lowest value of each channel
+        # by itself would turn a scene full of red into a red black.
+        top = both.max(1)
+        dark = both[top <= np.percentile(top, 1)].mean(0) / (level * tint)
+        self.black = np.clip(.5 * dark + .5 * dark @ LUMA, 0, .04) * self.match
+        self.rich = float(np.percentile(richness(near / tint), 97))
+        return (level * tint).astype(np.float32)
+
+    def _fit_design(self, painter):
+        """Bring the design's darkest and richest colours into the range of the scene."""
+        small = painter.levels[-1] if min(painter.levels[-1].shape[:2]) >= 16 else painter.levels[max(0, len(painter.levels) - 4)]
+        solid = small[small[..., 3] > 200]
+        self.fade = 0.
+        if len(solid):
+            own = float(np.percentile(richness(np.clip(solid[:, :3] / solid[:, 3:], 0, 1) ** 2.2), 90))
+            # Go only part of the way, so that the design keeps its character.
+            self.fade = self.match * float(np.clip(.6 * (1 - self.rich / max(own, .05)), 0, .35))
+        painter.recolour(self._into_scene)
+
+    def _into_scene(self, paint):
+        alpha = np.maximum(paint[..., 3:], 1e-3)
+        lin = cv2.pow(np.clip(paint[..., :3] / alpha, 0, 1), 2.2)
+        lin += self.fade * ((lin @ LUMA)[..., None] - lin)
+        lin = lin * (1 - self.black) + self.black
+        return np.dstack([cv2.pow(lin.astype(np.float32), 1 / 2.2) * paint[..., 3:], paint[..., 3]]).astype(np.float32)
 
     def _shutter(self):
         """Share of the time between frames that the shutter stays open."""
@@ -251,6 +324,7 @@ class Shading:
             return None
         blur = lambda a: cv2.GaussianBlur(a, (0, 0), 1.5)
         lum = now @ LUMA
+        cast = self._cast(now, mask)
         # Movement blur also washes out print. Blur the typical picture the same way,
         # or that would be mistaken for glare.
         base, moved = self._blurred(i, lum, mask)
@@ -284,7 +358,19 @@ class Shading:
         # Fade to the overall level where the surface was not visible.
         w = np.clip(n * 2, 0, 1)
         out = np.dstack([w * shade + (1 - w) * overall, glare * w]).astype(np.float32)
-        return cv2.resize(out, None, fx=.25, fy=.25, interpolation=cv2.INTER_AREA), moved
+        return cv2.resize(out, None, fx=.25, fy=.25, interpolation=cv2.INTER_AREA), moved, cast
+
+    def _cast(self, now, mask):
+        """How the light's colour differs from usual, as when the camera shifts its white balance.
+
+        Glare also changes the colour of a coloured print, by washing it out, so
+        rely on the parts of the print that are close to grey.
+        """
+        fair = mask * self.grey * (now.max(-1) < .9)
+        seen = fair.mean()
+        change = np.array([(now[..., c] * fair).sum() + 1e-3 * fair.size for c in range(3)])
+        change /= np.array([(self.typical[..., c] * fair).sum() + 1e-3 * fair.size for c in range(3)])
+        return np.clip(change / (change @ LUMA), .6, 1.6) ** float(np.clip(seen / .15, 0, 1))
 
     def _blurred(self, i, lum, mask):
         """The typical picture with this frame's movement blur, and that movement.
@@ -329,14 +415,14 @@ class Shading:
         for i, here in raw.items():
             if here is None:
                 continue
-            total, weight = np.zeros_like(here[0]), 0.
+            total, cast, weight = np.zeros_like(here[0]), np.zeros(3), 0.
             for step in range(-3, 4):
                 other = raw.get(i + step)
                 if other is not None:
                     k = np.exp(-.5 * (step / 1.4) ** 2)
-                    total, weight = total + k * other[0], weight + k
+                    total, cast, weight = total + k * other[0], cast + k * other[2], weight + k
             shade, glare = cv2.split(total / weight)
-            light = np.dstack([(shade * falloff)[..., None] * self.light, glare]).astype(np.float32)
+            light = np.dstack([(shade * falloff)[..., None] * (self.light * (cast / weight) ** self.match), glare]).astype(np.float32)
             self.lights[i] = light, here[1]
         return self
 
