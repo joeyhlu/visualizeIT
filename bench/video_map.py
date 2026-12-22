@@ -306,9 +306,19 @@ def fit_surface(scene, tracks, frame, box, shape):
     # Only use points seen around the selected moment. From later in the clip we
     # also know points behind the object, which would pull the surface backward.
     R, t = scene.poses[frame][:, :3], scene.poses[frame][:, 3]
+    # Frames filmed from nearly the same direction later on are just as good.
+    centres = -np.einsum('nji,nj->ni', scene.poses[:, :, :3], scene.poses[:, :, 3])
     span = max(1, round(tracks.fps / 3))
-    near = {i for f in range(max(0, frame - span), min(len(tracks.ids), frame + span + 1))
-            for i in tracks.ids[f].tolist()}
+    around = set(range(max(0, frame - span), min(len(tracks.ids), frame + span + 1)))
+    ray = R.T @ [((x0 + x1) / 2 - scene.K[0, 2]) / scene.K[0, 0], ((y0 + y1) / 2 - scene.K[1, 2]) / scene.K[1, 1], 1]
+    seen = np.array([scene.points[i] for f in around for i, p in zip(tracks.ids[f].tolist(), tracks.xy[f])
+                     if i in scene.points and x0 < p[0] < x1 and y0 < p[1] < y1]).reshape(-1, 3)
+    if len(seen):
+        target = centres[frame] + ray * np.percentile((seen @ R.T + t)[:, 2], 30)
+        to = centres - target
+        to /= np.linalg.norm(to, axis=1)[:, None]
+        around |= set(np.flatnonzero(to @ to[frame] > np.cos(np.radians(12))).tolist())
+    near = {i for f in around for i in tracks.ids[f].tolist()}
     X = np.array([p for i, p in scene.points.items() if i in near]).reshape(-1, 3)
     X = X[(X @ R.T + t)[:, 2] > 0]
     px = cv2.projectPoints(X, cv2.Rodrigues(R)[0], t, scene.K, np.array([scene.k1, 0, 0, 0.]))[0][:, 0]
@@ -420,11 +430,12 @@ def _fit_cylinder(X, C, d, down, right, depth, standing=None):
     s = np.sin(half)
     # Background seen past the edges can outnumber the label, so start from
     # several depths and keep the surface that the most points lie on.
+    low, high = np.array([-1, -1, .3, -.5, s * .2]), np.array([1, 1, 3.5, .5, s * 3.5])
     best = None
     for q in (5, 15, 30, 50, 70):
         start = np.percentile((X - C) @ mid, q) / depth
-        fit = least_squares(residual, [0, 0, start * (1 + s), 0, start * s], x_scale=[.1, .1, .1, .02, .02],
-                            bounds=([-1, -1, .3, -.5, s * .2], [1, 1, 3.5, .5, s * 3.5]))
+        guess = np.clip([0, 0, start * (1 + s), 0, start * s], low + 1e-6, high - 1e-6)
+        fit = least_squares(residual, guess, x_scale=[.1, .1, .1, .02, .02], bounds=(low, high))
         axis, o, r = unpack(fit.x)
         off = X - o
         off -= np.outer(off @ axis, axis)
