@@ -22,7 +22,7 @@ import warnings
 import cv2
 import numpy as np
 
-from bench.video_map import surface_points
+from bench.video_map import surface_normals, surface_points
 
 SIDE = 144                              # flattened picture, longest side in pixels
 EDGE = .08                              # how far it reaches past the design on each side
@@ -159,9 +159,8 @@ class Shading:
         """Working-size pixel positions of surface points on frame i, and which can be seen."""
         s, pose = self.surface, self.poses[i]
         R, t = pose[:, :3], pose[:, 3]
-        X = surface_points(s, uv @ self.held[i][:, :2].T + self.held[i][:, 2])
-        normal = s.axes[2][None] if s.shape == 'planar' else (X - s.origin) - np.outer((X - s.origin) @ s.axes[1], s.axes[1])
-        normal = normal / np.linalg.norm(normal, axis=1)[:, None]
+        uv = uv @ self.held[i][:, :2].T + self.held[i][:, 2]
+        X, normal = surface_points(s, uv), surface_normals(s, uv)
         to = -R.T @ t - X
         facing = (to * normal).sum(1) / np.linalg.norm(to, axis=1)
         q = X @ R.T + t

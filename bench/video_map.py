@@ -378,7 +378,8 @@ class Surface:
     """Local frame: u runs right and v runs down on the surface, n points outward.
 
     For a cylinder, origin lies on the axis, v follows the axis and n points to
-    the middle of the selected side.
+    the middle of the selected side. A free surface is a plane with a relief: a
+    square grid of heights along n that covers -reach to reach in u and v.
     """
     shape: str
     origin: np.ndarray
@@ -386,6 +387,31 @@ class Surface:
     radius: float
     size: tuple[float, float]           # selected width (arc length on cylinders) and height
     support: int
+    relief: np.ndarray | None = None
+    reach: float = 0.
+
+    @property
+    def middle(self):
+        return self.origin + self.radius * self.axes[2]     # the radius is 0 unless it is a cylinder
+
+    def height(self, u, v):
+        """Relief at surface coordinates, flat beyond its edge."""
+        n = len(self.relief)
+        x, y = (((np.asarray(a) / self.reach + 1) / 2 * (n - 1)).astype(np.float32) for a in (u, v))
+        if x.ndim == 1:                 # OpenCV limits how long one row can be
+            pad = -len(x) % 256
+            x, y = (np.pad(a, (0, pad)).reshape(-1, 256) for a in (x, y))
+            return self._read(x, y).ravel()[:x.size - pad]
+        return self._read(x, y)
+
+    def _read(self, x, y):
+        return cv2.remap(self.relief, x, y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+    def slope(self, u, v):
+        """Change of the relief along u and v."""
+        e = np.float32(self.reach / (len(self.relief) - 1) * 2)
+        return ((self.height(u + e, v) - self.height(u - e, v)) / (2 * e),
+                (self.height(u, v + e) - self.height(u, v - e)) / (2 * e))
 
 
 def _rays(scene, f, xy):
@@ -482,7 +508,7 @@ def _standing_axis(scene, centre, down, right, view, depth):
     A label seen from one side says little about how far a bottle tilts toward
     the camera. The table or shelf around it says it well.
     """
-    X = np.array(list(scene.points.values()))
+    X = np.array(list(scene.points.values())).reshape(-1, 3)
     X = X[np.linalg.norm(X - centre, axis=1) < .8 * depth]
     if len(X) < 60:
         return None
@@ -511,8 +537,12 @@ def _standing_axis(scene, centre, down, right, view, depth):
     return m if m @ down > 0 else -m
 
 
-def _fit_cylinder(X, C, d, down, right, depth, standing=None):
-    """The box sides give the outline and the 3D points give depth and tilt."""
+def _fit_cylinder(X, C, d, down, right, depth, standing=None, front_at=None):
+    """The box sides give the outline and the 3D points give depth and tilt.
+
+    front_at is the measured distance to the near side, when there is one. A small
+    cylinder close by has the same outline as a large one far away.
+    """
     half = np.arccos(np.clip(d[1] @ d[2], -1, 1)) / 2
     mid = _unit(d[1] + d[2])
     a0 = down if standing is None else standing
@@ -534,7 +564,11 @@ def _fit_cylinder(X, C, d, down, right, depth, standing=None):
             m = np.cross(axis, ray)
             side.append(abs((o - C) @ m) / np.linalg.norm(m) - r)
         loss = np.tanh(dist / (.02 * depth))
-        return np.concatenate([loss / np.sqrt(len(X)) * 3, np.array(side) / (.01 * depth), p[:2] * trust])
+        pull = []
+        if front_at:
+            front = (o - C) @ mid - r / np.sqrt(max(.05, 1 - (axis @ mid) ** 2))
+            pull = [(front / front_at - 1) / .05]
+        return np.concatenate([loss / np.sqrt(len(X)) * 3, np.array(side) / (.01 * depth), p[:2] * trust, pull])
 
     s = np.sin(half)
     # Background seen past the edges can outnumber the label, so start from
@@ -542,8 +576,8 @@ def _fit_cylinder(X, C, d, down, right, depth, standing=None):
     # upright, so the object cannot lean far sideways.
     low, high = np.array([-.2, -1, .3, -.5, s * .2]), np.array([.2, 1, 3.5, .5, s * 3.5])
     best = None
-    for q in (5, 15, 30, 50, 70):
-        start = np.percentile((X - C) @ mid, q) / depth
+    starts = np.percentile((X - C) @ mid, (5, 15, 30, 50, 70)) / depth
+    for start in np.r_[starts, front_at / depth] if front_at else starts:
         guess = np.clip([0, 0, start * (1 + s), 0, start * s], low + 1e-6, high - 1e-6)
         fit = least_squares(residual, guess, x_scale=[.1, .1, .1, .02, .02], bounds=(low, high))
         axis, o, r = unpack(fit.x)
@@ -602,8 +636,76 @@ def surface_points(surface, uv):
     u, v, n = surface.axes
     if surface.shape == 'planar':
         return surface.origin + uv[:, :1] * u + uv[:, 1:] * v
+    if surface.shape == 'free':
+        return surface.origin + uv[:, :1] * u + uv[:, 1:] * v + surface.height(uv[:, 0], uv[:, 1])[:, None] * n
     a = uv[:, :1] / surface.radius
     return surface.origin + surface.radius * (np.sin(a) * u + np.cos(a) * n) + uv[:, 1:] * v
+
+
+def surface_normals(surface, uv):
+    """Outward unit direction at surface coordinates."""
+    uv = np.asarray(uv, float)
+    u, v, n = surface.axes
+    if surface.shape == 'planar':
+        return np.repeat(n[None], len(uv), 0)
+    if surface.shape == 'free':
+        du, dv = surface.slope(uv[:, 0], uv[:, 1])
+        out = n - du[:, None] * u - dv[:, None] * v
+        return out / np.linalg.norm(out, axis=1)[:, None]
+    a = uv[:, :1] / surface.radius
+    return np.sin(a) * u + np.cos(a) * n
+
+
+def _trace(s, c, rx, ry, rz):
+    """Where rays from c meet the surface, all in the surface's own frame.
+
+    Returns u, v, which rays hit, and how solid to draw each one (None for all).
+    """
+    c0, c1, c2 = map(float, c)
+    if s.shape == 'cylinder':
+        A = rx * rx + rz * rz
+        B = rx * c0 + rz * c2
+        D = B * B - A * (c0 * c0 + c2 * c2 - s.radius ** 2)
+        root = np.sqrt(np.maximum(D, 0))
+        m = (-B - root) / A
+        # Fade the last few pixels at the rim to avoid a hard flickering edge.
+        return (np.arctan2(c0 + m * rx, c2 + m * rz) * np.float32(s.radius), c1 + m * ry, (D > 0) & (m > 0),
+                np.clip(root / (np.sqrt(A) * s.radius) / .12, 0, 1))
+    m = -c2 / rz
+    if s.shape == 'planar':
+        return c0 + m * rx, c1 + m * ry, m > 0, None
+    # Walk along each ray through the box around the relief, and stop at the first
+    # crossing: that is the side nearest the camera, even at a grazing angle.
+    near, far = np.zeros(rx.shape, np.float32), np.full(rx.shape, 1e9, np.float32)
+    edge = 1.1 * s.reach
+    for r, start, low, high in ((rx, c0, -edge, edge), (ry, c1, -edge, edge),
+                                (rz, c2, float(s.relief.min()) - .01 * s.reach, float(s.relief.max()) + .01 * s.reach)):
+        r = np.where(np.abs(r) < 1e-9, np.float32(1e-9), r)
+        a, b = (low - start) / r, (high - start) / r
+        near, far = np.maximum(near, np.minimum(a, b)), np.minimum(far, np.maximum(a, b))
+    hit = far > near
+    far = np.where(hit, far, near)
+    above = lambda m: (c2 + m * rz - s.height(c0 + m * rx, c1 + m * ry)).astype(np.float32)
+    steps = 40
+    before = np.where(hit, above(near), -1)
+    low, high = near.copy(), near.copy()
+    open_ = before > 0
+    found = np.zeros_like(hit)
+    for k in range(1, steps + 1):
+        m = near + (far - near) * (k / steps)
+        now = above(m)
+        crossed = open_ & ~found & (now <= 0)
+        low, high = np.where(crossed, near + (far - near) * ((k - 1) / steps), low), np.where(crossed, m, high)
+        found |= crossed
+    for _ in range(7):
+        m = (low + high) / 2
+        up = above(m) > 0
+        low, high = np.where(up, m, low), np.where(up, high, m)
+    m = (low + high) / 2
+    u, v = c0 + m * rx, c1 + m * ry
+    du, dv = s.slope(u, v)
+    facing = (du * rx + dv * ry - rz) / np.sqrt((1 + du * du + dv * dv) * (rx * rx + ry * ry + rz * rz))
+    return u, v, found, np.clip((facing - .05) / .15, 0, 1).astype(np.float32)
 
 
 class Painter:
@@ -646,11 +748,7 @@ class Painter:
         if held is not None:
             grid = grid @ held[:, :2].T + held[:, 2]
         X = surface_points(s, grid)
-        if s.shape == 'planar':
-            normals = np.repeat(s.axes[2:], len(X), 0)
-        else:
-            q = X - s.origin
-            normals = q - np.outer(q @ s.axes[1], s.axes[1])
+        normals = surface_normals(s, grid)
         X = X[((C - X) * normals).sum(1) > 0]
         z = X @ R[2] + t[2]
         if len(X) < 3 or z.min() <= 1e-6:
@@ -677,24 +775,20 @@ class Painter:
         c = s.axes @ (C - s.origin)
         fine = cv2.resize(ray.astype(np.float32), None, fx=16, fy=16, interpolation=cv2.INTER_LINEAR)
         rx, ry, rz = cv2.split(fine[16:16 + rows, 16:16 + cols])
-        c0, c1, c2 = map(float, c)
-        facing = None
         with np.errstate(divide='ignore', invalid='ignore'):
-            if s.shape == 'planar':
-                m = -c2 / rz
-                valid = m > 0
-                u, v = c0 + m * rx, c1 + m * ry
+            if s.shape == 'free':
+                # Many small steps, on a surface that bends gently: a quarter of the size will do.
+                small = max(2, cols // 4), max(2, rows // 4)
+                low = [cv2.resize(a, small, interpolation=cv2.INTER_AREA) for a in (rx, ry, rz)]
+                u, v, hit, facing = (np.asarray(a, np.float32) for a in _trace(s, c, *low))
+                # Spread the hits a little, so that misses do not leak into the edge.
+                wide = np.maximum(cv2.blur(hit, (3, 3)), 1e-6)
+                u, v = (np.where(hit > 0, a, cv2.blur(a * hit, (3, 3)) / wide) for a in (u, v))
+                u, v, hit, facing = (cv2.resize(a, (cols, rows), interpolation=cv2.INTER_LINEAR)
+                                     for a in (u, v, hit, facing * hit))
+                valid = hit > .3
             else:
-                A = rx * rx + rz * rz
-                B = rx * c0 + rz * c2
-                D = B * B - A * (c0 * c0 + c2 * c2 - s.radius ** 2)
-                root = np.sqrt(np.maximum(D, 0))
-                m = (-B - root) / A
-                valid = (D > 0) & (m > 0)
-                u = np.arctan2(c0 + m * rx, c2 + m * rz) * np.float32(s.radius)
-                v = c1 + m * ry
-                # Fade the last few pixels at the rim to avoid a hard flickering edge.
-                facing = np.clip(root / (np.sqrt(A) * s.radius) / .12, 0, 1)
+                u, v, valid, facing = _trace(s, c, rx, ry, rz)
         if held is not None:
             (h00, h01, h02), (h10, h11, h12) = cv2.invertAffineTransform(held).tolist()
             u, v = u * h00 + v * h01 + h02, u * h10 + v * h11 + h12
@@ -814,11 +908,7 @@ class SurfaceLock:
         u, v = np.meshgrid(np.arange(self.wh[0]), np.arange(self.wh[1]))
         uv = np.stack([u.ravel(), v.ravel()], 1).astype(float)
         self.points = surface_points(surface, self.to_surface(uv))
-        n = surface.axes[2]
-        self.normals = (np.repeat(n[None], len(uv), 0) if surface.shape == 'planar' else
-                        (self.points - surface.origin) - np.outer((self.points - surface.origin) @ surface.axes[1],
-                                                                  surface.axes[1]))
-        self.normals /= np.linalg.norm(self.normals, axis=1)[:, None]
+        self.normals = surface_normals(surface, self.to_surface(uv))
         self.frame = frame
 
     def to_surface(self, px):
@@ -881,7 +971,7 @@ class SurfaceLock:
         still = np.array([[1, 0, 0], [0, 1, 0.]])
         found = [None] * len(poses)
         s = self.surface
-        middle = s.origin + (s.radius * s.axes[2] if s.shape == 'cylinder' else 0)
+        middle = s.middle
         centre = -np.einsum('nji,nj->ni', poses[:, :, :3], poses[:, :, 3])
         to = centre - middle
         away = np.linalg.norm(to, axis=1)
@@ -889,12 +979,14 @@ class SurfaceLock:
         flat, mask = self.flatten(grays(self.frame), poses[self.frame])
         refs = [dict(flat=flat, points=self._features(flat, mask), M=still, to=to[self.frame], away=away[self.frame])]
         found[self.frame] = still
+        seen = np.zeros(len(poses), bool)
         for order in (range(self.frame + 1, len(poses)), range(self.frame - 1, -1, -1)):
             last = still
             order = [i for i in order if np.isfinite(poses[i]).all() and to[i] @ s.axes[2] >= .25]
             for i, (flat, mask) in zip(order, _ahead(lambda i: self.flatten(grays(i), poses[i]), order)):
                 near = sorted(refs, key=lambda r: -(r['to'] @ to[i]) + .1 * abs(np.log(r['away'] / away[i])))
                 M = None
+                seen[i] = (mask > 0).mean() > .4
                 for ref in near[:2]:
                     inv = cv2.invertAffineTransform(ref['M'])
                     M = self._match(ref, flat, mask, _chain(last, inv))
@@ -906,18 +998,31 @@ class SurfaceLock:
                 if (near[0]['to'] @ to[i] < np.cos(np.radians(18)) or
                         abs(np.log(near[0]['away'] / away[i])) > .5) and len(refs) < 24:
                     refs.append(dict(flat=flat, points=self._features(flat, mask), M=found[i], to=to[i], away=away[i]))
+        # On plain or shiny things the few matches are mostly reflections, which move
+        # by themselves. The camera path alone is closer to the truth there.
+        # Judge by the stretch around the selected frame, before the object is ever lost.
+        lost = np.flatnonzero(~np.isfinite(poses).all((1, 2)))
+        first = max(lost[lost < self.frame], default=-1) + 1
+        last = min(lost[lost > self.frame], default=len(poses))
+        has = np.array([m is not None for m in found])[first:last]
+        self.sure = has.sum() >= .35 * max(1, (seen[first:last] | has).sum())
+        if not self.sure:
+            found = [still if i == self.frame else None for i in range(len(poses))]
         return self._fill(found)
 
     def trusted(self, poses, locked):
         """Forget footage after a gap when the object seen there never matches.
 
         The room can look alike from two places. Hiding the design is better
-        than putting it back in the wrong spot.
+        than putting it back in the wrong spot. This says nothing about an object
+        that hardly matched before the gap either.
         """
+        if not self.sure:
+            return poses
         poses = poses.copy()
         s = self.surface
         known = np.isfinite(poses).all((1, 2))
-        middle = s.origin + (s.radius * s.axes[2] if s.shape == 'cylinder' else 0)
+        middle = s.middle
         edges = np.flatnonzero(np.diff(np.r_[0, known.astype(int), 0]))
         for a, b in edges.reshape(-1, 2):
             if a <= self.frame < b:
@@ -1092,7 +1197,7 @@ def map_video(source, design_rgba, box, output, *, click=None, snap=False, shape
                   camera_known=int(known.sum()), design_drawn=int(shown.sum()),
                   keyframes=len(tracks.keys), points=len(scene.points),
                   surface_points=surface.support, shape=surface.shape, camera_path_ok=bool(scene.steady),
-                  locked=int(locked.sum()),
+                  locked=int(locked.sum()), held=round(float(locked[shown].mean()), 2) if shown.any() else 0.,
                   total_s=round(sum(took.values()), 2), **took)
     return report, tracks, scene, surface, poses, held
 

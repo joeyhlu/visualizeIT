@@ -17,7 +17,7 @@ FILES = (
         'fast_tracker', 'gpu_model_overlay', 'gpu_overlay', 'hand_control', 'hd_experiment', 'instant_target',
         'live_pipeline', 'mapping_candidates', 'model', 'motion_model', 'obj_model',
         'occlusion_mask', 'performance_experiment', 'pick_object', 'ply_model', 'recorded_cache',
-        'recorded_tracking', 'relocalizer', 'remote_zip', 'renderer', 'scan_mapping', 'shading', 'storage',
+        'object_shape', 'recorded_tracking', 'relocalizer', 'remote_zip', 'renderer', 'scan_mapping', 'shading', 'storage',
         'studio_server', 'test_gpu_overlay', 'test_instant_target', 'test_recorded_cache',
         'test_studio_server', 'tracker', 'video_experiment', 'video_map', 'vision', 'ycb_assets',
     )),
