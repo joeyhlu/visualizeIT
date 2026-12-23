@@ -13,7 +13,8 @@ rear camera, then hold Analyze to request the center object's outline, or tap
 an object directly. The camera stays live. A fresh observed outline exposes
 **Use object**; pressing it puts the current design on.
 The glow indicates the press, not successful tracking. Nothing glows at rest:
-buttons light up while pressed and fade when released (`--glow` in `phone.css`).
+buttons light up while pressed and fade when released (`--glow` in `phone.css`). Box sizes, corners and spacing are set at the top of
+that file; controls that look smaller keep a 44 px touch area.
 
 The six interface states share neutral dark glass, white primary buttons,
 system typography and safe-area spacing:

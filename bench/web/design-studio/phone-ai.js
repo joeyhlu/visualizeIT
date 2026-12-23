@@ -6,7 +6,7 @@
   const camera=root.PhoneCamera,key=camera?.serverKey?.();
   if(!key)return;
   const $=id=>document.getElementById(id),form=$('phone-prompt-form'),submit=$('generate-artwork'),label=submit.querySelector('span');
-  const KINDS=[['sticker','Sticker or shirt'],['label','Bottle label'],['cover','Book or box'],['pattern','Pattern']];
+  const KINDS=[['sticker','Shirt'],['sticker','Sticker'],['label','Bottle'],['cover','Book'],['pattern','Pattern']];
   const POLL_MS=1500,GIVE_UP_MS=6*60*1000;
   let on=false,drawing=false,kind=KINDS[0],count=2,chosen=null;
 
@@ -23,18 +23,18 @@
   function make(tag,className,text,parent){const el=document.createElement(tag);if(className)el.className=className;if(text)el.textContent=text;if(tag==='button')el.type='button';parent?.append(el);return el;}
 
   // ---------------------------------------------------------------- the extra controls
-  const modes=make('div','ai-modes'),extra=make('div','ai-extra');
+  const modes=make('div','ai-modes ai-choice'),extra=make('div','ai-extra');
   modes.setAttribute('role','group');modes.setAttribute('aria-label','How to draw it');
   const aiButton=make('button','','AI drawing',modes),patternButton=make('button','','Built-in patterns',modes);
-  function row(title,items,pick){
-    const heading=make('h3','ai-title',title,extra),box=make('div','ai-row','',extra);
+  function row(title,items,pick,parent=extra){
+    const heading=make('h3','ai-title',title,parent),box=make('div','ai-choice','',parent);
     heading.id=`ai-${title.toLowerCase().replace(/\W+/g,'-')}`;box.setAttribute('role','group');box.setAttribute('aria-labelledby',heading.id);
     items.forEach((text,i)=>{make('button','',text,box).onclick=()=>{pick(i);paint(i);};});
     const paint=selected=>[...box.children].forEach((b,i)=>b.setAttribute('aria-pressed',String(i===selected)));
     return paint;
   }
   row('What is it for?',KINDS.map(k=>k[1]),i=>{kind=KINDS[i];})(0);
-  row('How many to choose from?',['1','2','3','4'],i=>{count=i+1;})(1);
+  row('Options',['1','2','3','4'],i=>{count=i+1;},make('div','ai-inline','',extra))(1);
   const results=make('div','ai-results'),resultsTitle=make('h3','ai-title','',results),options=make('div','ai-options','',results);
   const change=make('div','ai-change ai-hidden','',results),changeText=make('input','','',change),changeButton=make('button','','Redraw',change);
   changeText.maxLength=500;changeText.placeholder='Change it: make it navy';changeText.setAttribute('aria-label','What to change in the chosen design');
@@ -47,7 +47,7 @@
   function setMode(ai){
     on=ai;aiButton.setAttribute('aria-pressed',String(ai));patternButton.setAttribute('aria-pressed',String(!ai));
     extra.classList.toggle('ai-hidden',!ai);results.classList.toggle('ai-hidden',!ai||!options.children.length);
-    $('generate-capability').textContent=ai?'About 5 cents each. Sends your words to OpenAI, and the design when you change it. Never camera pictures.':plain.capability;
+    $('generate-capability').textContent=ai?'About 5 cents per option. OpenAI gets your words and any design you change, never camera pictures.':plain.capability;
     for(const id of ['ideas-title','prompt-ideas'])$(id).classList.toggle('ai-hidden',ai);
     $('phone-prompt').placeholder=ai?'Coffee label with a sleepy owl, saying "Night Owl"':plain.placeholder;
     say('');sync();
