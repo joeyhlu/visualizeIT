@@ -4,6 +4,7 @@ import hashlib
 import http.client
 import ipaddress
 import json
+import re
 from pathlib import Path
 import ssl
 import socket
@@ -13,6 +14,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
+from scripts import run_phone
 from tools import phone_runtime as runtime
 from tools import serve_design_studio as web
 
@@ -50,8 +52,13 @@ class PhoneStaticTests(unittest.TestCase):
         status, headers, body = self.get(server, '/camera')
         self.assertEqual(status, 200)
         self.assertIn(b'id="start"', body)
-        self.assertIn(b'/phone-tracker.js', body)
-        self.assertEqual(self.get(server, '/phone-tracker.js')[0], 200)
+        scripts = re.findall(rb'(?:src|href)="([^"#]+)"', body)
+        self.assertIn(b'phone-overlay.js', scripts)
+        for name in {*scripts, b'phone-segment-worker.js', b'phone-track-worker.js', b'phone-tracker.js'} - {b'./'}:
+            self.assertFalse(name.startswith(b'/'), 'paths stay relative so that the page can be hosted under a folder')
+            self.assertEqual(self.get(server, '/' + name.decode())[0], 200, name)
+        self.assertNotIn("'unsafe-eval'", headers['Content-Security-Policy'])
+        self.assertIn("'unsafe-eval'", self.get(server, '/phone-track-worker.js')[1]['Content-Security-Policy'])
         self.assertIn("worker-src 'self'", headers['Content-Security-Policy'])
         self.assertIn("'wasm-unsafe-eval'", headers['Content-Security-Policy'])
         self.assertEqual(headers['Permissions-Policy'], 'camera=(self), microphone=(), geolocation=()')
@@ -63,7 +70,7 @@ class PhoneStaticTests(unittest.TestCase):
         with patch.object(runtime, 'RUNTIME', self.root / 'absent'):
             server = self.server()
         self.assertEqual(self.get(server, '/camera')[0], 200)
-        status, _, body = self.get(server, '/phone-runtime/manifest.json')
+        status, _, body = self.get(server, '/phone-runtime/opencv.js')
         self.assertEqual(status, 503)
         self.assertEqual(json.loads(body)['error']['code'], 'phone_runtime_unavailable')
 
@@ -74,30 +81,48 @@ class PhoneStaticTests(unittest.TestCase):
         self.assertIn('manifest+json', headers['Content-Type'])
         self.assertEqual(headers['Cache-Control'], 'no-store')
         manifest = json.loads(body)
-        self.assertEqual(manifest['start_url'], '/camera')
+        self.assertEqual(manifest['start_url'], 'camera')
         self.assertEqual(manifest['display'], 'standalone')
         self.assertTrue(manifest['icons'])
         for icon in manifest['icons']:
-            self.assertTrue(icon['src'].startswith('/phone-icon'))
-            self.assertEqual(self.get(server, icon['src'])[0], 200)
+            self.assertTrue(icon['src'].startswith('phone-icon'))
+            self.assertEqual(self.get(server, '/' + icon['src'])[0], 200)
         for path in ['/phone-icons/', '/phone-icon-private.svg', '/service-worker.js']:
             self.assertEqual(self.get(server, path)[0], 404)
 
-    def test_manifest_mismatch_fails_closed(self):
-        folder = self.root / 'bad-runtime'
-        folder.mkdir()
-        (folder / 'manifest.json').write_text('{}')
-        with patch.object(runtime, 'RUNTIME', folder):
-            self.assertIsNone(runtime.PhoneRuntime().manifest)
+    def test_changed_runtime_file_is_refused(self):
+        data = b'known module'
+        with patch.object(runtime, 'RUNTIME', self.root / 'runtime'), \
+                patch.object(runtime, 'ASSETS', {'a.js': (len(data), hashlib.sha256(data).hexdigest())}):
+            self.assertFalse(runtime.PhoneRuntime().ready)
+            with self.assertRaises(ValueError):
+                runtime._store('a.js', b'changed text')
+            runtime._store('a.js', data)
+            served = runtime.PhoneRuntime()
+            self.assertEqual(served.get('/phone-runtime/a.js'), (data, 'text/javascript'))
+            (runtime.RUNTIME / 'a.js').write_bytes(b'changed text')
+            with self.assertRaises(runtime.StudioError):
+                served.get('/phone-runtime/a.js')
+            self.assertFalse(runtime.PhoneRuntime().ready)
 
-    def test_pinned_asset_hash_and_size_verified_on_read(self):
-        path = self.root / 'asset.js'
-        path.write_bytes(b'known module')
-        item = {'bytes': 12, 'sha256': hashlib.sha256(b'known module').hexdigest()}
-        self.assertEqual(runtime.PhoneRuntime._read(path, item), b'known module')
-        path.write_bytes(b'changed text')
-        with self.assertRaises(ValueError):
-            runtime.PhoneRuntime._read(path, item)
+    def test_phone_launcher_serves_only_the_camera_page(self):
+        try:
+            files = run_phone.certificate('127.0.0.1')
+        except ImportError:
+            self.skipTest('The cryptography package is not installed')
+        server = run_phone.create_server('127.0.0.1', 0, tls=files)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close(), thread.join(5)))
+        context = ssl.create_default_context(cafile=str(files[0]))
+        status, _, body = self.get(server, '/', context=context)
+        self.assertEqual(status, 200)
+        self.assertIn(b'phone-only', body)
+        self.assertNotIn(server.token.encode(), body)
+        self.assertEqual(self.get(server, '/camera', {'Sec-Fetch-Site': 'cross-site'}, context)[0], 200)
+        self.assertEqual(self.get(server, '/', {'Host': 'example.com'}, context)[0], 403)
+        for path in ('/api/studio/status', '/studio.js', '/index.html', '/../README.md'):
+            self.assertEqual(self.get(server, path, context=context)[0], 404, path)
 
     def test_tls_requires_both_files(self):
         with self.assertRaisesRegex(ValueError, 'both'):
