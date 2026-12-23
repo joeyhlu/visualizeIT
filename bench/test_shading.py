@@ -135,6 +135,14 @@ class TestShading(unittest.TestCase):
         relight(paint, np.ones((4, 4, 4), np.float32))
         self.assertFalse(paint.any())
 
+    def test_relight_keeps_soft_edges_free_of_holes(self):
+        # Resizing leaves clear pixels with an alpha a hair below zero.
+        paint = np.zeros((4, 60, 4), np.float32)
+        paint[..., 3] = np.linspace(-1e-4, 200, 60)
+        paint[..., :3] = np.maximum(paint[..., 3:], 1e-5)
+        relight(paint, np.dstack([np.ones((4, 60, 3)), np.zeros((4, 60))]).astype(np.float32))
+        self.assertTrue(np.isfinite(paint).all())
+
     def test_shortcut_without_glare_gives_the_same_picture(self):
         rng = np.random.default_rng(3)
         paint = rng.uniform(0, 1, (40, 40, 4)).astype(np.float32)

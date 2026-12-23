@@ -18,8 +18,8 @@ import cv2
 import numpy as np
 
 from bench.object_shape import finer, heights, measure_depth
-from bench.video_map import (MappingError, Surface, _fit_cylinder, _rays, _standing_axis, _trace, _unit, points_in_view,
-                             surface_normals, surface_points)
+from bench.video_map import (MappingError, Surface, _fit_cylinder, _rays, _standing_axis, _trace, _unit, ROOM,
+                             points_in_view, surface_normals, surface_points)
 
 MODELS = {
     'touch.tflite': (
@@ -30,6 +30,8 @@ MODELS = {
         'fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1'),
 }
 SIDE = 420                              # pixels across the straight-on view
+ELSEWHERE = ('The clicked spot is too plain or shiny to measure. Click a part with print or clear edges, '
+             'or pick a frame that shows it from another side.')
 TOO_PLAIN = ('Too little detail was found on the object to place a design. '
              'Add some print or tape to it, or click a busier side.')
 
@@ -91,6 +93,24 @@ def _body(mask, click):
     width = np.where(mask.any(1), last - first + 1, 0)
     y = int(np.clip(click[1], 0, H - 1))
     ref = np.median(width[max(0, y - 5):y + 6])
+    # A handle at the tapped height makes one side stick out. The other side stays straight
+    # above and below it, and there the body shows its own width.
+    for side in (1, -1):
+        edge = first if side == 1 else last
+        same = (width > 0) & (np.abs(edge - np.median(edge[max(0, y - 5):y + 6])) < .06 * ref)
+        gaps = np.flatnonzero(~same)
+        rows = slice(gaps[gaps < y].max(initial=-1) + 1, gaps[gaps > y].min(initial=H))
+        if rows.stop <= rows.start:
+            continue
+        own = np.percentile(width[rows], 10)
+        if .45 * ref < own < .88 * ref:
+            wide = np.zeros(H, bool)
+            wide[rows] = width[rows] > own
+            width = np.where(wide, own, width)
+            first, last = (first, np.where(wide, first + own - 1, last)) if side == 1 else (
+                np.where(wide, last - own + 1, first), last)
+            ref = own
+            break
     good = np.abs(width - ref) < .1 * ref
     top = bottom = y
     while top > 0 and good[top - 1]:
@@ -286,8 +306,8 @@ def _square_up(gray, mask, on, off, click):
     return turn, M, (l[i], t[i], r[i], b[i])
 
 
-def align(scene, tracks, frame, bgr, click, shape='auto', mask=None, side=None):
-    """Place a design-ready surface on the clicked object.
+def align(scene, tracks, frame, bgr, click, shape='auto', mask=None):
+    """Place a design-ready surface on the clicked object, and note where the object ends.
 
     bgr and click use working pixels. Returns the surface; its size is the
     visible size of the clicked side, and its axes follow the side's edges.
@@ -295,18 +315,94 @@ def align(scene, tracks, frame, bgr, click, shape='auto', mask=None, side=None):
     if not np.isfinite(scene.poses[frame]).all():
         raise MappingError('The camera position is unknown on the selected frame. Pick another frame.')
     click = np.asarray(click, float)
-    inner = side is not None                # called from here, to try one shape
     if mask is None:
         mask = object_mask(bgr, click) if shape == 'cylinder' else _whole_side(scene, tracks, frame, bgr, click)
-    if side is None:
-        side = _measure(scene, tracks, frame, mask, click)
-        if side.step and _boxiness(mask) > .05:
-            mask, side = _connected(scene, frame, mask, side, click)
+    side = whole = _measure(scene, tracks, frame, mask, click)
+    if side.step and _boxiness(mask) > .05:
+        mask, side = _connected(scene, frame, mask, side, click)
+    surface = _shape(scene, tracks, frame, bgr, click, shape, mask, side)
+    if surface.shape == 'planar':
+        surface = _settle(scene, tracks, frame, surface, mask)
+    surface = replace(surface, room=_room(scene, frame, mask, whole, surface, click))
+    if surface.shape == 'planar':
+        tapped = _at_tap(scene, frame, surface, mask, click)
+        if tapped is not surface:
+            surface = replace(tapped, room=_room(scene, frame, mask, whole, tapped, click))
+    return surface
+
+
+def _at_tap(scene, frame, surface, mask, click):
+    """Centre a flat side on the tap when it is only a small part of the outline.
+
+    Then the outline holds more than the tapped thing, such as both shoes of a pair
+    or a whole open laptop, and its middle says nothing about where the design belongs.
+    """
+    q = corners(scene, frame, surface)
+    area = cv2.fillConvexPoly(np.zeros(mask.shape, np.uint8), np.rint(q).astype(np.int32), 1) > 0
+    if (area & mask).sum() > .62 * (area | mask).sum():
+        return surface
+    C, d = _rays(scene, frame, [click])
+    n = surface.axes[2]
+    hit = C + d[0] * (((surface.origin - C) @ n) / (d[0] @ n))
+    size, at = np.array(surface.size), surface.axes[:2] @ (hit - surface.origin)
+    if (np.abs(at) > .6 * size).any():
+        raise MappingError(ELSEWHERE)
+    out = np.abs(np.arange(49) - 24) / 49 * ROOM > .505
+    if surface.room[out[:, None] | out].mean() < .3:        # it ends where the object does: a real side
+        return surface
+    size = np.maximum(size - 2 * np.abs(at), .8 * size)     # towards the nearest edge, on both sides
+    return replace(surface, origin=hit, size=tuple(size))
+
+
+def _room(scene, frame, mask, side, surface, click):
+    """Where on the surface the object really is, as seen in the selected picture."""
+    C, d = _rays(scene, frame, [click])
+    top = -np.inf
+    if side.step:
+        if surface.shape == 'cylinder':
+            top = _rim(scene, frame, mask, side, surface)
+        else:
+            off = _distance(surface, side.X) > .025 * _near(side, C, d[0], click, mask)
+            mask = _same_side(mask, side, off & (side.trust > .3), click)
+    g = (np.arange(49) - 24) / 49 * ROOM
+    uv = np.stack([a.ravel() for a in np.meshgrid(g, g)], 1) * surface.size
+    P, normal = surface_points(surface, uv), surface_normals(surface, uv)
+    room = _on_mask(scene, frame, mask, P) & (((C - P) * normal).sum(1) > 0) & (uv[:, 1] > top)
+    return _filled(room.reshape(49, 49))
+
+
+def _filled(room):
+    """Without gaps in the middle: those are plain or shiny spots that were measured badly."""
+    _, label = cv2.connectedComponents((~np.pad(room, 1)).astype(np.uint8), connectivity=4)
+    return label[1:-1, 1:-1] != label[0, 0]
+
+
+def _rim(scene, frame, mask, side, s):
+    """How high up the side of a cup starts, when its opening is in view.
+
+    Seen from above, the far rim is the top of the outline. The near rim is at the
+    same height on the axis, so lower in the picture.
+    """
+    y, x = np.nonzero(mask)
+    C, rays = _rays(scene, frame, np.r_[[[x[y == y.min()].mean(), y.min()]], side.xy])
+    around = lambda a: a - np.outer(a @ s.axes[1], s.axes[1])
+    q, m = around((C - s.origin)[None])[0], around(rays[:1])[0]
+    root = np.sqrt(max(0., (m @ q) ** 2 - (m @ m) * (q @ q - s.radius ** 2)))
+    front, rim = ((C - s.origin + rays[0] * ((way * root - m @ q) / (m @ m))) @ s.axes[1] for way in (-1, 1))
+    _, high, hit, _ = _trace(s, s.axes @ (C - s.origin), *(rays[1:] @ s.axes.T).T)
+    above = hit & (high > front) & (high < rim) & (side.trust > .3)
+    # Without points on the inside this is a lid or a bottle's shoulder.
+    behind = (around(side.X - s.origin) * (C - side.X)).sum(1) < 0
+    return rim if above.sum() > 20 and behind[above].mean() > .4 else -np.inf
+
+
+def _shape(scene, tracks, frame, bgr, click, shape, mask, side):
+    """The surface of one shape, or of the shape that fits best."""
     if shape == 'auto':
         found, problem = {}, None
         for kind in ('planar', 'cylinder'):
             try:
-                found[kind] = align(scene, tracks, frame, bgr, click, kind, mask, side)
+                found[kind] = _shape(scene, tracks, frame, bgr, click, kind, mask, side)
             except MappingError as e:
                 problem = problem or e
         # A sliver too thin for any design means the shape was wrong.
@@ -314,8 +410,7 @@ def align(scene, tracks, frame, bgr, click, shape='auto', mask=None, side=None):
         C, d = _rays(scene, frame, [click])
         least *= _near(side, C, d[0], click, mask)
         whole = {k: s for k, s in found.items() if min(s.size) > least}
-        chosen = _choose(scene, frame, mask, side, click, whole or found, problem, not whole)
-        return _settle(scene, tracks, frame, chosen, mask) if chosen.shape == 'planar' else chosen
+        return _choose(scene, frame, mask, side, click, whole or found, problem, not whole)
     if shape == 'cylinder':
         return _round_side(scene, frame, mask, side, click)
     C, d = _rays(scene, frame, [click])
@@ -326,6 +421,17 @@ def align(scene, tracks, frame, bgr, click, shape='auto', mask=None, side=None):
     for slack in (.008, .016, .03):         # blurred frames give rougher points
         try:
             mid, n, on = _clicked_plane(X, xy, C, d[0], click, reach, slack * depth)
+            if side.step:
+                # A plain middle gives only stray points. Then the whole side knows better.
+                close = np.exp(-((side.xy - click) ** 2).sum(1) / (2 * (.35 * reach) ** 2)) * side.trust
+                fits = lambda mid, n: np.array([np.average(np.abs((side.X - mid) @ n) < .012 * depth, weights=w)
+                                                for w in (close, side.trust)])
+                try:
+                    wide = _clicked_plane(X, xy, C, d[0], click, 2.5 * reach, slack * depth)
+                    if (fits(*wide[:2]) > fits(mid, n) + .05).all():
+                        mid, n, on = wide
+                except MappingError:
+                    pass
             support = int(on.sum())
             break
         except MappingError as e:
@@ -380,9 +486,8 @@ def align(scene, tracks, frame, bgr, click, shape='auto', mask=None, side=None):
     side = back[:, :2] @ [1, 0]
     a = _unit(side[0] * u + side[1] * v)
     down = side[0] * v - side[1] * u
-    surface = Surface('planar', mid + q[0] * u + q[1] * v, np.stack([a, _unit(down), n]), 0.,
-                      (float((r - l) * scale), float((b - t) * scale)), support)
-    return surface if inner else _settle(scene, tracks, frame, surface, mask)
+    return Surface('planar', mid + q[0] * u + q[1] * v, np.stack([a, _unit(down), n]), 0.,
+                   (float((r - l) * scale), float((b - t) * scale)), support)
 
 
 def _settle(scene, tracks, frame, surface, mask):
