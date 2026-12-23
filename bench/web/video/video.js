@@ -13,6 +13,7 @@ let picture = null;      // the shown moment
 let spot = null;         // {x, y, frame, outline}
 let design = 'sample';
 let own = null;          // the user's picture
+let preview = null;     // the chosen moment with the design really on the object
 let asked = 0;           // the newest frame or outline request, so that late answers are dropped
 
 const show = name => {
@@ -24,7 +25,7 @@ const show = name => {
 const problem = text => { $('problem').hidden = !text; $('problem').textContent = text || ''; };
 const bar = (id, share) => { $(id).style.transform = `scaleX(${share})`; };
 
-async function call(path, body) {
+async function call(path, body, picture) {
   let answer;
   try {
     answer = await fetch('/api/video' + path, body && {
@@ -32,6 +33,7 @@ async function call(path, body) {
   } catch {
     throw Object.assign(new Error('The computer cannot be reached. Check that VisualizeIT is still running and on the same network.'), {offline: true});
   }
+  if (answer.ok && picture) return answer.blob();
   const data = await answer.json().catch(() => ({}));
   if (!answer.ok) throw Object.assign(new Error(data.error || 'Something went wrong. Try again.'), {code: answer.status});
   return data;
@@ -79,6 +81,20 @@ function open(data) {
   show('place');
   ready();
   frame();
+  getReady();
+}
+
+// The computer starts on the camera path right after the upload. Say how far it is.
+async function getReady() {
+  const mine = job.id;
+  while (job && job.id === mine && !job.solved && !job.unsolvable && !$('place').hidden) {
+    ready();
+    await new Promise(r => setTimeout(r, 1000));
+    if (!job || job.id !== mine || $('place').hidden) return;
+    try { job = await call(`/${mine}`); } catch { /* the next try or button will tell */ }
+  }
+  ready();
+  renew();
 }
 
 // ---------------------------------------------------------- moment and object
@@ -97,7 +113,7 @@ async function frame() {
 }
 let slow;
 $('moment').addEventListener('input', () => {
-  spot = null; asked++; $('finding').hidden = true;
+  spot = preview = null; asked++; $('finding').hidden = true;
   ready();
   clearTimeout(slow);
   slow = setTimeout(frame, 120);
@@ -108,34 +124,37 @@ $('view').addEventListener('click', async event => {
   const box = $('view').getBoundingClientRect(), turn = ++asked;
   const at = {x: Math.min(.9999, Math.max(0, (event.clientX - box.left) / box.width)),
               y: Math.min(.9999, Math.max(0, (event.clientY - box.top) / box.height)), frame: +$('moment').value};
-  spot = {...at, outline: null};
+  spot = {...at, outline: null}; preview = null;
   problem('');
   $('finding').hidden = false;
   ready(); draw();
   try {
     const found = await call(`/${job.id}/outline`, at);
     if (turn !== asked) return;
-    spot.outline = found.outline; spot.flat = found.flat;
+    spot.outline = found.outline;
   } catch (error) {
     if (turn !== asked) return;
     spot = null;
     problem(error.message);
   }
   $('finding').hidden = true;
-  ready(); draw();
+  ready(); draw(); renew();
 });
 
 function ready() {
   const ok = spot && spot.outline && (design !== 'own' || own);
   $('start').disabled = !ok;
   $('start').textContent = ok ? 'Make the video' : spot && !spot.outline ? 'Finding the object' : 'Tap the object first';
-  $('placeTitle').textContent = spot && spot.outline ? 'Set the size, or tap another spot' : 'Tap the object';
+  $('placeTitle').textContent = preview ? 'Adjust it, or tap another spot' : 'Tap the object';
+  $('state').textContent = !job ? '' : job.unsolvable || (!job.solved ? `Getting an exact preview ready: ${Math.round(job.done * 100)}%`
+    : busy && !preview ? 'Placing the design' : preview ? 'Light and shadow are added in the video.' : '');
 }
 
 function draw() {
   if (!picture) return;
   const view = $('view'), g = view.getContext('2d'), w = view.width = picture.naturalWidth, h = view.height = picture.naturalHeight;
-  g.drawImage(picture, 0, 0);
+  g.drawImage(preview || picture, 0, 0, w, h);
+  if (preview) return;
   if (!spot) return;
   if (!spot.outline) {
     g.fillStyle = '#ff9e70'; g.beginPath(); g.arc(spot.x * w, spot.y * h, w / 60, 0, 7); g.fill();
@@ -143,22 +162,29 @@ function draw() {
   }
   const line = new Path2D(), xs = spot.outline.map(p => p[0] * w), ys = spot.outline.map(p => p[1] * h);
   xs.forEach((x, i) => line.lineTo(x, ys[i])); line.closePath();
-  const art = design === 'own' ? own : design === 'sample' ? $('sample') : null;
-  if (art) {
-    // A rough idea only: the real one follows the object's shape and light.
-    const bw = Math.max(...xs) - Math.min(...xs), bh = Math.max(...ys) - Math.min(...ys);
-    const aw = art.naturalWidth || art.width, ah = art.naturalHeight || art.height;
-    const s = Math.min(bw / aw, bh / ah) * $('scale').value / 100 * (spot.flat ? 1 : .55);
-    g.save(); g.clip(line); g.globalAlpha = .9;
-    if (spot.flat) g.translate((Math.max(...xs) + Math.min(...xs)) / 2, (Math.max(...ys) + Math.min(...ys)) / 2);
-    else g.translate(spot.x * w, spot.y * h);
-    g.rotate($('rotate').value * Math.PI / 180);
-    g.drawImage(art, -aw * s / 2, -ah * s / 2, aw * s, ah * s); g.restore();
-  }
   g.lineWidth = Math.max(3, w / 200); g.strokeStyle = '#ff9e70'; g.lineJoin = 'round'; g.stroke(line);
 }
-$('scale').addEventListener('input', draw);
-$('rotate').addEventListener('input', draw);
+
+// Ask for the real placement, one request at a time, always ending with the newest settings.
+let busy = false, stale = false;
+async function renew() {
+  if (!spot || !spot.outline || !job || !job.solved || (design === 'own' && !own)) return;
+  if (busy) { stale = true; return; }
+  busy = true;
+  const turn = asked;
+  ready();
+  try {
+    const image = new Image(), url = URL.createObjectURL(await call(`/${job.id}/preview`, wish(), true));
+    image.src = url;
+    await image.decode();
+    URL.revokeObjectURL(url);
+    if (turn === asked) { preview = image; problem(''); draw(); }
+  } catch (error) { if (turn === asked) { preview = null; draw(); problem(error.message); } }
+  busy = false;
+  if (stale) { stale = false; renew(); } else ready();
+}
+$('scale').addEventListener('input', renew);
+$('rotate').addEventListener('input', renew);
 
 // ------------------------------------------------------------------- design
 
@@ -166,7 +192,7 @@ function choose(name) {
   design = name;
   for (const b of document.querySelectorAll('#designs button')) b.setAttribute('aria-pressed', b.dataset.design === name);
   $('ownLabel').classList.toggle('on', name === 'own');
-  ready(); draw();
+  ready(); renew();
 }
 $('designs').addEventListener('click', event => {
   const button = event.target.closest('button');
@@ -180,7 +206,7 @@ $('own').addEventListener('change', async event => {
   image.src = URL.createObjectURL(file);
   try { await image.decode(); } catch { return problem('That picture could not be opened. Use a PNG, JPEG or WebP.'); }
   problem('');
-  own = image;
+  own = image; ownBytes = png(image);
   $('ownPicture').src = image.src; $('ownPicture').hidden = false; $('ownGlyph').hidden = true;
   choose('own');
 });
@@ -207,14 +233,19 @@ $('sample').getContext('2d').drawImage(badge(96), 0, 0);
 
 // --------------------------------------------------------------- make and save
 
-$('start').onclick = async () => {
+const sample = badge(800).toDataURL('image/png').split(',')[1];
+let ownBytes = '';
+function wish() {
   const body = {x: spot.x, y: spot.y, frame: spot.frame, scale: $('scale').value / 100, rotate: +$('rotate').value};
   if (design === 'studio') body.design = 'studio';
-  else body.design_b64 = design === 'own' ? png(own) : badge(800).toDataURL('image/png').split(',')[1];
+  else body.design_b64 = design === 'own' ? ownBytes : sample;
+  return body;
+}
+$('start').onclick = async () => {
   problem('');
   $('start').disabled = true;
   try {
-    job = await call(`/${job.id}/start`, body);
+    job = await call(`/${job.id}/start`, wish());
     follow();
   } catch (error) { problem(error.message); ready(); }
 };
@@ -227,8 +258,8 @@ async function follow() {
     bar('done', job.done);
     $('step').textContent = job.step || 'Starting';
     if (job.state === 'done') return finish();
-    if (job.state === 'failed') { show('place'); ready(); return problem(job.error); }
-    if (job.state === 'ready') { show('place'); return ready(); }
+    if (job.state === 'failed') { show('place'); getReady(); return problem(job.error); }
+    if (job.state === 'ready') { show('place'); return getReady(); }
     await new Promise(r => setTimeout(r, 1000));
     try { job = await call(`/${job.id}`); missed = 0; problem(''); } catch (error) {
       // Phones drop the connection when they sleep, so keep trying for a while.
@@ -262,8 +293,8 @@ $('save').onclick = async () => {
   const link = document.createElement('a');
   link.href = url + '&download'; link.download = 'visualizeit.mp4'; link.click();
 };
-$('again').onclick = () => { show('place'); ready(); draw(); };
-$('restart').onclick = () => { asked++; job = spot = picture = null; problem(''); $('result').removeAttribute('src'); show('pick'); };
+$('again').onclick = () => { show('place'); ready(); draw(); getReady(); };
+$('restart').onclick = () => { asked++; if (job) call(`/${job.id}/stop`, {}).catch(() => {}); job = spot = picture = preview = null; problem(''); $('result').removeAttribute('src'); show('pick'); };
 
 call('').then(about => {
   $('limits').textContent = `Up to ${about.max_seconds} seconds.`;

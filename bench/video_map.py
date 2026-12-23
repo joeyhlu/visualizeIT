@@ -1666,15 +1666,15 @@ class _Writer:
 
 def map_video(source, design_rgba, box, output, *, click=None, snap=False, shape='planar', frame=0,
               placement=None, shading=True, color_match=1., out_short_side=1080, work_short_side=540, progress=None,
-              solved=None):
+              solved=None, surface=None):
     """Write `output` with the design attached.
 
     Say where with `box` (x0, y0, x1, y1) or `click` (x, y), as shares of the frame.
     A click finds the object and its edges by itself. `snap` does the same
     inside a rough box. Both accept shape='auto'. `shading` gives the design the
     light, glare and movement blur of the object under it. `solved` takes the
-    tracks and scene returned for the same video and frame, to try another
-    spot or design without solving the camera again.
+    tracks and scene of the same video, if its camera is known on `frame`, and
+    `surface` a surface found on them, so that work is not repeated.
     """
     say = progress or (lambda _: None)
     if click is not None:
@@ -1705,7 +1705,9 @@ def map_video(source, design_rgba, box, output, *, click=None, snap=False, shape
     scene = solved[1] if solved else solve_cameras(tracks, frame)
     lap('solve_s')
     say('measuring the object')
-    if align_it:
+    if surface:
+        pass
+    elif align_it:
         from bench.pick_object import align
         picture, mask = _frame(source, frame, tracks.size), None
         if click is None:

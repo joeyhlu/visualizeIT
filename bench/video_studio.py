@@ -23,7 +23,7 @@ import time
 import cv2
 import numpy as np
 
-from bench.video_map import MappingError, Placement, map_video
+from bench.video_map import MappingError, Painter, Placement, _bgra, follow_points, map_video, solve_cameras
 
 LOG = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,8 +34,9 @@ MAX_VIDEO = 1 << 30                     # bytes
 MAX_SECONDS = 90
 MAX_REQUEST = 12 << 20                  # a start request can carry a picture
 MAX_VIDEOS = 8
+MAX_SOLVED = 2                          # solved videos kept in memory, tens of MB each
 KEEP_S = 24 * 3600
-JOB = re.compile(r'/api/video/([0-9a-f]{32})(/frame|/outline|/start|/stop|/result)?')
+JOB = re.compile(r'/api/video/([0-9a-f]{32})(/frame|/outline|/preview|/start|/stop|/result)?')
 # Share of the whole wait at which each step starts, measured on 7 to 30 s clips.
 STEPS = (('followed', 0., .2), ('solving', .2, .55), ('measuring', .55, .65), ('drawing', .65, .66), ('drew', .66, .99))
 SAY = {'followed': 'Following the camera', 'solving': 'Working out where the camera was',
@@ -62,6 +63,10 @@ class _Video:
         self.error = self.warning = None
         self.version = 0
         self.stop = threading.Event()
+        # Following and solving the camera starts by itself after the upload.
+        self.solved = self.surface = None       # (tracks, scene), and (spot, surface) of the last tap
+        self.unsolvable = None                  # why that failed
+        self.lead = 0.                          # share of the work that was done before the start
 
     def inspect(self):
         cap = cv2.VideoCapture(str(self.source))
@@ -96,7 +101,9 @@ class _Video:
         return cv2.resize(bgr, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) if s < 1 else bgr
 
     def about(self):
-        return dict(id=self.id, state=self.state, step=self.step, done=round(self.done, 3), error=self.error,
+        done = (self.done - self.lead) / (1 - self.lead) if self.state != 'ready' else self.done / STEPS[1][2]
+        return dict(id=self.id, state=self.state, step=self.step, done=round(min(1., max(0., done)), 3),
+                    solved=self.solved is not None, unsolvable=self.unsolvable, error=self.error,
                     warning=self.warning, version=self.version, width=self.width, height=self.height,
                     seconds=round(self.frames / self.fps, 2), frames=self.frames)
 
@@ -134,7 +141,7 @@ class VideoStudio:
         self.folder = Path(folder or ROOT / '.cache' / 'video-studio')
         self.token, self.current_design = token, current_design
         self.videos, self.lock = OrderedDict(), threading.Lock()
-        self.queue, self.solved = queue.Queue(), None
+        self.queue = queue.Queue()
         self._vision = threading.Lock()
         self.folder.mkdir(parents=True, exist_ok=True)
         for old in self.folder.iterdir():       # left by an earlier run, whose list is gone
@@ -212,6 +219,8 @@ class VideoStudio:
             return self._file(request, video)
         if method == 'POST' and what == '/outline':
             return self._json(request, self._outline(video, self._body(request)))
+        if method == 'POST' and what == '/preview':
+            return self._send(request, self._preview(video, self._body(request)), 'image/jpeg')
         if method == 'POST' and what == '/start':
             self._start(video, self._body(request))
             return self._json(request, video.about(), 202)
@@ -269,7 +278,9 @@ class VideoStudio:
             for v in extra:
                 del self.videos[v.id]
         for v in extra:
+            v.stop.set()
             shutil.rmtree(v.folder, ignore_errors=True)
+        self.queue.put((video,))
         return video
 
     @staticmethod
@@ -279,19 +290,17 @@ class VideoStudio:
 
     def _outline(self, video, data):
         """What a tap would pick, as shares of the picture."""
-        from bench.pick_object import _boxiness, object_mask
+        from bench.pick_object import object_mask
         frame, (x, y) = self._spot(video, data)
         picture = video.picture(frame, 640)
         h, w = picture.shape[:2]
         with self._vision:
             mask = object_mask(picture, (x * w, y * h)).astype(np.uint8)
-            flat = bool(_boxiness(mask > 0) < .05)      # books and boxes: the design goes in the middle
         edge = max(cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0], key=cv2.contourArea)
         edge = cv2.approxPolyDP(edge, 1.5, True)[:, 0] / [w, h]
-        return dict(outline=edge.round(4).tolist(), flat=flat)
+        return dict(outline=edge.round(4).tolist())
 
-    def _start(self, video, data):
-        frame, click = self._spot(video, data)
+    def _art(self, data):
         if data.get('design') == 'studio' and self.current_design:
             design = _design(self.current_design())
         elif isinstance(data.get('design_b64'), str):
@@ -303,10 +312,45 @@ class VideoStudio:
             raise _Refused(400, 'Choose a design first.')
         placement = Placement(_number(data, 'scale', .1, 2, .8), 0., 0., _number(data, 'rotate', -180, 180, 0.),
                               _number(data, 'opacity', .1, 1, 1.))
+        return design, placement
+
+    @staticmethod
+    def _surface(video, frame, click):
+        """The side of the object under a tap. None when the camera is not known at that moment."""
+        from bench.pick_object import align
+        tracks, scene = video.solved
+        if frame >= len(scene.poses) or not np.isfinite(scene.poses[frame]).all():
+            return None
+        if not video.surface or video.surface[0] != (frame, click):
+            picture = cv2.resize(video.picture(frame), tuple(tracks.size), interpolation=cv2.INTER_AREA)
+            video.surface = (frame, click), align(scene, tracks, frame, picture, np.array(click) * tracks.size)
+        return video.surface[1]
+
+    def _preview(self, video, data):
+        """The chosen moment with the design where the video will have it."""
+        frame, click = self._spot(video, data)
+        design, placement = self._art(data)
+        if not video.solved:
+            raise _Refused(409, 'The preview is not ready yet.')
+        with self._vision:
+            surface = self._surface(video, frame, click)
+        if surface is None:
+            raise _Refused(422, 'The camera is hard to place at this moment. You can still make the video.')
+        tracks, scene = video.solved
+        picture = video.picture(frame)
+        size = np.array(picture.shape[1::-1]) / tracks.size
+        Painter(scene, surface, _bgra(design), placement, tuple(size)).draw(picture, scene.poses[frame])
+        return cv2.imencode('.jpg', picture, [cv2.IMWRITE_JPEG_QUALITY, 88])[1].tobytes()
+
+    def _start(self, video, data):
+        frame, click = self._spot(video, data)
+        design, placement = self._art(data)
         with self.lock:
             if video.state in ('waiting', 'working'):
                 raise _Refused(409, 'This video is already being made.')
-            video.state, video.step, video.done = 'waiting', 'Waiting for another video to finish', 0.
+            if video.solved or not video.step:
+                video.step, video.done = 'Waiting for another video to finish', 0.
+            video.state, video.lead = 'waiting', video.done
             video.error = video.warning = None
             video.stop.clear()
         self.queue.put((video, design, frame, click, placement))
@@ -315,20 +359,31 @@ class VideoStudio:
 
     def _work(self):
         while (task := self.queue.get()) is not None:
-            video = task[0]
+            video, making = task[0], len(task) > 1
             try:
-                self._make(*task)
-                video.state = 'done'
+                if making:
+                    self._make(*task)
+                    video.state = 'done'
+                elif not video.solved and video.state == 'ready':
+                    self._solve(video, 0)
             except _Stopped:
-                video.state = 'ready'
-            except MappingError as e:
-                video.state, video.error = 'failed', str(e)
-            except Exception:
-                LOG.exception('Video could not be made')
-                video.state = 'failed'
-                video.error = 'Something went wrong on the computer. Its window shows the details.'
+                video.step = ''
+                if making:
+                    video.state = 'ready'
+                    video.stop.clear()
+                    self.queue.put((video,))    # keep getting ready for another try
+            except Exception as e:
+                known = isinstance(e, MappingError)
+                if not known:
+                    LOG.exception('Video could not be made')
+                text = str(e) if known else 'Something went wrong on the computer. Its window shows the details.'
+                if making:
+                    video.state, video.error = 'failed', text
+                else:
+                    video.unsolvable = text
 
-    def _make(self, video, design, frame, click, placement):
+    @staticmethod
+    def _progress(video):
         def progress(message):
             if video.stop.is_set():
                 raise _Stopped
@@ -337,20 +392,44 @@ class VideoStudio:
                     count = re.search(r'\d+', message)
                     share = min(1., int(count[0]) / video.frames) if count else 0.
                     video.step, video.done = SAY[word], max(video.done, start + (end - start) * share)
+        return progress
 
+    def _solve(self, video, frame):
+        progress = self._progress(video)
+        video.done = 0.
         progress('followed')
+        tracks = video.solved[0] if video.solved else follow_points(video.source, progress=progress)
+        progress('solving')
+        scene = solve_cameras(tracks, min(frame, len(tracks.ids) - 1))
+        progress('solving')                     # it may have been stopped meanwhile
+        video.solved, video.surface, video.unsolvable = (tracks, scene), None, None
+        with self.lock:
+            others = [v for v in self.videos.values() if v.solved and v is not video]
+        for old in others[:len(others) + 1 - MAX_SOLVED]:
+            old.solved = old.surface = None
+
+    def _make(self, video, design, frame, click, placement):
+        progress = self._progress(video)
+        progress('')
         video.state = 'working'
-        # Another spot or design on the same video skips the slow part.
-        same = self.solved and self.solved[0] == (video.id, frame)
-        solved = self.solved[1] if same else None
-        self.solved = None                      # frees the memory first
+        surface = None
+        for _ in range(2):
+            if video.solved:
+                with self._vision:
+                    surface = self._surface(video, frame, click)
+            if surface:
+                break
+            self._solve(video, frame)           # never solved, or not from this moment
+        if not surface:
+            raise MappingError('The camera could not be placed at this moment. Tap the object at another one.')
+        if video.done < STEPS[2][1]:
+            video.done = video.lead = STEPS[2][1]
         fresh = video.folder / f'making-{video.version}.mp4'
         try:
-            report, tracks, scene, *_ = map_video(video.source, design, None, fresh, click=click, shape='auto', frame=frame,
-                                                  placement=placement, progress=progress, solved=solved)
+            report, *_ = map_video(video.source, design, None, fresh, click=click, shape='auto', frame=frame,
+                                   placement=placement, progress=progress, solved=video.solved, surface=surface)
             if video.stop.is_set():
                 raise _Stopped
-            self.solved = (video.id, frame), (tracks, scene)
             if not report['design_drawn']:
                 raise MappingError('The design never came into view. Tap the object at another moment.')
             fresh.replace(video.result)

@@ -42,7 +42,7 @@ Film a still object while you walk around it. Install two more packages once:
 .\.venv\Scripts\python.exe -m pip install pycolmap imageio-ffmpeg
 ```
 
-Start Studio, choose **Use a recorded video** (or open `/video` on the same address), upload the clip, tap the object and choose a design. Clips can be up to 90 seconds and usually take one to two minutes. The work happens on the computer running Studio; uploads and results stay in `.cache/video-studio` and are removed when Studio closes. After a result, moving or changing the design on the same moment is much quicker, because the camera is already solved.
+Start Studio, choose **Use a recorded video** (or open `/video` on the same address), upload the clip, tap the object and choose a design. Clips can be up to 90 seconds and take up to two minutes. Solving the camera starts during your choice of spot and design, so most of the wait is over by the time you press **Make the video**. The work happens on the computer running Studio; uploads and results stay in `.cache/video-studio` and are removed when Studio closes. After a result, moving or changing the design on the same moment is much quicker, because the camera is already solved.
 
 The same thing from the command line:
 

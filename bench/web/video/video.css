@@ -24,6 +24,7 @@ input[type=file]{position:absolute;width:1px;height:1px;opacity:0}
 #finding{position:absolute;bottom:12px;padding:6px 14px;border-radius:99px;background:rgb(12 16 29/.85);font-size:14px}
 .slide{display:grid;grid-template-columns:72px 1fr;align-items:center;min-height:44px;color:var(--muted)}
 input[type=range]{width:100%;height:44px;margin:0;accent-color:var(--accent)}
+#state{min-height:21px}
 #looks{display:grid;gap:8px}
 .designs{display:grid;grid-template-columns:repeat(auto-fit,minmax(96px,1fr));gap:10px}
 .designs button,.own{display:grid;justify-items:center;align-content:center;gap:6px;min-height:104px;padding:10px;border:2px solid transparent;border-radius:14px;background:var(--panel);font-size:14px;text-align:center}
@@ -39,7 +40,7 @@ video{display:block;width:100%;max-height:64dvh;border-radius:14px;background:va
   main{max-width:640px}#place{align-content:start}
   body:has(#place:not([hidden])) main{max-width:1080px}
   #place{grid-template-columns:minmax(0,1.4fr) minmax(300px,1fr);column-gap:32px}
-  #place h1{grid-column:1/-1}#stage{grid-column:1;grid-row:2/5;min-height:60vh}#view{max-height:74vh}
-  #place>.slide,#looks,.dock{grid-column:2}.dock{position:static;background:none;align-self:start}
+  #place h1{grid-column:1/-1}#stage{grid-column:1;grid-row:2/6;min-height:60vh}#view{max-height:74vh}
+  #state,#place>.slide,#looks,.dock{grid-column:2}.dock{position:static;background:none;align-self:start}
 }
 @media (prefers-reduced-motion:reduce){.bar i{transition:none}}
