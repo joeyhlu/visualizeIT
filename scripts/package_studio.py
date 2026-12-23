@@ -15,7 +15,7 @@ FILES = (
     'bench/web/video/index.html', 'bench/web/video/video.css', 'bench/web/video/video.js',
     'scripts/map_video.py',
     *(f'bench/{module}.py' for module in (
-        '__init__', 'bop_assets', 'cad_onboarding', 'camera_tracking', 'design_generator',
+        '__init__', 'bop_assets', 'cad_onboarding', 'camera_tracking', 'design_ai', 'design_generator',
         'fast_tracker', 'gpu_model_overlay', 'gpu_overlay', 'hand_control', 'hd_experiment', 'instant_target',
         'live_pipeline', 'mapping_candidates', 'model', 'motion_model', 'obj_model',
         'occlusion_mask', 'performance_experiment', 'pick_object', 'ply_model', 'recorded_cache',

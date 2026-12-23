@@ -19,6 +19,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from bench import design_ai
 from bench.pick_object import object_mask
 from bench.video_map import MappingError, Placement, map_video
 
@@ -98,6 +99,11 @@ def _pick(video, frame):
 
 
 def _design(args):
+    if args.kind:
+        print('drawing the design with OpenAI', file=sys.stderr)
+        path = design_ai.save(design_ai.draw(args.prompt, args.kind), args.kind)[0]
+        print(f'saved the design as {path}; pass it to --design to use it again for free', file=sys.stderr)
+        return design_ai.trimmed(design_ai.read_rgba(path.read_bytes()))
     path = args.design
     with tempfile.TemporaryDirectory() as tmp:
         if args.prompt:
@@ -118,6 +124,9 @@ def main(argv=None):
     design = p.add_mutually_exclusive_group(required=True)
     design.add_argument('--design', type=Path, help='PNG, JPEG or WebP picture')
     design.add_argument('--prompt', help='generate the design from text')
+    p.add_argument('--kind', choices=design_ai.KINDS,
+                   help='draw the --prompt with OpenAI as this kind of design; costs money and needs '
+                        'OPENAI_API_KEY (default: free built-in shapes)')
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--shape', choices=('auto', 'planar', 'cylinder'), default='auto',
                    help='planar for books and boxes, cylinder for bottles and cans (default: decided from a '
@@ -137,6 +146,8 @@ def main(argv=None):
                    help='how far the colours follow the scene, 0 to 1 (default: 1; use less to protect brand colours)')
     p.add_argument('--size', type=int, default=1080, help='short side of the output in pixels')
     args = p.parse_args(argv)
+    if args.kind and not args.prompt:
+        p.error('--kind needs --prompt')
     try:
         if args.output.resolve() == args.video.resolve():
             raise MappingError('Choose an output file that is not the original video.')
@@ -151,7 +162,7 @@ def main(argv=None):
             shape=shape, frame=args.frame, shading=args.shading, color_match=args.color_match, out_short_side=args.size,
             placement=Placement(args.scale, args.dx, args.dy, args.rotate, args.opacity),
             progress=lambda m: print(m, file=sys.stderr))[0]
-    except (MappingError, OSError) as e:
+    except (MappingError, design_ai.DesignError, OSError) as e:
         print(f'Could not map the video: {e}', file=sys.stderr)
         return 1
     print(json.dumps(report))

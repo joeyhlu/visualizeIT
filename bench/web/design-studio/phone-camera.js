@@ -3,7 +3,7 @@
   // ---------------------------------------------------------------- worker client (ABI unchanged)
   class PhoneSegmenterClient {
     constructor(){this.worker=null;this.pending=null;this.serial=0;this.ready=false;}
-    initialize(epoch){this.close();this.worker=new Worker('/phone-segment-worker.js');const worker=this.worker;worker.onmessage=({data})=>{if(this.worker!==worker)return;const pending=this.pending;if(!pending||data.id!==pending.id||data.epoch!==pending.epoch)return;clearTimeout(pending.timer);this.pending=null;if(data.type==='error')pending.reject(Error(data.error));else{if(data.type==='ready')this.ready=true;pending.resolve(data);}};worker.onerror=()=>{if(this.worker===worker)this.fail(Error('The local selection worker could not run.'));};return this.request('initialize',{epoch},60000);}
+    initialize(epoch){this.close();this.worker=new Worker('phone-segment-worker.js');const worker=this.worker;worker.onmessage=({data})=>{if(this.worker!==worker)return;const pending=this.pending;if(!pending||data.id!==pending.id||data.epoch!==pending.epoch)return;clearTimeout(pending.timer);this.pending=null;if(data.type==='error')pending.reject(Error(data.error));else{if(data.type==='ready')this.ready=true;pending.resolve(data);}};worker.onerror=()=>{if(this.worker===worker)this.fail(Error('The local selection worker could not run.'));};return this.request('initialize',{epoch},60000);}
     request(type,payload,timeout=20000,transfer=[]){if(!this.worker)return Promise.reject(Error('Automatic selection is unavailable.'));if(this.pending)return Promise.reject(Error('A selection request is already running.'));return new Promise((resolve,reject)=>{const id=++this.serial;const timer=setTimeout(()=>this.fail(Error('Local selection timed out. Clear the selection to retry.')),timeout);this.pending={id,epoch:payload.epoch,timer,resolve,reject};try{this.worker.postMessage({id,type,...payload},transfer);}catch(error){this.fail(error);}});}
     process(image,tag,strokes){return this.request('process',{image,tag,epoch:tag.epoch,strokes},20000,[image]);}
     reset(epoch){this.close();return this.initialize(epoch);}
@@ -15,20 +15,25 @@
   if(typeof document==='undefined')return;
 
   // ---------------------------------------------------------------- page state
+  // The QR code carries a key in the address (#key=…). It proves to the computer that this phone scanned it.
+  const serverKey=(()=>{
+    const found=/^#key=([\w-]{16,128})$/.exec(location.hash)?.[1];
+    try{if(found){localStorage.setItem('visualizeit_server_key',found);history.replaceState(null,'',location.pathname);}return found||localStorage.getItem('visualizeit_server_key');}catch(error){return found||null;}
+  })();
   const G=root.VisualizeITGlass;
   const $=id=>document.getElementById(id),body=document.body,state=new PhoneSelection.Session(),client=new PhoneSegmenterClient();
   const video=$('camera'),scene=$('scene'),ctx=scene.getContext('2d'),artwork=$('artwork-preview'),stage=document.querySelector('.camera-stage');
   let source=document.createElement('canvas'),staging=document.createElement('canvas');
-  const snapshot=document.createElement('canvas'),tracking=document.createElement('canvas'),overlay=document.createElement('canvas'),maskCanvas=document.createElement('canvas'),candidate=document.createElement('canvas'),outline=document.createElement('canvas'),appliedArtwork=document.createElement('canvas');
+  const snapshot=document.createElement('canvas'),tracking=document.createElement('canvas'),maskCanvas=document.createElement('canvas'),candidate=document.createElement('canvas'),outline=document.createElement('canvas'),appliedArtwork=document.createElement('canvas');
+  let held=document.createElement('canvas');          // the frame the tracker is working on
   const trackingContext=tracking.getContext('2d',{willReadFrequently:true});
-  const tracker=root.PhoneTracker?.Tracker?new root.PhoneTracker.Tracker():null;
-  const FRESH_MS=250,HISTORY_LIMIT=6,TRACE_LIMIT=32;
-  // Copies of the unchanged gates (controller + phone-tracker.js), reported with diagnostics only.
-  const QUALITY_GATES=Object.freeze({freshMs:FRESH_MS,trackerFrameGapMs:750,sourceMaxEdge:640,trackerMaxEdge:192,minFeatures:8,minSurvivors:8,
-    inlierFractionOfMasked:.5,minInliers:8,inlierRadiusPx:1.5,minOccupiedQuadrants:3,minSpatialSpanFraction:.25,
-    featureVarianceMin:100,featureEigenMin:25,matchSsdMax:225,matchRatioMax:.75,matchMarginMin:25,forwardBackwardMaxPx:1.5,anchorMaxPx:2,
-    startupWatchdogMs:1500,tickIntervalMs:66});
-  let stream=null,animation=null,busy=false,facing='environment',runtime='idle',hover={x:.5,y:.5},sourceTimestamp=0,sourceIdentity=null,lastTick=0,sourceOrientation='',trackingResult=null,trackingLost=false,overlayReady=false,candidateReady=false,cameraStalled=false;
+  const Overlay=root.PhoneOverlay,tracker=root.PhoneTrackerClient?new root.PhoneTrackerClient():null;
+  const DISPLAY_EDGE=960,TRACK_EDGE=480,FRESH_MS=700,HISTORY_LIMIT=6,TRACE_LIMIT=32;
+  // Limits reported with diagnostics.
+  const QUALITY_GATES=Object.freeze({freshMs:FRESH_MS,sourceMaxEdge:DISPLAY_EDGE,trackerMaxEdge:TRACK_EDGE,startupWatchdogMs:1500,tickIntervalMs:30});
+  // The tracker gives up only for these; anything else it recovers from by itself.
+  const FATAL=new Set(['insufficient-features','empty-mask','not-started','dimension-change']);
+  let stream=null,animation=null,busy=false,facing='environment',runtime='idle',hover={x:.5,y:.5},sourceTimestamp=0,sourceIdentity=null,lastTick=0,sourceOrientation='',trackingResult=null,trackingLost=false,searching=false,painter=null,placed=null,artBounds=undefined,grabbed=null,grabbedAt=0,candidateReady=false,cameraStalled=false;
   let decodedCallback=null,decodedSerial=0,decodedArrival=0,useDecodedCallback=false,counterSupported=false;
   let cameraGeneration=0;
   let renderMode='raw',cameraStarted=0,acceptedFrames=0,rejectedFrame='not-started',captureError=null,selectionError=null;
@@ -46,7 +51,7 @@
   // In-memory only, numeric/short-state entries. No images, masks, device IDs, storage or network.
   const traceLog=[];
   const inspector={open:false,mode:'rotate',rotationX:0,rotationY:0,scale:1,panX:0,panY:0},pointers=new Map();
-  let recipe={...DesignEngine.DEFAULT,colors:[...DesignEngine.DEFAULT.colors]},placement={x:0,y:0,scale:100,rotation:0,opacity:80};
+  let recipe={...DesignEngine.DEFAULT,colors:[...DesignEngine.DEFAULT.colors]},placement={x:0,y:0,scale:100,rotation:0,opacity:92};
   const imports=new G.ImportGate(new G.WorkToken(),{document});
   const animator=new G.EntranceAnimator($('artwork-entrance'),{window:root,onSettled:()=>ui()});
   let releaseKeyboard=G.bindKeyboardInset(root,document.documentElement);
@@ -60,25 +65,17 @@
 
   // Detailed wording for the unchanged tracker's codes. Shown only in diagnostics, never on the camera.
   const TRACKER_REASONS={
-    'insufficient-features':'too little visible texture to follow (clear, glossy or plain surfaces often fail)',
-    'insufficient-survivors':'the tracked points were lost (fast motion, blur, or a plain or see-through surface)',
-    'insufficient-mask-support':'too few trackable points inside the outline (little texture, reflections or transparency)',
-    'insufficient-inliers':'points on the object moved inconsistently (reflections, transparency or motion)',
-    'insufficient-spatial-support':'trackable points cover only part of the object',
-    'frame-gap':'camera frames paused for too long',
-    'nonincreasing-time':'camera frames arrived out of order',
+    'insufficient-features':'too little print or texture to follow (plain, clear and glossy surfaces often fail)',
+    'searching':'the object is out of view, blurred or turned to a side not seen yet',
     'dimension-change':'the camera size or orientation changed',
-    'invalid-input':'a camera frame could not be read',
     'empty-mask':'the selection outline was empty',
-    'invalid-mask':'the selection outline was malformed',
-    'mask-not-registered':'the outline did not belong to the current tap frame',
     'not-started':'tracking had not started',
     'tracker-start-failed':'tracking could not start on the tap frame',
   };
   const humanReason=reason=>TRACKER_REASONS[reason]||`tracker reported “${reason||'unknown'}”`;
   const ms=value=>Math.round(value*100)/100;
   // Short on-camera copy. The raw reason and detail live in diagnostics.
-  const SHORT={tracking:'Tracking lost. Analyze again.',frames:'Camera paused. Analyze again.',
+  const SHORT={tracking:'Too plain to follow. Tap a printed part.',frames:'Camera paused. Analyze again.',
     segmentation:'No outline found. Analyze again.',initialization:'Selection unavailable. See settings.'};
 
   function trace(event,data){
@@ -113,13 +110,13 @@
   function clearIssue(){issue=null;renderStatus();}
   function orientation(){return `${screen.orientation?.angle??root.orientation??0}:${video.videoWidth}x${video.videoHeight}`;}
   function freshResult(){
-    return renderMode==='synchronized'&&!!state.mask&&!!trackingResult?.valid&&trackingResult.timestamp===sourceTimestamp&&performance.now()-sourceTimestamp<=FRESH_MS&&Number.isFinite(trackingResult.dx)&&Number.isFinite(trackingResult.dy)&&!trackingLost;
+    return renderMode==='synchronized'&&!!state.mask&&!!trackingResult?.valid&&trackingResult.timestamp===sourceTimestamp&&performance.now()-sourceTimestamp<=FRESH_MS&&!trackingLost;
   }
   function correspondence(){
     if(!state.frame||!trackingResult)return 'none';
     if(freshResult())return 'live';
     if(trackingResult.reason==='awaiting-mask'&&!trackingLost)return 'awaiting';
-    if(trackingLost||!trackingResult.valid)return 'lost';
+    if(trackingLost)return 'lost';if(!trackingResult.valid)return 'searching';
     return 'stale';
   }
   function outlineVisible(){return candidateReady&&freshResult();}
@@ -136,6 +133,7 @@
     if(issue)return {tracking:'Lost',frames:'Paused',segmentation:'No outline',initialization:'Unavailable'}[issue.kind]||'Check settings';
     if(confirmed&&freshResult())return appliedByUser?'Design on object':'Selected';
     if(outlineVisible())return 'Outline found';
+    if(searching)return 'Looking for it…';
     if(runtime==='loading')return 'Loading';
     return 'Live';
   }
@@ -273,13 +271,13 @@
   // Frames stopped verifying: suppress every overlay, keep the evidence, never silently reset.
   function previewOnly(reason,detail,short){
     setRenderMode('raw');trackingResult=null;
-    if(!cameraStalled){cameraStalled=true;trace('preview-only',{reason});if(state.frame){trackingLost=true;confirmed=false;}setIssue('frames',reason,detail,short);status('Camera preview only.');ui();}
+    if(!cameraStalled){cameraStalled=true;trace('preview-only',{reason});setIssue('frames',reason,detail,short);status('Camera preview only.');ui();}
   }
   function tracksOff(expected){
     if(expected&&expected!==stream){expected.getTracks().forEach(track=>track.stop());return;}
     stream?.getTracks().forEach(track=>track.stop());stream=null;video.pause();video.srcObject=null;
   }
-  function releaseImages(){for(const canvas of [source,staging,snapshot,tracking,overlay,maskCanvas,candidate,outline]){canvas.width=1;canvas.height=1;}sourceTimestamp=0;sourceIdentity=null;sourceOrientation='';overlayReady=false;candidateReady=false;cameraStalled=false;decodedSerial=0;decodedArrival=0;cameraStarted=0;acceptedFrames=0;rejectedFrame='not-started';captureError=null;setRenderMode('raw');}
+  function releaseImages(){for(const canvas of [source,staging,held,snapshot,tracking,maskCanvas,candidate,outline]){canvas.width=1;canvas.height=1;}sourceTimestamp=0;sourceIdentity=null;sourceOrientation='';grabbed=null;grabbedAt=0;placed=null;candidateReady=false;cameraStalled=false;decodedSerial=0;decodedArrival=0;cameraStarted=0;acceptedFrames=0;rejectedFrame='not-started';captureError=null;setRenderMode('raw');}
   function resetSegmentation(){Object.assign(segmentation,{state:'idle',reason:null,startedAt:0,latencyMs:null,pixels:0});}
   function releasePointers(){const surfaceGesture=$('preview-gesture');for(const id of pointers.keys())if(surfaceGesture.hasPointerCapture(id))surfaceGesture.releasePointerCapture(id);pointers.clear();}
   function resetPreview(){releasePointers();$('preview-card').classList.remove('springing');Object.assign(inspector,{mode:'rotate',rotationX:0,rotationY:0,scale:1,panX:0,panY:0});paintPreview();}
@@ -300,7 +298,7 @@
     if(wasOpen){generateReturn='camera';setSurface('camera');}else ui();
   }
   function cancelReveal(){imports.cancel();closeInspector(true);}
-  function commitArtwork(){appliedArtwork.width=artwork.width;appliedArtwork.height=artwork.height;const a=appliedArtwork.getContext('2d');a.clearRect(0,0,appliedArtwork.width,appliedArtwork.height);a.drawImage(artwork,0,0);appliedRevision=pendingRevision;appliedSource=artworkSource;appliedRasterName=rasterName;appliedRecipe=JSON.parse(JSON.stringify(recipe));appliedPrompt=recipePrompt;cacheArtwork();render();ui();}
+  function commitArtwork(){appliedArtwork.width=artwork.width;appliedArtwork.height=artwork.height;const a=appliedArtwork.getContext('2d');a.clearRect(0,0,appliedArtwork.width,appliedArtwork.height);a.drawImage(artwork,0,0);if(Overlay)artBounds=Overlay.content(appliedArtwork);appliedRevision=pendingRevision;appliedSource=artworkSource;appliedRasterName=rasterName;appliedRecipe=JSON.parse(JSON.stringify(recipe));appliedPrompt=recipePrompt;cacheArtwork();render();ui();}
   function paintPreview(){
     inspector.scale=Math.max(.5,Math.min(2,inspector.scale));inspector.rotationX=Math.max(-60,Math.min(60,inspector.rotationX));
     // Keep yaw in -180..180 so the spring back to front-facing takes the short way.
@@ -316,7 +314,7 @@
     decodedCallback=video.requestVideoFrameCallback(next);
   }
   function loseTracking(reason,detail){
-    trackingLost=true;confirmed=false;const raw=reason||trackingResult?.reason||'unknown';
+    trackingLost=true;confirmed=false;searching=false;const raw=reason||trackingResult?.reason||'unknown';
     setIssue('tracking',raw,detail||humanReason(raw));ui();
   }
   function cancel(phase='idle',discardPreview=true){
@@ -324,16 +322,17 @@
     cameraGeneration++;trace('camera-stop');releaseAnalyze();
     if(animation!==null)cancelAnimationFrame(animation);animation=null;if(decodedCallback!==null)video.cancelVideoFrameCallback?.(decodedCallback);decodedCallback=null;
     if(discardPreview)cancelReveal();else releasePointers();client.close();tracker?.reset();tracksOff();
-    state.reset(phase);busy=false;runtime='idle';trackingResult=null;trackingLost=false;confirmed=false;menuOpen=false;tapMarker=null;resetSegmentation();clearIssue();failureSnapshot=null;
+    state.reset(phase);busy=false;runtime='idle';trackingResult=null;trackingLost=false;searching=false;confirmed=false;appliedByUser=false;menuOpen=false;tapMarker=null;resetSegmentation();clearIssue();failureSnapshot=null;
     ctx.clearRect(0,0,scene.width,scene.height);releaseImages();ui();
   }
   async function prepare(epoch){
     runtime='loading';setRuntime('Preparing verified local object selection…');ui();
     try{
-      await client.initialize(epoch);if(epoch!==state.epoch||state.phase!=='live')return;
-      runtime='ready';selectionError=null;setRuntime('Object selection: local CPU/WASM. Tracking: experimental local 2D translation.');trace('worker-ready');
+      if(!tracker||!Overlay)throw Error('Local tracking did not load.');
+      await Promise.all([client.initialize(epoch),tracker.open()]);if(epoch!==state.epoch||state.phase!=='live')return;
+      runtime='ready';selectionError=null;setRuntime('Object selection and tracking run on this device.');trace('worker-ready');
       if(issue?.kind==='initialization')clearIssue();
-      status(renderMode==='synchronized'?'Hold Analyze to outline the center object':'Waiting for camera frames');
+      status(renderMode==='synchronized'?'Tap an object to put a design on it':'Waiting for camera frames');
     }catch(error){
       if(epoch!==state.epoch||state.phase!=='live')return;runtime='unavailable';selectionError=error.message;setRuntime(error.message);trace('worker-failed');
       setIssue('initialization','worker-initialize-failed',`Object selection could not start: ${error.message}`);
@@ -341,52 +340,88 @@
     ui();
   }
   function clearSelection(reload=true,discardPreview=true){
-    if(state.phase!=='live')return;if(discardPreview)cancelReveal();client.close();tracker?.reset();state.reset('live');busy=false;trackingResult=null;trackingLost=false;confirmed=false;overlayReady=false;candidateReady=false;tapMarker=null;resetSegmentation();
-    for(const canvas of [snapshot,maskCanvas,overlay,candidate,outline]){canvas.width=1;canvas.height=1;}render();ui();
-    if(reload)prepare(state.epoch);
+    if(state.phase!=='live')return;if(discardPreview)cancelReveal();const reuse=client.ready&&!client.pending;if(!reuse)client.close();tracker?.reset();state.reset('live');busy=false;trackingResult=null;trackingLost=false;searching=false;confirmed=false;appliedByUser=false;placed=null;candidateReady=false;tapMarker=null;resetSegmentation();
+    for(const canvas of [snapshot,maskCanvas,candidate,outline]){canvas.width=1;canvas.height=1;}render();ui();
+    if(reload){if(reuse)client.request('reset',{epoch:state.epoch}).catch(()=>{});else prepare(state.epoch);}
   }
 
   // ---------------------------------------------------------------- frames, tracking, rendering
-  function readFrame(timestamp){
-    if(!video.videoWidth||!video.videoHeight||video.readyState<2){rejectedFrame='video-not-ready';return false;}
-    const size=PhoneSelection.boundedSize(video.videoWidth,video.videoHeight),angle=orientation();
+  /** Copy the newest camera picture into `staging`. Nothing is shown until commit(). */
+  function grab(timestamp){
+    if(!video.videoWidth||!video.videoHeight||video.readyState<2){rejectedFrame='video-not-ready';return null;}
+    const size=PhoneSelection.boundedSize(video.videoWidth,video.videoHeight,DISPLAY_EDGE),angle=orientation();
     // A playback clock is not proof of newly decoded pixels. Prefer callbacks
     // from the video compositor; the fallback counts decoded video frames.
     let identity=null,arrival=timestamp;
-    if(useDecodedCallback){if(!decodedSerial||timestamp-decodedArrival>FRESH_MS){rejectedFrame='no-fresh-video-callback';return false;}identity=`callback:${decodedSerial}`;arrival=decodedArrival;}
-    else if(counterSupported){const quality=video.getVideoPlaybackQuality(),total=quality.totalVideoFrames,dropped=quality.droppedVideoFrames;if(!Number.isFinite(total)||!Number.isFinite(dropped)||dropped<0||total<dropped){rejectedFrame='invalid-decoded-counter';return false;}const presented=total-dropped;if(presented<1){rejectedFrame='no-decoded-frames';return false;}identity=`decoded:${presented}`;}
-    if(identity===null){rejectedFrame='decoded-frame-verification-unavailable';return false;}
-    if(sourceIdentity===identity){rejectedFrame='duplicate-frame';return false;}
+    if(useDecodedCallback){if(!decodedSerial||timestamp-decodedArrival>FRESH_MS){rejectedFrame='no-fresh-video-callback';return null;}identity=`callback:${decodedSerial}`;arrival=decodedArrival;}
+    else if(counterSupported){const quality=video.getVideoPlaybackQuality(),total=quality.totalVideoFrames,dropped=quality.droppedVideoFrames;if(!Number.isFinite(total)||!Number.isFinite(dropped)||dropped<0||total<dropped){rejectedFrame='invalid-decoded-counter';return null;}const presented=total-dropped;if(presented<1){rejectedFrame='no-decoded-frames';return null;}identity=`decoded:${presented}`;}
+    if(identity===null){rejectedFrame='decoded-frame-verification-unavailable';return null;}
+    if(grabbed===identity){rejectedFrame='duplicate-frame';return null;}
     // Copy first: rejection or drawing failure must never erase the last committed source.
     if(staging.width!==size.width)staging.width=size.width;if(staging.height!==size.height)staging.height=size.height;
     const copyStart=performance.now();
-    try{staging.getContext('2d',{willReadFrequently:true}).drawImage(video,0,0,size.width,size.height);}
+    try{staging.getContext('2d').drawImage(video,0,0,size.width,size.height);}
     catch(error){captureError={stage:'camera-copy',name:error.name};rejectedFrame='camera-copy-failed';throw error;}
     timings.captureMs=ms(performance.now()-copyStart);
-    const changed=source.width!==size.width||source.height!==size.height||sourceOrientation!==angle;
-    const hadSelection=changed&&!!state.frame;
-    if(hadSelection)clearSelection(true,false);
-    const previous=source;source=staging;staging=previous;
-    sourceTimestamp=Math.min(timestamp,arrival);sourceIdentity=identity;sourceOrientation=angle;
-    if(changed){scene.width=size.width;scene.height=size.height;const trackSize=PhoneSelection.boundedSize(size.width,size.height,192);tracking.width=trackSize.width;tracking.height=trackSize.height;}
-    if(hadSelection)setIssue('frames','geometry-changed','The camera size or orientation changed, so the selection was cleared.');
-    acceptedFrames++;rejectedFrame=null;setRenderMode('synchronized');return true;
+    grabbed=identity;grabbedAt=Math.min(timestamp,arrival);
+    return {...size,angle,identity,timestamp:grabbedAt};
   }
-  function trackingFrame(){const start=performance.now();trackingContext.drawImage(source,0,0,tracking.width,tracking.height);const rgba=trackingContext.getImageData(0,0,tracking.width,tracking.height).data;timings.readbackMs=ms(performance.now()-start);return {rgba,width:tracking.width,height:tracking.height,timestamp:sourceTimestamp};}
+  const sameShape=frame=>source.width===frame.width&&source.height===frame.height&&sourceOrientation===frame.angle;
+  /** Make a grabbed frame the visible one. `from` names the canvas that holds it. */
+  function commit(frame,from){
+    const changed=!sameShape(frame),hadSelection=changed&&!!state.frame;
+    if(hadSelection)clearSelection(true,false);
+    const previous=source;if(from==='held'){source=held;held=previous;}else{source=staging;staging=previous;}
+    sourceTimestamp=frame.timestamp;sourceIdentity=frame.identity;sourceOrientation=frame.angle;
+    if(changed){scene.width=frame.width;scene.height=frame.height;const small=PhoneSelection.boundedSize(frame.width,frame.height,TRACK_EDGE);tracking.width=small.width;tracking.height=small.height;}
+    if(hadSelection)setIssue('frames','geometry-changed','The camera size or orientation changed, so the selection was cleared.','The view turned. Tap the object again.');
+    acceptedFrames++;rejectedFrame=null;setRenderMode('synchronized');
+  }
+  function readFrame(timestamp){const frame=grab(timestamp);if(!frame)return false;commit(frame);return true;}
+  function trackingFrame(canvas,timestamp){
+    const start=performance.now(),{width,height}=tracking;trackingContext.drawImage(canvas,0,0,width,height);
+    const rgba=trackingContext.getImageData(0,0,width,height).data,gray=new Uint8Array(width*height);
+    for(let i=0,j=0;i<gray.length;i++,j+=4)gray[i]=(rgba[j]*77+rgba[j+1]*150+rgba[j+2]*29)>>8;
+    timings.readbackMs=ms(performance.now()-start);return {gray,width,height,timestamp};
+  }
+  /** Follow the object into this frame. The frame is shown together with its own answer, so a design never trails its object. */
+  function track(frame){
+    const epoch=state.epoch;
+    tracker.update(trackingFrame(held,frame.timestamp)).then(result=>{
+      if(!result||epoch!==state.epoch||state.phase!=='live')return;
+      timings.trackerMs=ms(result.ms);
+      if(result.valid&&state.mask){if(sourceTimestamp!==frame.timestamp)commit(frame,'held');}
+      absorb(result);render();syncLive();
+    }).catch(error=>{if(epoch===state.epoch&&state.phase==='live'){runtime='unavailable';selectionError=error.message;setIssue('initialization','tracker-stopped',error.message);ui();}});
+  }
+  function absorb(result){
+    trackingResult=result;const d=result.diagnostics||{};
+    trace('frame',{age:Math.round(performance.now()-result.timestamp),rb:timings.readbackMs,trk:timings.trackerMs,rnd:timings.renderMs,matches:d.matches??null,views:d.views??null,shape:d.shape??null,valid:!!result.valid,reason:result.reason});
+    if(!state.mask||trackingLost)return;
+    if(!result.valid&&FATAL.has(result.reason)){loseTracking(result.reason);return;}
+    if(result.valid===!searching)return;
+    searching=!result.valid;trace(searching?'searching':'found',{reason:result.reason});
+    status(searching?'Point at the object to bring the design back':confirmed?'Design on object':'Outline found');ui();
+  }
   function render(){
     if(renderMode!=='synchronized')return;
     const start=performance.now();
     ctx.clearRect(0,0,scene.width,scene.height);if(!sourceTimestamp)return;ctx.drawImage(source,0,0);
-    // Only a verified frame with a valid tracked translation draws anything: no stale mask or artwork.
-    if(freshResult()){
-      const dx=trackingResult.dx*source.width/tracking.width,dy=trackingResult.dy*source.height/tracking.height;
-      if(confirmed&&appliedByUser&&overlayReady){
-        ctx.save();ctx.globalAlpha=placement.opacity/100;ctx.drawImage(overlay,dx,dy);ctx.restore();
-        if(candidateReady)ctx.drawImage(outline,dx,dy); // observed boundary stays visible over the design
-      }else if(candidateReady)ctx.drawImage(candidate,dx,dy);
+    // Only a frame with its own valid position draws anything: no stale outline or design.
+    if(freshResult()&&candidateReady){
+      const {surface:shape,state:where,gain}=trackingResult,w=tracking.width,h=tracking.height;
+      if(!painter||painter.lost)dress();
+      if(!placed||placed.surface.spec.kind!==shape.kind||placed.surface.spec.tilt!==shape.tilt||placed.outline.key!==state.frame.frameId)
+        placed=new Overlay.Placement(root.PhoneSurface.fromSpec(shape),{...trackingResult.outline,key:state.frame.frameId});
+      painter.begin(scene.width,scene.height);
+      if(confirmed&&appliedByUser)painter.draw('design',Overlay.designMesh(placed,where,w,h,placement,artBounds),{mask:'mask',light:gain,opacity:placement.opacity/100});
+      else painter.draw('outline',Overlay.outlineMesh(placed,where,w,h));
+      ctx.drawImage(painter.canvas,0,0);
     }
     timings.renderMs=ms(performance.now()-start);
   }
+  /** Hand the pictures to the graphics chip: on first use, and again if the phone dropped them. */
+  function dress(){painter=new Overlay.Painter();painter.picture('design',appliedArtwork);painter.picture('mask',maskCanvas);painter.picture('outline',candidate);}
   // Two-tone observed boundary: dark halo (radius 3 source px) under a light mint contour
   // (radius 1.5), plus a faint inner tint. Built once per registered mask; nothing is invented.
   function buildCandidate(mask,width,height){
@@ -397,62 +432,44 @@
       if(!(x===0||y===0||x===width-1||y===height-1||!mask[i-1]||!mask[i+1]||!mask[i-width]||!mask[i+width]))continue;
       for(let dy=-3;dy<=3;dy++){const yy=y+dy;if(yy<0||yy>=height)continue;for(let dx=-3;dx<=3;dx++){const xx=x+dx,d2=dx*dx+dy*dy;if(xx<0||xx>=width||d2>HALO)continue;const k=yy*width+xx,v=d2<=LINE?3:2;if(level[k]<v)level[k]=v;}}
     }
-    const paint=(canvas,withTint)=>{
-      canvas.width=width;canvas.height=height;const c=canvas.getContext('2d'),image=c.createImageData(width,height),d=image.data;
-      for(let i=0;i<level.length;i++){const j=i*4,v=level[i];
-        if(v===3){d[j]=176;d[j+1]=248;d[j+2]=214;d[j+3]=255;}
-        else if(v===2){d[j]=6;d[j+1]=14;d[j+2]=12;d[j+3]=150;}
-        else if(v===1&&withTint){d[j]=214;d[j+1]=246;d[j+2]=228;d[j+3]=34;}}
-      c.putImageData(image,0,0);
-    };
-    paint(candidate,true);paint(outline,false);candidateReady=true;
+    candidate.width=width;candidate.height=height;const c=candidate.getContext('2d'),image=c.createImageData(width,height),d=image.data;
+    for(let i=0;i<level.length;i++){const j=i*4,v=level[i];
+      if(v===3){d[j]=176;d[j+1]=248;d[j+2]=214;d[j+3]=255;}
+      else if(v===2){d[j]=6;d[j+1]=14;d[j+2]=12;d[j+3]=150;}
+      else if(v===1){d[j]=214;d[j+1]=246;d[j+2]=228;d[j+3]=34;}}
+    c.putImageData(image,0,0);
+    maskCanvas.width=width;maskCanvas.height=height;const m=maskCanvas.getContext('2d'),shape=m.createImageData(width,height);
+    for(let i=0;i<mask.length;i++)shape.data[i*4+3]=mask[i];m.putImageData(shape,0,0);
+    placed=null;candidateReady=true;if(painter&&!painter.lost){painter.picture('outline',candidate);painter.picture('mask',maskCanvas);}
   }
-  function cacheArtwork(){
-    overlayReady=false;if(!state.frame||!state.mask)return;
-    const {width,height}=state.frame;overlay.width=width;overlay.height=height;maskCanvas.width=width;maskCanvas.height=height;
-    const m=maskCanvas.getContext('2d'),image=m.createImageData(width,height);
-    for(let i=0;i<state.mask.length;i++){const j=i*4;image.data[j]=255;image.data[j+1]=255;image.data[j+2]=255;image.data[j+3]=state.mask[i];}m.putImageData(image,0,0);
-    const o=overlay.getContext('2d'),size=Math.max(width,height)*placement.scale/100;
-    o.save();o.translate(width*(.5+placement.x/100),height*(.5+placement.y/100));o.rotate(placement.rotation*Math.PI/180);o.drawImage(appliedArtwork,-size/2,-size/2,size,size);o.restore();
-    o.globalCompositeOperation='destination-in';o.drawImage(maskCanvas,0,0);o.globalCompositeOperation='source-over';overlayReady=true;
-  }
+  function cacheArtwork(){if(painter&&!painter.lost)painter.picture('design',appliedArtwork);}
   function tick(timestamp){
     if(state.phase!=='live')return;animation=requestAnimationFrame(tick);
-    // Canvas composition contains matching pixels and overlays. Raw fallback has no overlay.
-    if(timestamp-lastTick<66)return;lastTick=timestamp;
+    if(timestamp-lastTick<30)return;lastTick=timestamp;
     try{
-      if(!readFrame(performance.now())){
+      // While a design is being followed, the next frame waits for the answer to this one.
+      const following=!!state.mask&&!!trackingResult?.valid&&!trackingLost;
+      if(following&&tracker.busy)return;
+      const frame=grab(performance.now());
+      if(!frame){
         const now=performance.now();
-        if(sourceTimestamp&&now-sourceTimestamp>FRESH_MS)previewOnly('frames-stalled','Camera frames stopped verifying, so the outline and design are hidden.');
+        if(sourceTimestamp&&now-grabbedAt>FRESH_MS)previewOnly('frames-stalled','Camera frames stopped arriving, so the outline and design are hidden.');
         else if(!sourceTimestamp&&cameraStarted&&now-cameraStarted>1500)previewOnly('no-verified-frames','This browser is not delivering verifiable camera frames, so object selection is unavailable.','Selection unavailable on this camera feed.');
-        render();syncLive();return;
+        syncLive();return;
       }
       if(cameraStalled){
-        cameraStalled=false;trace('frames-resumed');
-        status(state.frame?'Camera resumed':runtime==='ready'?'Hold Analyze to outline the center object':'Preparing selection…');
+        cameraStalled=false;trace('frames-resumed');if(issue?.kind==='frames')clearIssue();
+        status(state.frame?'Camera resumed':runtime==='ready'?'Tap an object to put a design on it':'Preparing selection…');
         if(runtime==='idle')prepare(state.epoch);ui();
       }else if(runtime==='ready'&&!issue&&statusText==='Waiting for camera frames'){
-        status('Hold Analyze to outline the center object');
+        status('Tap an object to put a design on it');
       }
-      let tracked=false;
-      if(state.frame&&tracker){
-        const frame=trackingFrame(),start=performance.now();
-        tracker.update(frame);trackingResult=tracker.result();timings.trackerMs=ms(performance.now()-start);tracked=true;
-        // Preserve the first correspondence failure even while segmentation is
-        // pending; waiting for its reply can otherwise erase the causal timing.
-        if(!trackingResult.valid&&trackingResult.reason!=='awaiting-mask'&&!failureSnapshot){
-          trace('tracking-failed',{reason:trackingResult.reason});captureFailure('tracking',trackingResult.reason);
-        }
-        if(state.mask&&!trackingResult.valid&&!trackingLost)loseTracking(trackingResult.reason);
-      }
+      const send=!!state.frame&&!trackingLost&&!tracker.busy&&sameShape(frame);
+      if(send&&following){const spare=held;held=staging;staging=spare;track(frame);return;}
+      commit(frame);
+      if(send){if(held.width!==frame.width)held.width=frame.width;if(held.height!==frame.height)held.height=frame.height;held.getContext('2d').drawImage(source,0,0);track(frame);}
       render();syncLive();
-      if(tracked){
-        const d=trackingResult.diagnostics||{};
-        trace('frame',{age:Math.round(performance.now()-sourceTimestamp),cap:timings.captureMs,rb:timings.readbackMs,trk:timings.trackerMs,rnd:timings.renderMs,
-          init:d.initialFeatures??null,surv:d.survivingFeatures??null,masked:d.maskedInitialFeatures??null,inl:d.inliers??null,quad:d.occupiedQuadrants??null,
-          valid:!!trackingResult.valid,reason:trackingResult.reason});
-      }
-    }catch(error){captureError={stage:rejectedFrame==='camera-copy-failed'?'camera-copy':'tracking-or-render',name:error.name};previewOnly('frame-processing-failed','Camera frame processing failed, so selection is paused.');syncLive();}
+    }catch(error){captureError={stage:rejectedFrame==='camera-copy-failed'?'camera-copy':'tracking-or-render',name:error.name,message:String(error.message).slice(0,120)};previewOnly('frame-processing-failed','Camera frame processing failed, so selection is paused.');syncLive();}
   }
 
   // ---------------------------------------------------------------- camera lifecycle
@@ -488,17 +505,16 @@
     if(renderMode!=='synchronized'){rejectTap('frames','no-verified-frames','No verified camera frames at tap time.');return;}
     // Retapping clears any confirmation. A ready, idle worker is reused through its reset
     // protocol; a busy one is terminated. Nothing is queued.
-    confirmed=false;
+    confirmed=false;appliedByUser=false;searching=false;placed=null;
     const reuse=client.ready&&!client.pending;
     if(!reuse)client.close();
     if(!sourceTimestamp||performance.now()-sourceTimestamp>FRESH_MS){if(!readFrame(performance.now())){rejectTap('frames',rejectedFrame||'no-fresh-frame','No fresh camera frame for this tap.');return;}}
     cameraStalled=false;
     const tag=state.select(point,source.width,source.height,sourceOrientation,sourceTimestamp);if(!tag)return;
     snapshot.width=source.width;snapshot.height=source.height;snapshot.getContext('2d').drawImage(source,0,0);
-    trackingResult=null;trackingLost=false;overlayReady=false;candidateReady=false;busy=true;
+    trackingResult=null;trackingLost=false;candidateReady=false;busy=true;
     Object.assign(segmentation,{state:'pending',reason:null,startedAt:performance.now(),latencyMs:null,pixels:0});segmentation.requests++;
-    try{tracker.start({...trackingFrame(),epoch:tag.epoch,frameId:tag.frameId});trackingResult=tracker.result();const d=trackingResult.diagnostics||{};trace('tracker-start',{valid:!!trackingResult.valid,reason:trackingResult.reason,init:d.initialFeatures??null,eligible:d.eligibleCandidates??null});}
-    catch(error){busy=false;segmentation.state='rejected';segmentation.reason='tracker-start-failed';if(tapMarker)tapMarker.state='rejected';loseTracking('tracker-start-failed');return;}
+    tracker.start(trackingFrame(source,sourceTimestamp),tag.epoch).catch(()=>{});
     render();ui();status('Outlining…');
     let image=null;
     try{
@@ -513,36 +529,16 @@
       segmentation.latencyMs=timings.segmentationMs=ms(performance.now()-segmentation.startedAt);segmentation.pixels=pixels;
       trace('mask',{ms:segmentation.latencyMs,px:pixels});
       if(!pixels){rejectTap('segmentation','empty-mask','The tap produced an empty outline.');return;}
-      // Announce nothing until the tracker has actually registered this mask for the tap frame.
-      const registered=tracker.setMask({mask,width:tag.width,height:tag.height,epoch:tag.epoch,frameId:tag.frameId});trackingResult=tracker.result();
-      trace('set-mask',{registered,valid:!!trackingResult.valid,reason:trackingResult.reason});
-      if(!registered){
-        const reason=trackingResult.reason;
-        // A tracker that already failed on the tap frame (e.g. too little texture) refuses the mask.
-        if(reason&&!['awaiting-mask','tracking','not-started'].includes(reason)){
-          segmentation.state='nonempty';segmentation.reason=`tracker-rejected:${reason}`;if(tapMarker)tapMarker.state='rejected';
-          loseTracking(reason,`An outline was found, but live 2D tracking cannot use it: ${humanReason(reason)}.`);return;
-        }
-        rejectTap('segmentation','mask-not-registered','The outline did not match the current tap frame and was discarded.');return;
-      }
-      if(!state.accept(tag,mask))return;
-      segmentation.state='nonempty';buildCandidate(mask,tag.width,tag.height);cacheArtwork();
-      // Success requires the same gate that draws the outline and offers "Use object".
-      if(!freshResult()){
-        if(tapMarker)tapMarker.state='rejected';
-        if(issue?.kind==='frames'){
-          // Keep the earlier frame evidence; trackingLost and the mask stay as they are.
-          setIssue('frames',issue.reason,`${issue.detail} A later outline belongs to that lost selection.`,issue.short);ui();
-        }else{
-          const reason=!trackingResult.valid?trackingResult.reason:trackingLost?'tracking-lost-before-outline':renderMode!=='synchronized'?'no-verified-frames':'stale-after-segmentation';
-          const why=!trackingResult.valid?humanReason(reason):trackingLost?'tracking was already lost while outlining':renderMode!=='synchronized'?'camera frames were not verified when the outline arrived':'the frame went stale while outlining';
-          loseTracking(reason,`An outline was found, but live 2D tracking cannot hold it: ${why}.`);
-        }
-      }else{tapMarker=null;status('Outline found');}
-      render();
+      // Announce nothing until the tracker has taken this outline for the tapped frame.
+      const taken=await tracker.setMask({mask,width:tag.width,height:tag.height,point});
+      if(!taken||!state.accept(tag,mask))return;
+      segmentation.state='nonempty';trackingResult=taken;trace('set-mask',{valid:!!taken.valid,reason:taken.reason});
+      if(FATAL.has(taken.reason)){segmentation.reason=`tracker-rejected:${taken.reason}`;if(tapMarker)tapMarker.state='rejected';loseTracking(taken.reason,`An outline was found, but it cannot be followed: ${humanReason(taken.reason)}.`);return;}
+      buildCandidate(mask,tag.width,tag.height);searching=!taken.valid;
+      status(searching?'Point at the object again':'Outline found');render();
     }catch(error){
       if(state.accepts(tag)){
-        selectionError=error.message;trackingResult=null;overlayReady=false;candidateReady=false;
+        selectionError=error.message;trackingResult=null;candidateReady=false;
         if(!client.ready)runtime='unavailable';
         rejectTap('segmentation','segmentation-failed',`No outline: ${error.message}`);
       }
@@ -552,7 +548,7 @@
   function confirmSelection(){
     if(confirmed&&freshResult())return true;
     if(!canConfirm()){status(state.mask?'Hold the object in view.':'Analyze an object first.');ui();return false;}
-    confirmed=true;trace('confirm');cacheArtwork();render();status('Selected. Add a design.');ui();return true;
+    confirmed=true;appliedByUser=true;trace('confirm');commitArtwork();status('Drag to move it, pinch to resize');return true;
   }
 
   // ---------------------------------------------------------------- Analyze hold (deliberate, once per hold)
@@ -690,7 +686,7 @@
         const unsupported=parsed.unsupportedWords;
         const note=unsupported.length?`Not drawn: ${unsupported.slice(0,6).join(', ')}${unsupported.length>6?'…':''}. Only pattern, colors and text are drawn.`:parsed.warnings[0]||'';
         promptStatus('');$('phone-prompt').blur();generateReturn='camera';trace('generated');
-        revealArtwork(note,{title:'Design generated'});
+        revealArtwork(note,{title:'Design generated'});if(confirmed)commitArtwork();
       }else{promptStatus(parsed.warnings.join(' '));cacheArtwork();render();ui();}
     }catch(error){promptStatus(error.message,true);}
   }
@@ -710,7 +706,7 @@
       finally{raster.canvas.width=1;raster.canvas.height=1;}
       artworkSource='raster';rasterName=raster.name;pendingRevision=++revisionSerial;
       addHistory(`Imported ${raster.name}`,`${raster.sourceWidth}×${raster.sourceHeight} fitted to 1024 px, transparency kept`);
-      status('Image opened');generateReturn='camera';revealArtwork('',{title:'Design uploaded'});return true;
+      status('Image opened');generateReturn='camera';revealArtwork('',{title:'Design uploaded'});if(confirmed)commitArtwork();return true;
     }catch(error){status(`Upload failed: ${error.message}`,true);return false;}
   }
   function chooseUpload(){if(surface==='chooser')setSurface('camera');$('design-file').click();}
@@ -729,7 +725,29 @@
 
   // ---------------------------------------------------------------- events
   function pointerPoint(event){return PhoneSelection.coverPointInCanvas(event.clientX,event.clientY,scene.getBoundingClientRect(),scene.width,scene.height);}
-  scene.addEventListener('pointerdown',event=>{if(event.button!==0||surface!=='camera')return;const point=pointerPoint(event);if(point)select(point);});
+  // Before a design is on: a tap picks the object. After: fingers move, resize and turn the design.
+  const fingers=new Map();
+  const attached=()=>confirmed&&appliedByUser&&!trackingLost;
+  function grip(){
+    const [a,b]=[...fingers.values()],middle=b?{x:(a.x+b.x)/2,y:(a.y+b.y)/2}:a,p=PhoneSelection.coverPointInCanvas(middle.x,middle.y,scene.getBoundingClientRect(),scene.width,scene.height);
+    return {at:p&&placed&&freshResult()?placed.locate(p.x*tracking.width,p.y*tracking.height,trackingResult.state):null,apart:b?Math.hypot(b.x-a.x,b.y-a.y):0,angle:b?Math.atan2(b.y-a.y,b.x-a.x):0,count:fingers.size};
+  }
+  let gripped=null;
+  scene.addEventListener('pointerdown',event=>{
+    if(event.button!==0||surface!=='camera')return;
+    if(attached()){event.preventDefault();if(fingers.size<2){fingers.set(event.pointerId,{x:event.clientX,y:event.clientY});try{scene.setPointerCapture(event.pointerId);}catch(ignored){}gripped=grip();}return;}
+    const point=pointerPoint(event);if(point)select(point);
+  });
+  scene.addEventListener('pointermove',event=>{
+    const finger=fingers.get(event.pointerId);if(!finger||!attached())return;finger.x=event.clientX;finger.y=event.clientY;
+    const now=grip(),was=gripped,limit=(v,low,high)=>Math.max(low,Math.min(high,v));
+    if(was&&was.at&&now.at&&was.count===now.count){
+      placement.x=limit(placement.x+(now.at[0]-was.at[0])*100,-150,150);placement.y=limit(placement.y+(now.at[1]-was.at[1])*100,-150,150);
+      if(was.apart>10&&now.apart>10){placement.scale=limit(placement.scale*now.apart/was.apart,10,250);let turn=(now.angle-was.angle)*180/Math.PI;turn-=360*Math.round(turn/360);placement.rotation+=turn;placement.rotation-=360*Math.round(placement.rotation/360);}
+    }
+    gripped=now;placementControls();
+  });
+  for(const type of ['pointerup','pointercancel','lostpointercapture'])scene.addEventListener(type,event=>{if(fingers.delete(event.pointerId))gripped=fingers.size?grip():null;});
   // Raw fallback: the tap is acknowledged and its real reason (no verified frames) is recorded.
   video.addEventListener('pointerdown',event=>{
     if(event.button!==0||state.phase!=='live'||surface!=='camera')return;
@@ -811,9 +829,9 @@
     if(!confirmed||!freshResult()){status(confirmed?'Hold the object in view.':'Analyze an object, then Use object.');ui();return;}
     commitArtwork();appliedByUser=true;trace('apply');cacheArtwork();render();ui();$('preview-status').textContent='Applied';status('Design applied');
   };
-  function placementControls(){for(const key of ['x','y','scale','rotation','opacity']){$(`placement-${key}`).value=placement[key];$(`placement-${key}-value`).textContent=`${placement[key]}${key==='rotation'?'°':'%'}`;}cacheArtwork();render();}
+  function placementControls(){for(const key of ['x','y','scale','rotation','opacity']){$(`placement-${key}`).value=placement[key];$(`placement-${key}-value`).textContent=`${Math.round(placement[key])}${key==='rotation'?'°':'%'}`;}render();}
   for(const key of ['x','y','scale','rotation','opacity'])$(`placement-${key}`).oninput=event=>{placement[key]=Number(event.target.value);placementControls();};
-  $('center-artwork').onclick=()=>{placement={x:0,y:0,scale:100,rotation:0,opacity:80};placementControls();};
+  $('center-artwork').onclick=()=>{placement={x:0,y:0,scale:100,rotation:0,opacity:92};placementControls();};
   function download(canvas,name){canvas.toBlob(blob=>{if(!blob){status('PNG export is unavailable.',true);return;}const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),30000);},'image/png');}
   $('export-artwork').onclick=()=>download(artwork,'visualizeit-artwork.png');
   $('back-to-studio').onclick=event=>{
@@ -824,25 +842,29 @@
     try{
       const transfer={schema:'visualizeit_studio_return_v1',recipe:DesignEngine.normalizeRecipe(recipe),prompt:recipePrompt};
       sessionStorage.setItem('visualizeit_studio_return_v1',JSON.stringify(transfer));
-      location.assign('/');
+      location.assign('./');
     }catch(error){status('Could not transfer artwork. Save its PNG instead.',true);}
   };
-  $('export-mockup').onclick=()=>{if(!freshResult()){status('Reselect an object before saving a preview.',true);return;}render();const exported=document.createElement('canvas');exported.width=scene.width;exported.height=scene.height;exported.getContext('2d').drawImage(scene,0,0);download(exported,'visualizeit-camera-2d-preview.png');};
+  $('export-mockup').onclick=()=>{if(!freshResult()){status('Reselect an object before saving a preview.',true);return;}render();const exported=document.createElement('canvas');exported.width=scene.width;exported.height=scene.height;exported.getContext('2d').drawImage(scene,0,0);download(exported,'visualizeit-camera-preview.png');};
   $('phone-prompt-form').onsubmit=generate;
   const sheet=$('artwork-options');$('open-settings').onclick=()=>{menuOpen=false;ui();sheet.showModal();};$('close-settings').onclick=()=>sheet.close();
   sheet.addEventListener('click',event=>{if(event.target===sheet){const rect=sheet.getBoundingClientRect();if(event.clientY<rect.top||event.clientX<rect.left||event.clientX>rect.right)sheet.close();}});
   document.addEventListener('visibilitychange',()=>{if(document.hidden){releaseAnalyze();cancel();status('Camera stopped while hidden.');}});
   root.addEventListener('pagehide',()=>{cancel();releaseKeyboard();releaseKeyboard=()=>{};});
   root.addEventListener('pageshow',event=>{if(event.persisted){releaseKeyboard();releaseKeyboard=G.bindKeyboardInset(root,document.documentElement);}});
+  document.addEventListener('touchstart',()=>{},{passive:true}); // iOS shows :active styles only with a touch listener
   root.addEventListener('resize',ui);
   if(G.shouldShowHomeScreenHint(root))$('home-screen-help').hidden=false;
+
+  // Built by tools/build_phone_site.py: keep the files on the phone.
+  if(body.classList.contains('hosted'))navigator.serviceWorker?.register('phone-offline.js').catch(()=>{});
 
   // Only an explicitly transferred artwork recipe crosses pages. Camera pixels,
   // masks and imported images are kept in memory, never in storage or requests.
   let imported=false;
   try{const handoff=sessionStorage.getItem('visualizeit_camera_recipe_v1');if(handoff){sessionStorage.removeItem('visualizeit_camera_recipe_v1');const transfer=JSON.parse(handoff);recipe=DesignEngine.normalizeRecipe(transfer.recipe||transfer);DesignEngine.draw(artwork,recipe);imported=true;$('phone-prompt').value=typeof transfer.prompt==='string'&&transfer.prompt.length<=500?transfer.prompt:`${recipe.pattern} ${recipe.colors.join(' and ')} scale ${recipe.scale} rotation ${recipe.rotation_deg} seed ${recipe.seed}${recipe.text?` text ${recipe.text}`:''}`;recipePrompt=$('phone-prompt').value;promptStatus('Studio artwork transferred on this device.');}}catch(error){promptStatus(`Artwork transfer unavailable: ${error.message}`,true);}
   root.PhoneCamera={initialize:start,process:select,select,confirmSelection,importFile,reset:cancel,close:cancel,selection:state,tracker,diagnostics,copyDiagnostics,
-    openSurface,closeSurface,surface:()=>surface,workbenchArtwork,
+    openSurface,closeSurface,surface:()=>surface,serverKey:()=>serverKey,workbenchArtwork,
     analyze:Object.freeze({press:()=>pressAnalyze('api'),release:releaseAnalyze,held:()=>analyzeHeld}),
     ideaHelper:Object.freeze({respond,brief:()=>JSON.parse(JSON.stringify(brief)),briefText,messages:()=>chatMessages.map(m=>({...m}))}),
     selectionState:()=>Object.freeze({segmentation:segmentation.state,segmentationReason:segmentation.reason,maskPixels:segmentation.pixels,

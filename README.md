@@ -34,6 +34,25 @@ Run `.\.venv\Scripts\python.exe scripts\check_studio_camera.py` for a synthetic 
 
 To verify the local server, renderer and playback cache, run `.\.venv\Scripts\python.exe -m unittest bench.test_studio_server bench.test_recorded_cache bench.test_gpu_overlay` in a separate terminal. Prepared playback uses cached measurements and cannot establish live-camera speed.
 
+## Draw designs with AI
+
+The built-in shapes are free and work offline, but they only cover crowns, gems, stars, badges and simple patterns. To draw anything you can describe, Studio can use OpenAI's image model (`gpt-image-2.6-flare`).
+
+1. Create a key at [platform.openai.com/api-keys](https://platform.openai.com/api-keys) and add a few dollars of credit. A ChatGPT subscription does not cover this. At December 2026 prices each design costs about 5 cents.
+2. In PowerShell, run `setx OPENAI_API_KEY "your-key"`. Close every terminal, then start Studio again. Never put the key in a file inside this repository.
+3. In **Customize your design**, choose **AI drawing**. Describe the design, pick what it is for, and choose how many options you want. Put words that must appear in quotes.
+4. Click the option you like to place it on the object. **Redraw with this change** alters the chosen one, for example "make the background navy".
+
+Stickers come with a see-through background. Labels, covers and patterns fill their whole shape. Descriptions, and the chosen design when you ask for a change, are sent to OpenAI; camera pictures are not. Every design is saved at full size in `.cache/designs`.
+
+On a phone, start the phone page on the same computer, scan its code, then tap **Design** and **Generate**. The key stays on the computer and is never sent to the phone. Only a phone that scanned the code can draw, and one run of the phone page draws at most 60 pictures.
+
+For a recorded video, add `--kind sticker`, `label`, `cover` or `pattern` to `--prompt`:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\map_video.py --video walk.mp4 --prompt 'coffee label with a sleepy owl, saying "Night Owl"' --kind label --output mapped.mp4
+```
+
 ## Put a design into a recorded video
 
 Film a still object while you walk around it. Install two more packages once:
@@ -42,7 +61,7 @@ Film a still object while you walk around it. Install two more packages once:
 .\.venv\Scripts\python.exe -m pip install pycolmap imageio-ffmpeg
 ```
 
-Start Studio, choose **Use a recorded video** (or open `/video` on the same address), upload the clip, tap the object and choose a design. Clips can be up to 90 seconds and take up to two minutes. Solving the camera starts during your choice of spot and design, so most of the wait is over by the time you press **Make the video**. The work happens on the computer running Studio; uploads and results stay in `.cache/video-studio` and are removed when Studio closes. After a result, moving or changing the design on the same moment is much quicker, because the camera is already solved.
+Start Studio, choose **Use a recorded video** (or open `/video` on the same address), or **Use a recorded video** in the phone page's menu, upload the clip, tap the object and choose a design. Clips can be up to 90 seconds and take up to two minutes. Solving the camera starts during your choice of spot and design, so most of the wait is over by the time you press **Make the video**. The work happens on the computer running Studio; uploads and results stay in `.cache/video-studio` and are removed when Studio closes. After a result, moving or changing the design on the same moment is much quicker, because the camera is already solved.
 
 The same thing from the command line:
 
@@ -50,7 +69,7 @@ The same thing from the command line:
 .\.venv\Scripts\python.exe scripts\map_video.py --video walk.mp4 --design logo.png --output mapped.mp4
 ```
 
-Click the object and press Enter. The design lines up with the clicked side's edges, wraps around a bottle where you clicked, or follows a curved shape such as a shoe. To choose the area yourself, draw a box instead. Without the window, use `--click 0.5,0.4` or `--box 0.3,0.2,0.7,0.8`. If a click picks up only a picture printed on the object, click a plainer spot, or pass a rough `--box` with `--snap` to line up with the edges inside it. `--shape` forces `planar` or `cylinder`. Use `--prompt "neon shield"` instead of `--design` to generate a design. `--frame`, `--scale`, `--dx`, `--dy` and `--rotate` adjust the placement. The design takes on the shadows, glare, brightness and movement blur of the object under it, and its colours shift to match the light and tones around it. `--color-match 0.5` shifts them less, which helps with brand colours, and `--no-shading` leaves the design untouched. The output keeps the original sound. ffmpeg comes from PATH or from `imageio-ffmpeg`; without either, the video is silent and most browsers cannot play it.
+Click the object and press Enter. The design lines up with the clicked side's edges, wraps around a bottle where you clicked, or follows a curved shape such as a shoe. To choose the area yourself, draw a box instead. Without the window, use `--click 0.5,0.4` or `--box 0.3,0.2,0.7,0.8`. If a click picks up only a picture printed on the object, click a plainer spot, or pass a rough `--box` with `--snap` to line up with the edges inside it. `--shape` forces `planar` or `cylinder`. Use `--prompt "neon shield"` instead of `--design` to generate a design from the built-in shapes. `--frame`, `--scale`, `--dx`, `--dy` and `--rotate` adjust the placement. The design takes on the shadows, glare, brightness and movement blur of the object under it, and its colours shift to match the light and tones around it. `--color-match 0.5` shifts them less, which helps with brand colours, and `--no-shading` leaves the design untouched. The output keeps the original sound. ffmpeg comes from PATH or from `imageio-ffmpeg`; without either, the video is silent and most browsers cannot play it.
 
 This path (`bench/video_map.py`) solves the camera movement from the whole scene, so the object needs only a little visible detail. It then locks the design to the object's own print in every frame, and finds the place again after the object has been out of view. Quick jerks that throw the object out of the frame and back are fine too, though the design can be missing or slightly off in the few most blurred frames. It assumes the object and most of the background stay still. It does not yet handle a moving object, cloth that changes shape, or hands passing in front of the design. Shading is measured from changes over the clip, so light that never changes is partly a guess, and small sharp highlights come out softer.
 
@@ -59,6 +78,25 @@ This path (`bench/video_map.py`) solves the camera movement from the whole scene
 While choosing a target, click the object instead of drawing a box. Click the same spot again to step out from a printed picture to the whole cover. With the camera running, turn on **Hand control**, pinch thumb and index finger to hold the design and move your hand to slide it. Pinch with both hands to resize and turn it. A closed fist also holds. Let go to leave the design there.
 
 The click and hand models (6 MB and 8 MB, from Google MediaPipe) download on first use to `~/.cache/visualizeit`, or to the folder in `VISUALIZEIT_MODELS`. They run on your computer; camera pictures are not uploaded. Hand control has been tested on photos and a simulated camera, not yet with a physical one.
+
+## Phone camera
+
+Point a phone at a printed object, tap it and press **Use object**. The design stays on that side while you walk around it, and comes back after the object has been out of view.
+
+On Windows, double-click **[Start_VisualizeIT_Phone.bat](Start_VisualizeIT_Phone.bat)**. Elsewhere:
+
+```
+pip install cryptography segno
+python scripts/run_phone.py
+```
+
+1. Connect the phone to the same Wi-Fi as the computer and scan the QR code.
+2. The phone warns about the certificate once, because your own computer made it. Continue to the page.
+3. Press **Open camera**, tap a printed part of the object, then press **Use object**. Drag, pinch or twist to adjust the design.
+
+If the page does not open, allow Python through the Windows firewall for private networks. If Wi-Fi blocks devices from each other or the phone refuses the camera, install [cloudflared](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/) and add `--tunnel`. That link is public while the window is open.
+
+Everything runs in the phone's browser and camera pictures are not uploaded. `python -m tools.build_phone_site` builds the page as plain files, so it can be hosted and used with no computer. Plain, clear and shiny objects are often lost, and it has not been tried on a physical phone yet. See [phone camera details and results](docs/phone-camera.md).
 
 ## Build the Studio ZIP
 

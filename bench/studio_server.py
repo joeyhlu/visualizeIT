@@ -26,6 +26,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from . import design_ai
 from .design_generator import GeneratedAsset, asset_from_image, asset_from_mesh_bytes, asset_from_prompt, provider_from_env
 from .gpu_model_overlay import (GpuModelOverlayCompositor, SurfaceMount, _apply_mount_geometry,
                                 _arc_triangles, _mount_transform, _shadow_patch)
@@ -393,7 +394,8 @@ def _validate_capture_time(timestamp_s, previous=None):
 class StudioEngine:
     """One shared workspace. Only the GL worker owns or calls a LiveARSession."""
 
-    def __init__(self, cache_root=DEFAULT_CACHE):
+    def __init__(self, cache_root=DEFAULT_CACHE, designs=design_ai.DESIGNS):
+        self.designs = Path(designs)
         self._clips = _discover(Path(cache_root))
         self.current_asset: GeneratedAsset
         self._placement = PlacementConfig()
@@ -510,7 +512,7 @@ class StudioEngine:
         return dict(clips=[c.info() for c in self._clips.values()], asset=self._asset_info.copy(),
                     target_mode=self._mode, telemetry=self._telemetry(),
                     placement=_placement_info(self._placement),
-                    ai_provider_available=provider_from_env() is not None)
+                    ai_provider_available=provider_from_env() is not None, ai_drawing=design_ai.available())
 
     def _telemetry(self):
         if self._index < 0:
@@ -541,6 +543,30 @@ class StudioEngine:
             raise ValueError('Expected a prompt of up to 2048 characters')
         self._install_asset(asset_from_prompt(prompt, mode=mode, size_m=size_m, depth_m=depth_m,
                                               use_env_provider=bool(use_env_provider)))
+        return self._asset_response()
+
+    # Drawing takes many seconds, so it stays off the graphics thread and live tracking carries on.
+    def draw_designs(self, prompt: str, *, kind='sticker', count=1, change_id=None) -> dict:
+        change = None
+        if change_id is not None:
+            path, kind = design_ai.find(change_id, self.designs)
+            change = path.read_bytes()
+        pictures = design_ai.draw(prompt, kind, count=count, change=change)
+        return {'designs': [design_ai.preview(p) for p in design_ai.save(pictures, kind, self.designs)]}
+
+    def recent_designs(self) -> dict:
+        return {'designs': design_ai.recent(self.designs)}
+
+    def design_file(self, design_id):
+        return design_ai.find(design_id, self.designs)[0].read_bytes()
+
+    @_on_gl_thread
+    def use_design(self, design_id: str, *, mode='decal_2d', size_m=.065, depth_m=.012) -> dict:
+        path, _ = design_ai.find(design_id, self.designs)
+        art = design_ai.trimmed(design_ai.read_rgba(path.read_bytes()))
+        asset = asset_from_image(art, mode=mode, size_m=size_m, depth_m=depth_m, resolution=1024, remove_bg=False)
+        asset.metadata['design_id'] = design_id
+        self._install_asset(asset)
         return self._asset_response()
 
     @_on_gl_thread
@@ -1031,6 +1057,7 @@ class StudioEngine:
 
 _ROUTES = {'/api/generate/prompt': 'generate_from_prompt', '/api/generate/image': 'generate_from_image',
            '/api/generate/mesh': 'generate_from_mesh',
+           '/api/design/draw': 'draw_designs', '/api/design/use': 'use_design',
            '/api/session/cad': 'start_cad_clip', '/api/session/instant': 'start_instant_target',
            '/api/session/prepare': 'prepare', '/api/session/prepare_step': 'prepare_step',
            '/api/session/prepare_cancel': 'prepare_cancel',
@@ -1143,6 +1170,11 @@ class _StudioHandler(BaseHTTPRequestHandler):
                 return self._send(UI_PATH.read_bytes(), 'text/html; charset=utf-8')
             if url.path == '/api/status':
                 return self._json(engine.status())
+            if url.path == '/api/design/recent':
+                return self._json(engine.recent_designs())
+            if url.path == '/api/design/file':
+                design_id = parse_qs(url.query).get('id', [''])[0]
+                return self._send(engine.design_file(design_id), 'image/png', name=f'{design_id}.png')
             if url.path == '/api/asset/mesh_data':
                 return self._json(engine.mesh_data())
             if url.path == '/api/snapshot':
@@ -1227,11 +1259,12 @@ class _StudioServer(ThreadingHTTPServer):
             self.videos.close()
 
 
-def create_studio_server(host='127.0.0.1', port=8765, cache_root=DEFAULT_CACHE) -> tuple[ThreadingHTTPServer, StudioEngine]:
+def create_studio_server(host='127.0.0.1', port=8765, cache_root=DEFAULT_CACHE,
+                         designs=design_ai.DESIGNS) -> tuple[ThreadingHTTPServer, StudioEngine]:
     """Bind the HTTP listener. Caller owns server_close() and engine.close()."""
     server = _StudioServer((host, port), _StudioHandler)
     try:
-        server.engine = StudioEngine(cache_root)
+        server.engine = StudioEngine(cache_root, designs)
         server.videos = VideoStudio(current_design=lambda: server.engine.export_asset('png')[0])
     except BaseException:
         server.server_close()

@@ -22,6 +22,8 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from .design_ai import MODEL
+
 
 @dataclass
 class GeneratedAsset:
@@ -402,6 +404,7 @@ class _PromptDesign:
     colors: tuple[str, ...]
     rotation: float
     framed: bool
+    ignored: str      # words that only ended up as lettering on a badge
 
 
 def _prompt_design(prompt: str) -> _PromptDesign:
@@ -432,12 +435,15 @@ def _prompt_design(prompt: str) -> _PromptDesign:
     matches = [key for key, aliases in _ARCHETYPE_WORDS.items() if word_set.intersection(aliases.split())]
     archetype = next((key for key in matches if pattern and key in _SCULPTURE_BUILDERS), next(iter(matches), 'badge'))
     palette = next((key for key, aliases in _PALETTE_WORDS.items() if word_set.intersection(aliases.split())), "ink")
-    if label is None:
+    ignored = ''
+    if label is None or not (matches or pattern):
         keywords = _DESCRIPTORS | _NAMED_COLORS.keys() | {w for aliases in (*_ARCHETYPE_WORDS.values(), *_PALETTE_WORDS.values())
                                                           for w in aliases.split()}
-        label = '' if pattern else ' '.join(word for word in words if word.casefold() not in keywords)
+        ignored = '' if pattern else ' '.join(word for word in words if word.casefold() not in keywords)
+        label = ignored if label is None else label
+        ignored = '' if matches else ignored
     return _PromptDesign(archetype, palette, ' '.join(label.split())[:40], pattern, tuple(colors), rotation,
-                         bool(word_set & {'badge', 'badges', 'frame', 'framed', 'rounded'}))
+                         bool(word_set & {'badge', 'badges', 'frame', 'framed', 'rounded'}), ignored)
 
 
 def _pattern_artwork(design: _PromptDesign, colors: tuple[str, ...], n: int) -> np.ndarray:
@@ -970,7 +976,7 @@ def _request_bytes(endpoint: str, token: str, payload: dict[str, str], accept: s
         return response.read()
 
 
-def openai_image_provider(*, api_key: str | None = None, model: str = "gpt-image-1",
+def openai_image_provider(*, api_key: str | None = None, model: str = MODEL,
                           size: str = "1024x1024", timeout_s: float = 45.0) -> Callable[[str], np.ndarray]:
     """Create an OpenAI Images provider using an explicit key or OPENAI_API_KEY."""
     api_key = api_key or os.environ.get("OPENAI_API_KEY")
@@ -1070,7 +1076,7 @@ def asset_from_prompt(prompt: str, *, mode: str = "model_3d", size_m: float = 0.
             mesh = extrude_rgba_to_mesh(art, size_m=size_m, depth_m=depth_m, grid_res=48 if pattern else 72)
     return GeneratedAsset(mode, "prompt", prompt, art, *mesh, size_m=size_m,
                           metadata={"archetype": archetype, "palette": palette, "label": label,
-                                    "generator": generator, "image_provider": False,
+                                    "generator": generator, "image_provider": False, "ignored": design.ignored,
                                     "use_texture_rgba": generator == "relief", **extra})
 
 

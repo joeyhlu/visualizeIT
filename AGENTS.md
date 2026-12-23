@@ -13,6 +13,10 @@ These are proposed investigations. Keep each change small enough to attribute it
 3. **Keep tracking through the next turn.** Check why T frame 29 often misses the deadline and why 34 remains withheld. Compare the support at 26 with S, where Chrome showed 27–34. Then revisit Corn 27 and orange juice 25/27–29, which passed at the fixed clock and missed on T. Measure recovery after returning to the original face.
 4. **Validate on a physical camera with the user.** The user must initiate camera access. Check steady hold, translation, gradual and fast rotation, occlusion, return, a different face and a stalled stream. Record device, resolution, latency, coverage and visible failures. Until then, describe the evidence as recorded-camera or synthetic.
 
+## Phone page
+
+`bench/web/design-studio/phone*.js` is the phone version: everything runs in the browser. Try tracker changes on the whole page with recorded walk-arounds as the camera, one run at a time, since parallel runs slow tracking and change the result. Files a phone needs go in `PHONE_STATIC` with relative URLs, so that `tools/build_phone_site.py` can host them. See [docs/phone-camera.md](docs/phone-camera.md).
+
 ## Recorded video
 
 `scripts/map_video.py` and `bench/video_map.py` map a recorded walk-around without the live tracker: full-frame optical flow, a COLMAP camera solve, a plane, cylinder or free-form surface on the selected object, then a rendered design. `run_live_tracker.py --output` is the older path. `bench/video_studio.py` puts this behind an upload page (`bench/web/video/`) that the desktop Studio and the phone server share through `VideoStudio.handle`. When changing the surface fit, look at rendered frames as well as scores: a design at the wrong depth can still move smoothly. Fit only points seen near the selected frame, because later views add points behind the object. Never smooth the camera poses: averaging them drags the design behind a shaking camera. `SurfaceLock` corrects drift against the object's own print instead. After a click, `bench/object_shape.py` measures thousands of depths from several views, because the camera solve leaves too few points on plain things such as a leather camera. When the object rarely matches its own print, `SurfaceLock` drops its corrections: on shiny things they follow reflections. Quick turns: solve the scene from calm, sharp keyframes only, then place blurred frames against it (`_fill_in`). `_bridge` joins stretches filmed from different sides; it must use every spot once, or rows of identical shelf holes join unrelated footage. Judge results in close-up strips, not small full frames. Tests: `python -m unittest bench.test_video_map bench.test_pick_object bench.test_object_shape bench.test_video_studio`.
@@ -24,6 +28,10 @@ Speed: time changes back to back with the previous commit on the same idle machi
 ## Click and hand control
 
 `bench/pick_object.py` turns a click into an outline, a flat or round shape and squared-up edges. `bench/hand_control.py` finds hands and turns pinches into placement. Both run MediaPipe models through OpenCV, so neither needs the `mediapipe` package. Studio serves them at `/api/pick` and `/api/hands`. The hand models run in a separate one-core process: running them inside the server took processor time from live tracking and caused `LOST`. Compare live tracking with Hand control on and off after changing it. Tests: `python -m unittest bench.test_hand_control`.
+
+## Generated designs
+
+`bench/design_ai.py` draws designs with OpenAI; `bench/design_generator.py` holds the free built-in shapes. Every call costs the owner money, so never call it without being asked, and keep saving each picture before using it. Drawing runs outside the graphics thread, or live tracking would freeze. Never remove the background of a label, cover or pattern: their plain edges belong to the design. OpenAI retires models (`gpt-image-1` stopped working in October 2026), so check `MODEL` first if drawing fails. The phone page reaches it through `tools/phone_designs.py` and `bench/web/design-studio/phone-ai.js`: the key never leaves the computer, every route checks the QR code's key, and drawings are polled because a phone or tunnel drops long requests. Tests use stand-in replies: `python -m unittest bench.test_design_ai tools.test_phone_designs`.
 
 ## What shipped
 

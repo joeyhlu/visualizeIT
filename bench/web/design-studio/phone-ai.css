@@ -1,0 +1,19 @@
+/* AI drawing in the Generate sheet. Added by phone-ai.js only when the computer offers it.
+   Sizes and colours come from phone.css. */
+.ai-choice{display:flex;border-radius:var(--corner);background:var(--well)}
+.glass-camera .ai-choice button{flex:1 1 0;min-width:0;min-height:var(--tap);padding:0;border:4px solid transparent;border-radius:var(--corner);font-size:14px;font-weight:500;color:#fff}
+.glass-camera .ai-choice button[aria-pressed="true"]{background:var(--picked) padding-box}
+.ai-modes{margin-bottom:12px}
+.ai-title{font-size:13px;font-weight:500;color:var(--muted);margin:20px 0 8px!important}
+.ai-inline{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-top:12px}
+.ai-inline .ai-title{margin:0!important}
+.ai-inline .ai-choice{width:176px}
+.ai-options{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.glass-camera .ai-options button{aspect-ratio:1;min-width:0;padding:4px;border:2px solid transparent;border-radius:var(--corner);background:var(--well)}
+.glass-camera .ai-options button[aria-pressed="true"]{border-color:#fff}
+.ai-options img{display:block;width:100%;height:100%;object-fit:contain}
+.ai-change{display:grid;grid-template-columns:1fr auto;gap:8px;margin-top:12px}
+.glass-camera .ai-change input{min-width:0;min-height:var(--tap);padding:0 12px;border-radius:var(--corner);border:1px solid transparent;background:var(--well);color:#fff;font-size:16px}
+.glass-camera .ai-change button{min-height:var(--tap);padding:0 16px;border-radius:var(--corner);background:var(--well);color:#fff;font-size:15px;font-weight:600}
+@media (max-width:360px){.glass-camera .ai-choice button{font-size:13px;border-width:4px 2px}}
+.ai-hidden{display:none!important}
