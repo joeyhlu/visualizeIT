@@ -855,6 +855,9 @@
   root.addEventListener('resize',ui);
   if(G.shouldShowHomeScreenHint(root))$('home-screen-help').hidden=false;
 
+  // Built by tools/build_phone_site.py: keep the files on the phone.
+  if(body.classList.contains('hosted'))navigator.serviceWorker?.register('phone-offline.js').catch(()=>{});
+
   // Only an explicitly transferred artwork recipe crosses pages. Camera pixels,
   // masks and imported images are kept in memory, never in storage or requests.
   let imported=false;

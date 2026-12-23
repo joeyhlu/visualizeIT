@@ -16,7 +16,7 @@ async page=>{
       if(image instanceof HTMLVideoElement&&__iphoneDebug.drawFailure)throw new DOMException('Manufactured camera copy failure','InvalidStateError');
       return draw.call(this,image,...args);
     };
-    window.Worker=class{
+    const TrackWorker=window.Worker;window.Worker=class{constructor(url){if(String(url).includes('phone-track-worker'))return new TrackWorker(url);}
       postMessage(d){if(d.type==='initialize'||d.type==='reset')setTimeout(()=>{if(!this.closed)this.onmessage?.({data:{id:d.id,epoch:d.epoch,type:d.type==='initialize'?'ready':'reset'}});},10);
         else if(d.type==='process'){d.image?.close();setTimeout(()=>{if(!this.closed)this.onmessage?.({data:{id:d.id,epoch:d.epoch,type:'mask',tag:d.tag,mask:new Uint8Array(d.tag.width*d.tag.height).buffer}});},200);}}
       terminate(){this.closed=true;}
