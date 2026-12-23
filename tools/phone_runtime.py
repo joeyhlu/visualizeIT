@@ -33,7 +33,6 @@ ARCHIVES = {                            # URL: (npm sha512, {served name: member
     MEDIAPIPE: ('jwntgT5tzDrKOkqg6xNDNpRcTUnGvmylZE5DFnzPXossiWOIDdZX+C81LI75hlXhsG58YZW+lGzcmjH1qrQE/Q==',
                 {name: name for name in (
                     'vision_bundle.mjs', 'wasm/vision_wasm_internal.js', 'wasm/vision_wasm_internal.wasm',
-                    'wasm/vision_wasm_module_internal.js', 'wasm/vision_wasm_module_internal.wasm',
                     'wasm/vision_wasm_nosimd_internal.js', 'wasm/vision_wasm_nosimd_internal.wasm')}),
     OPENCV: ('LtTaph9v/HqLPXEg3m1xs2h7QJh10pUpuDT0nj8g77lelWnTwwQrehtd+fXElLOdrkqc4Fea6Z/sJBvEJLYPfw==',
              {'opencv.js': 'dist/opencv.js'}),
@@ -42,8 +41,6 @@ ASSETS = {                              # served name: (bytes, sha256)
     'vision_bundle.mjs': (156139, 'a84921e02321e582484c1f8126d344b5f33b791fa09c640a52e20ee8632068f1'),
     'wasm/vision_wasm_internal.js': (334128, '6522286aa32dd93eff17c3da002b0649516f87abfec7a80b5bfe5c9625caa5f8'),
     'wasm/vision_wasm_internal.wasm': (13519922, '0e101a010e262ef8e78f22e3c95b60a9705fd06962753c9acd6356d9fb56b7bd'),
-    'wasm/vision_wasm_module_internal.js': (334166, '539a4386fd12d0723d6e900ec80467d168ba7290dda2f79e77a2181b8e906115'),
-    'wasm/vision_wasm_module_internal.wasm': (13519940, '3b57e4b55ac6346bf940212e3e11250b308a6a474077385e2f527b119cf74525'),
     'wasm/vision_wasm_nosimd_internal.js': (333931, '942654dbdcebce08ea039af23d18e58bebf23c8607d74023d2df7071c8a7b638'),
     'wasm/vision_wasm_nosimd_internal.wasm': (12627509, 'c9b1b69bb87baf9e529254d8559dcbcf4c5a9c0eda84f56a12f17d675335ec9c'),
     'opencv.js': (10872779, 'bd0c3e6448043de04f6a64a12cb7b759f78c3ab8f7c35c9f2e0f71c88bb17103'),

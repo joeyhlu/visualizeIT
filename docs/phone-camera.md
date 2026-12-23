@@ -81,7 +81,7 @@ python scripts/run_phone.py --tunnel   # any network, needs cloudflared
 ```
 
 On Windows, double-click `Start_VisualizeIT_Phone.bat`. The first start downloads
-about 60 MB of pinned, checksum-verified files into `.cache/phone-camera-runtime`.
+about 45 MB of pinned, checksum-verified files into `.cache/phone-camera-runtime`.
 Scan the printed QR code. Phones allow the camera only over HTTPS, so on Wi-Fi the
 computer makes its own certificate and the phone shows a warning once; continue
 past it, or use `--tunnel` if the phone still refuses the camera. The link in the
@@ -94,11 +94,14 @@ The design studio (`python -m tools.serve_design_studio`) also serves the page a
 
 ## Run on the phone alone
 
+What works there and what is still missing is in [phone-lite.md](phone-lite.md).
+
 ```
 python -m tools.build_phone_site       # writes dist/phone-site
 ```
 
-This makes a folder of plain files (58 MB) for any HTTPS file host. No computer
+This makes a folder of plain files for any HTTPS file host. The phone
+downloads about 14 MB of it once. No computer
 has to be on, and after the first visit the page also opens without a connection.
 Rebuild and upload to update: phones pick up the new version on the visit after.
 `.github/workflows/phone-site.yml` publishes it to GitHub Pages when someone
