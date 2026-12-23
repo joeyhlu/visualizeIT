@@ -1621,16 +1621,30 @@ def _chain(outer, inner):
     return np.c_[outer[:, :2] @ inner[:, :2], outer[:, :2] @ inner[:, 2] + outer[:, 2]]
 
 
+def _ffmpeg():
+    """The ffmpeg program: from PATH, or the one that `pip install imageio-ffmpeg` brings along."""
+    if exe := shutil.which('ffmpeg'):
+        return exe
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except (ImportError, RuntimeError):
+        return None
+
+
 class _Writer:
-    def __init__(self, path, fps, size):
+    """Writes H.264 and copies the sound of `source`. Without ffmpeg the video is silent."""
+
+    def __init__(self, path, fps, size, source=None):
         self.proc = self.cv = None
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        exe = shutil.which('ffmpeg')
+        exe = _ffmpeg()
         if exe:
+            sound = (['-i', str(source), '-map', '0:v', '-map', '1:a:0?', '-c:a', 'aac', '-b:a', '160k'] if source else ['-an'])
             self.proc = subprocess.Popen(
                 [exe, '-y', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'bgr24',
-                 '-s', f'{size[0]}x{size[1]}', '-r', f'{fps:.6f}', '-i', '-', '-an',
+                 '-s', f'{size[0]}x{size[1]}', '-r', f'{fps:.6f}', '-i', '-', *sound,
                  '-c:v', 'libx264', '-preset', 'superfast', '-crf', '20',
                  '-pix_fmt', 'yuv420p', '-movflags', '+faststart', str(path)], stdin=subprocess.PIPE)
         else:
@@ -1651,13 +1665,16 @@ class _Writer:
 
 
 def map_video(source, design_rgba, box, output, *, click=None, snap=False, shape='planar', frame=0,
-              placement=None, shading=True, color_match=1., out_short_side=1080, work_short_side=540, progress=None):
+              placement=None, shading=True, color_match=1., out_short_side=1080, work_short_side=540, progress=None,
+              solved=None):
     """Write `output` with the design attached.
 
     Say where with `box` (x0, y0, x1, y1) or `click` (x, y), as shares of the frame.
     A click finds the object and its edges by itself. `snap` does the same
     inside a rough box. Both accept shape='auto'. `shading` gives the design the
-    light, glare and movement blur of the object under it.
+    light, glare and movement blur of the object under it. `solved` takes the
+    tracks and scene returned for the same video and frame, to try another
+    spot or design without solving the camera again.
     """
     say = progress or (lambda _: None)
     if click is not None:
@@ -1680,13 +1697,14 @@ def map_video(source, design_rgba, box, output, *, click=None, snap=False, shape
         took[name] = round(now - clock[0], 2)
         clock[0] = now
 
-    tracks = follow_points(source, short_side=work_short_side, progress=say)
+    tracks = solved[0] if solved else follow_points(source, short_side=work_short_side, progress=say)
     lap('follow_s')
     if not 0 <= frame < len(tracks.ids):
         raise MappingError('The selected frame is outside the video.')
     say('solving camera positions')
-    scene = solve_cameras(tracks, frame)
+    scene = solved[1] if solved else solve_cameras(tracks, frame)
     lap('solve_s')
+    say('measuring the object')
     if align_it:
         from bench.pick_object import align
         picture, mask = _frame(source, frame, tracks.size), None
@@ -1730,7 +1748,7 @@ def map_video(source, design_rgba, box, output, *, click=None, snap=False, shape
                 break
             if writer is None:
                 size = bgr.shape[1], bgr.shape[0]
-                writer = _Writer(output, fps, size)
+                writer = _Writer(output, fps, size, source)
                 painter = Painter(scene, surface, _bgra(design_rgba), placement or Placement(),
                                   (size[0] / tracks.size[0], size[1] / tracks.size[1]))
                 if shading:
@@ -1739,6 +1757,8 @@ def map_video(source, design_rgba, box, output, *, click=None, snap=False, shape
             if lit:
                 lit.measure_ahead(pool, i)
             waiting.append(pool.submit(paint, i, bgr))
+            if i % 30 == 29:
+                say(f'drew {i + 1} frames')
             if len(waiting) > workers:
                 writer.write(waiting.popleft().result())
         while waiting:

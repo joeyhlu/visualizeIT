@@ -34,6 +34,7 @@ from .live_pipeline import LiveARSession, PlacementConfig, _quad_asset, estimate
 from .occlusion_mask import OcclusionResult
 from .pick_object import MappingError, model_path, pick_box
 from .recorded_cache import Observation, RecordedCache
+from .video_studio import VideoStudio
 
 
 DEFAULT_CACHE = Path('.cache/hd-showcase')
@@ -1191,6 +1192,8 @@ class _StudioHandler(BaseHTTPRequestHandler):
         self._json({'error': 'Not found'}, 404)
 
     def _handle_request(self):
+        if self.server.videos.handle(self):
+            return
         # GET and unknown routes do not consume bodies. Never reuse a stream with unread bytes.
         self._unread_body = ('Transfer-Encoding' in self.headers
                              or self.headers.get_all('Content-Length', []) not in ([], ['0']))
@@ -1215,11 +1218,21 @@ class _StudioHandler(BaseHTTPRequestHandler):
         logging.getLogger(__name__).debug(fmt, *args)
 
 
+class _StudioServer(ThreadingHTTPServer):
+    videos = None
+
+    def server_close(self):
+        super().server_close()
+        if self.videos:
+            self.videos.close()
+
+
 def create_studio_server(host='127.0.0.1', port=8765, cache_root=DEFAULT_CACHE) -> tuple[ThreadingHTTPServer, StudioEngine]:
     """Bind the HTTP listener. Caller owns server_close() and engine.close()."""
-    server = ThreadingHTTPServer((host, port), _StudioHandler)
+    server = _StudioServer((host, port), _StudioHandler)
     try:
         server.engine = StudioEngine(cache_root)
+        server.videos = VideoStudio(current_design=lambda: server.engine.export_asset('png')[0])
     except BaseException:
         server.server_close()
         raise
