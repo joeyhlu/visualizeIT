@@ -85,7 +85,8 @@ $('cancelSend').onclick = () => upload && upload.abort();
 
 function open(data) {
   job = data;
-  spot = null;
+  spot = early = picture = null;
+  $('finding').hidden = true;
   $('moment').max = job.frames - 1;
   $('moment').value = 0;
   level($('moment'));
@@ -110,33 +111,45 @@ async function getReady() {
 
 // ---------------------------------------------------------- moment and object
 
+let shown = 0, early = null;   // the moment on screen, and a tap made before there was one
 async function frame() {
   const turn = ++loading, n = +$('moment').value;
   const image = new Image();
   try {
     image.src = local ? await local.frame(n) : `/api/video/${job.id}/frame?n=${n}`;
     await image.decode(); } catch {
-    if (turn === loading) problem('This moment could not be loaded. Move the slider a little.');
+    if (turn !== loading) return;
+    early = null; $('finding').hidden = true;
+    problem('This moment could not be loaded. Move the slider a little.');
     return;
   }
   if (turn !== loading) return;
-  picture = image;
+  picture = image; shown = n;
+  $('view').dataset.frame = n;
   draw();
+  if (early) { const at = early; early = null; tap(at); }
 }
 let slow;
 $('moment').addEventListener('input', () => {
   // A finished tap stays: the design is shown at every other moment too.
-  if (!spot || !spot.outline) { spot = null; asked++; $('finding').hidden = true; }
+  if (!spot || !spot.outline) { spot = early = null; asked++; $('finding').hidden = true; }
   ready(); renew();
   clearTimeout(slow);
   slow = setTimeout(frame, 120);
 });
 
-$('view').addEventListener('click', async event => {
-  if (!picture) return;
-  const box = $('view').getBoundingClientRect(), turn = ++asked;
+$('view').addEventListener('click', event => {
+  const box = $('view').getBoundingClientRect();
   const at = {x: Math.min(.9999, Math.max(0, (event.clientX - box.left) / box.width)),
-              y: Math.min(.9999, Math.max(0, (event.clientY - box.top) / box.height)), frame: +$('moment').value};
+              y: Math.min(.9999, Math.max(0, (event.clientY - box.top) / box.height))};
+  if (picture) return tap(at);
+  early = at;
+  $('finding').hidden = false;
+});
+
+// The tap belongs to the picture it was made on, even while the slider's next one is loading.
+async function tap(point) {
+  const turn = ++asked, at = {...point, frame: shown};
   spot = {...at, outline: null}; preview = null;
   problem('');
   $('finding').hidden = false;
@@ -153,7 +166,7 @@ $('view').addEventListener('click', async event => {
   $('finding').hidden = true;
   ready(); draw(); renew();
   if (local && spot) { job.solved = false; getReady(); }
-});
+}
 
 function ready() {
   const ok = spot && spot.outline && (design !== 'own' || own);

@@ -33,6 +33,20 @@
     }
   }
 
+  /** Works out the camera's path in phone-scene-worker.js. Optional: without it the object's own print is followed. */
+  class Path {
+    constructor(){this.serial=0;this.waiting=new Map();}
+    ask(type,body={},transfer=[]){
+      if(!this.worker){
+        const worker=this.worker=new Worker('phone-scene-worker.js');
+        worker.onmessage=({data:{id,answer,error}})=>{const w=this.waiting.get(id);this.waiting.delete(id);error?w?.reject(Error(error)):w?.resolve(answer);};
+        worker.onerror=()=>this.close();
+      }
+      const id=++this.serial;return new Promise((resolve,reject)=>{this.waiting.set(id,{resolve,reject});this.worker.postMessage({id,type,...body},transfer);});
+    }
+    close(){this.worker?.terminate();this.worker=null;for(const w of this.waiting.values())w.reject(new Cancelled('Stopped.'));this.waiting.clear();}
+  }
+
   const job={id:'phone',state:'ready',step:'',done:0,frames:1,seconds:0,solved:true,error:null,warning:null,version:0};
   const segmenter=new Segmenter(),tracker=new root.PhoneTrackerClient();
   let clip=null,spot=null,serial=0,painter=null,result=null,handed=null,awake=null,making=null;
@@ -40,7 +54,7 @@
   // ---------------------------------------------------------------- the clip
   async function open(file,progress){
     if(!root.VideoDecoder||!root.VideoEncoder)throw Error('This browser cannot edit videos. On an iPhone, update to iOS 16.4 or later.');
-    stop();clip?.input.dispose?.();clip=null;progress('Opening the video');
+    stop();clip?.finder?.close();clip?.input.dispose?.();clip=null;progress('Opening the video');
     const M=await media(),input=new M.Input({source:new M.BlobSource(file),formats:M.ALL_FORMATS});
     let video;try{video=await input.getPrimaryVideoTrack();}catch(error){throw Error('This file could not be opened as a video.');}
     if(!video||!await video.canDecode())throw Error('This phone cannot play this kind of video. Try one from its own camera.');
@@ -73,9 +87,10 @@
   /** What the tracker looks at: a small grey copy. */
   function grey(draw){
     const [width,height]=within(TRACK_EDGE);if(small.width!==width||small.height!==height){small.width=width;small.height=height;}
-    draw(smallContext,width,height);const d=smallContext.getImageData(0,0,width,height).data,gray=new Uint8Array(width*height);
-    for(let i=0,j=0;i<gray.length;i++,j+=4)gray[i]=(d[j]*77+d[j+1]*150+d[j+2]*29)>>8;
-    return {gray,width,height,timestamp:0};
+    draw(smallContext,width,height);return {gray:greyOf(smallContext,width,height),width,height,timestamp:0};
+  }
+  function greyOf(context,width,height){
+    const d=context.getImageData(0,0,width,height).data,gray=new Uint8Array(width*height);for(let i=0,j=0;i<gray.length;i++,j+=4)gray[i]=(d[j]*77+d[j+1]*150+d[j+2]*29)>>8;return gray;
   }
 
   // ---------------------------------------------------------------- following the object
@@ -87,22 +102,100 @@
     const copy=()=>({...mine.first,gray:mine.first.gray.slice()});mine.copy=copy;
     await tracker.start(copy(),++serial);check(mine);
     const taken=await tracker.setMask({mask,width:picture.width,height:picture.height,point:{x,y}});check(mine);
-    if(!taken?.valid)throw Error(PLAIN);
+    // Without print of its own, the object can still be placed by its outline and the scene around it.
+    mine.plain=!taken?.valid;if(!taken?.surface||!taken.outline)throw Error(PLAIN);
+    if(mine.plain)taken.state=Surface.fromSpec(taken.surface).start;
     // The mask cuts the design to the object, so it is drawn at the tapped moment's size.
     mine.cut=mask;mine.mask=stencil(mask,picture.width,picture.height);mine.point={x,y};
-    mine.places=new Map();record(mine,frame,taken);job.solved=false;
-    mine.followed=follow(mine).then(()=>refine(mine)).then(()=>{mine.done=1;job.solved=true;}).catch(error=>{mine.failed=error;for(const w of mine.waiting.splice(0))w.reject(error);if(mine===spot)job.solved=true;throw error;});mine.followed.catch(()=>{});
+    mine.places=new Map();mine.outline=taken.outline;record(mine,frame,{...taken,valid:true});job.solved=false;
+    mine.path=survey(mine).catch(()=>null);
+    mine.followed=follow(mine).then(()=>anchor(mine)).then(()=>{if(mine.plain&&!mine.anchored)throw Error(PLAIN);}).then(()=>refine(mine)).then(()=>{mine.done=1;job.solved=true;}).catch(error=>{mine.failed=error;for(const w of mine.waiting.splice(0))w.reject(error);if(mine===spot)job.solved=true;throw error;});mine.followed.catch(()=>{});
     return {outline:border(mask,picture.width,picture.height)};
   }
   function stencil(mask,width,height){
     const c=canvas(width,height),g=c.getContext('2d'),shape=g.createImageData(width,height);
     for(let i=0;i<mask.length;i++)shape.data[i*4+3]=mask[i];g.putImageData(shape,0,0);return c;
   }
+  /** The camera's path through the clip, or null. The same clip gives the same path, whatever is tapped. */
+  function survey(){
+    const own=clip;if(own.path)return own.path;
+    const path=own.finder=new Path();
+    return own.path=(async()=>{
+      const [width,height]=within(TRACK_EDGE),c=canvas(width,height),g=c.getContext('2d',{willReadFrequently:true});await path.ask('begin',{width,height});let pending=null;
+      for await(const [,sample] of frames(0,own.times.length-1)){
+        if(own!==clip)throw new Cancelled('Stopped.');sample.draw(g,0,0,width,height);const gray=greyOf(g,width,height);
+        await pending;pending=path.ask('add',{gray},[gray.buffer]);
+      }
+      await pending;const r=await path.ask('solve');path.close();return r&&{...r,size:{width,height,f:r.f}};
+    })().catch(error=>{path.close();throw error;});
+  }
+  /** Where the object's own print was not enough, place its shape in the scene and let the camera's path carry it. */
+  async function anchor(mine){
+    const path=await mine.path;check(mine);const {states,frame,point}=mine;if(!path||!path.cameras[frame])return;
+    const {cameras,size}=path,{width:w,height:h}=size,held=[];states.forEach((s,n)=>{if(!s.lost&&cameras[n])held.push(n);});
+    const outline=mine.outline,last=states[held.at(-1)??frame]?.surface||states[frame].surface,S=root.PhoneScene;
+    const follow=(n,x,y)=>{const s=states[n],f=Surface.fromSpec(s.surface),uv=f.lift(x,y,f.start),p=uv&&f.project(uv,s.state);return p&&p[2]>.2?[p[0],p[1]]:null;};
+    const place=(x,y)=>{const seen=[[cameras[frame],[x,y]]];for(let i=0;i<held.length;i+=Math.max(1,Math.floor(held.length/24))){const p=follow(held[i],x,y);if(p)seen.push([cameras[held[i]],p]);}return S.locate(size,seen);};
+    const o=S.eye(cameras[frame]),far=X=>Math.hypot(X[0]-o[0],X[1]-o[1],X[2]-o[2]),tapped=place(point.x*w,point.y*h);
+    // Fixed points inside the outline tell how far away it is when its print did not.
+    const cut=mine.cut,wide=mine.mask.width,visible=path.points.filter(p=>p.from<=frame&&p.to>=frame).map(p=>p.X),inside=visible.filter(X=>{const p=S.spot(size,cameras[frame],X);if(!p||p[0]<0||p[1]<0||p[0]>=w||p[1]>=h)return false;return cut[Math.round(p[1]*(wide/w))*wide+Math.round(p[0]*(wide/w))]>0;});
+    let depth=null;if(tapped&&tapped.angle>.04&&tapped.off<3)depth=far(tapped.X);else if(inside.length>4){const d=inside.map(far).sort((a,b)=>a-b);depth=d[Math.floor(d.length*.3)];}
+    // What is seen around its foot stands about as far away as the object itself.
+    const known=!!depth,near=(()=>{const b=outline.box,span=b[2]-b[0],d=visible.map(X=>[S.spot(size,cameras[frame],X),X]).filter(([p])=>p&&p[0]>b[0]-span&&p[0]<b[2]+span&&p[1]>b[3]-.25*span&&p[1]<b[3]+.4*span).map(([,X])=>far(X)).sort((x,y)=>x-y);return d.length>5?d[d.length>>1]:null;})();
+    depth=depth||near;if(!depth)return;
+    const beam=S.beam(size,cameras[frame],[point.x*w,point.y*h]);let found=null,flat=null,round=null;
+    /** Outline the object in frames from all around, and fit the round shape those outlines share. */
+    const around=async(depth,known)=>{
+      const full={...outline,point:[point.x*w,point.y*h]},reach=known?[.8,1,1.2]:[.65,.8,1,1.2,1.5];let X=beam.map((v,i)=>o[i]+v*depth);
+      const eligible=[];cameras.forEach((c,n)=>{const p=c&&S.spot(size,c,X);if(p&&p[0]>.12*w&&p[0]<.88*w&&p[1]>.1*h&&p[1]<.9*h)eligible.push(n);});
+      const views=[{camera:cameras[frame],mask:cut,wide}],many=9;
+      const choice=[...new Set(Array.from({length:many},(_,j)=>eligible[Math.floor((j+.5)*eligible.length/many)]))].filter(n=>n!==undefined&&Math.abs(n-frame)>=4).sort((a,b)=>Math.abs(a-frame)-Math.abs(b-frame));
+      for(const n of choice){
+        // A guessed distance is corrected from the nearest frames before the far ones are looked at.
+        if(!known&&views.length===4){const s=S.roundShape(size,views,full,reach.map(k=>k*depth));if(s&&s.off<4)X=s.P;}
+        const p=S.spot(size,cameras[n],X),view=await still(n,TAP_EDGE);check(mine);
+        try{views.push({camera:cameras[n],mask:await segmenter.outline(view,{x:p[0]/w,y:p[1]/h}),wide:view.width});}catch(error){/* no outline from here */}check(mine);
+      }
+      return views.length>=3&&S.roundShape(size,views,full,reach.map(k=>k*depth));
+    };
+    if(!outline.quad||last.kind==='cylinder'){
+      round=await around(depth,known);
+      // Print seen through clear glass lies behind it, and then the outlines were taken beside the object.
+      if(known&&near&&outline.round&&(!round||round.off>1.5)){const again=await around(near,false);mine.again=again&&[again.off,again.k,again.used,again.turn,near/depth];if(again&&again.used>=7&&again.off<.8)round=again;}
+    }
+    {
+      const points=[],weights=[],b=outline.box,span=.3*Math.min(b[2]-b[0],b[3]-b[1]),close=p=>Math.exp(-((p[0]-point.x*w)**2+(p[1]-point.y*h)**2)/(2*span*span));
+      if(held.length>8)for(let i=1;i<8;i++)for(let j=1;j<8;j++){const x=b[0]+(b[2]-b[0])*i/8,y=b[1]+(b[3]-b[1])*j/8,q=place(x,y);if(q&&q.angle>.04&&q.off<2){points.push(q.X);weights.push(close([x,y]));}}
+      for(const Y of inside){points.push(Y);weights.push(close(S.spot(size,cameras[frame],Y)));}
+      const shape=S.flatShape(points,weights,.012*depth);flat=shape;
+      if(shape&&shape.share>.35){const m=.15;found=S.flatStates(size,cameras,frame,shape,[[b[0],b[1]],[b[2],b[1]],[b[2],b[3]],[b[0],b[3]]].map(([x,y])=>[x+(m*(b[0]+b[2])/2-m*x),y+(m*(b[1]+b[3])/2-m*y)]));}
+    }
+    /** How a shape compares with the print that was followed. */
+    const compare=(kind,made)=>{
+      if(!made)return null;const f=Surface.fromSpec(made.surface),uv=f.lift(point.x*w,point.y*h,f.start),spot=n=>{const p=made.states[n]&&uv&&f.project(uv,made.states[n]);return p&&p[2]>.1&&p[0]>0&&p[1]>0&&p[0]<w&&p[1]<h?p:null;};
+      const gaps=held.map(n=>{const a=follow(n,point.x*w,point.y*h),p=spot(n);return a?p?Math.hypot(a[0]-p[0],a[1]-p[1]):w:null;}).filter(v=>v!==null).sort((a,b)=>a-b);
+      let missed=0,could=0;made.states.forEach((s,n)=>{if(spot(n)){could++;if(states[n].lost)missed++;}});
+      return {kind,...made,gap:gaps.length>10?gaps[Math.floor(.7*gaps.length)]:null,missed,could};
+    };
+    // An outline that keeps one width from every side is round. Print that lies on one plane speaks against it, and the print's movement settles it.
+    const sure=round&&round.used>=5&&round.off<4,flatOne=compare('flat',found),roundOne=compare('round',sure&&S.roundStates(size,cameras,frame,round,outline.axis));
+    let pick=sure&&(outline.round||last.kind==='cylinder'||round.off<1.2&&!(flat?.share>.7))?roundOne:flatOne||(last.kind==='cylinder'?null:roundOne);
+    if(flatOne&&roundOne&&flatOne.gap!==null){const [a,b]=flatOne.gap<roundOne.gap?[flatOne,roundOne]:[roundOne,flatOne];if(b.gap>2*a.gap+2)pick=a;}
+    const proven=sure&&round.used>=7&&round.off<.8&&round.turn>1;if(proven)pick=roundOne;
+    mine.report={round:round&&[round.off,round.k,round.used,round.turn],flat:flat?.share,gaps:[flatOne?.gap,roundOne?.gap],again:mine.again,pick:pick?.kind,missed:pick?.missed,could:pick?.could,looks:outline.round,quad:!!outline.quad,was:last.kind};
+    if(!pick)return;const agreed=pick.gap===null||pick.gap<=.04*w||proven;if(agreed)mine.kind=pick.kind;
+    // Both ways have to agree where the print was followed; if not, the object itself was moved.
+    if(!agreed)return;
+    // A round object's outlines measure it better than its print does, so they are used even when nothing was missed.
+    const whole=held.every(n=>pick.states[n]);if(!(pick.kind==='round'&&whole&&round.off<1.5)&&pick.missed<Math.max(FLASH,.03*pick.could))return;found=pick;
+    let gain=1;const gains=states.map(s=>s.lost?gain:gain=s.gain);
+    found.states.forEach((state,n)=>{states[n]=state?{state,surface:found.surface,outline,gain:gains[n]}:{lost:true};});mine.anchored=true;mine.places.clear();
+  }
   /** Outline the object again in other frames, keep what lies on the tapped flat side in most of them,
    *  and lay the design out where that side is seen best rather than where it was tapped. */
   async function refine(mine){
     const {states,frame,cut,point}=mine,{width:w,height:h}=mine.first,first=states[frame].surface,key=JSON.stringify(first),wide=mine.mask.width;
-    if(first.kind!=='plane'||states[frame].outline.round)return;       // a bottle can look flat, but has no flat side
+    if(first.kind!=='plane'||(mine.kind?mine.kind==='round':states[frame].outline.round))return;       // a bottle can look flat, but has no flat side
     const seen=[];states.forEach((s,n)=>{if(!s.lost&&JSON.stringify(s.surface)===key)seen.push(n);});
     // The best view shows the side largest around the tap: close and from the front.
     const where=n=>Surface.apply(states[n].state,point.x*w,point.y*h),inside=(p,m)=>p&&p[0]>m*w&&p[0]<(1-m)*w&&p[1]>m*h&&p[1]<(1-m)*h;
@@ -161,6 +254,7 @@ return Math.sqrt(Math.abs(ux*vy-uy*vx));
     const r=await tracker.resume({...g,state:n===mine.frame?null:s.state,learn});check(mine);return r;
   }
   async function follow(mine){
+    if(mine.plain){for(let n=0;n<clip.times.length;n++)if(n!==mine.frame)record(mine,n,null);return;}
     const last=clip.times.length-1,{states,frame}=mine;let steps=0;const step=()=>{steps++;mine.done=Math.min(.95,steps/(last+1));};
     if(frame<last)await run(mine,frame,last,step);
     if(frame>0){record(mine,frame,await resume(mine,frame,true));await run(mine,frame,0,step);}
@@ -282,5 +376,5 @@ return Math.sqrt(Math.abs(ux*vy-uy*vx));
 
   // The camera page leaves its current design here.
   try{handed=sessionStorage.getItem('visualizeit_video_design');}catch(error){/* private browsing */}
-  root.PhoneVideo={open,call,frame:async n=>(await still(n,TAP_EDGE)).toDataURL('image/jpeg',.9),result:()=>result,states:()=>spot?.states};
+  root.PhoneVideo={open,call,frame:async n=>(await still(n,TAP_EDGE)).toDataURL('image/jpeg',.9),result:()=>result,states:()=>spot?.states,spot:()=>spot};
 })(globalThis);

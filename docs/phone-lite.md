@@ -29,30 +29,48 @@ browser's own decoder and encoder, which needs iOS 16.4 or later.
 
 1. The tracker of the camera page follows the object from the tapped moment
    forwards, then backwards.
-2. Frames are measured again where the object was lost, or where its shape was not
-   yet known.
-3. A flat side is outlined in up to eight frames. Only the tapped side lines up in all
+2. Meanwhile `phone-scene-worker.js` works out where the camera was in every frame
+   from everything in view (`phone-scene.js`). The object needs no print of its own
+   for this, but it has to stand still, and the camera has to move around it.
+3. The object is outlined in ten frames from around it. Those outlines give a round
+   shape, which may taper like a cup. Print and scene points give a flat side. The shape
+   that agrees with what was followed is used. Where the tracker lost the object, the
+   camera's path carries the design instead. If the two disagree, the object was
+   moved, and only the tracker's result is used.
+4. Print seen through clear glass belongs to what is behind it. When the outlines of
+   a round object do not fit together, they are taken again at the distance of the
+   ground at its foot.
+5. A flat side is outlined in up to eight frames. Only the tapped side lines up in all
    of them, so other sides and the background drop out. The design is laid out in
    the frame that shows the side largest.
-4. Every frame is drawn at its own measured position and encoded. Positions are
-   never averaged.
+6. Every frame is drawn at its own measured position and encoded. Positions are
+   never averaged. Gaps of up to eight frames in the camera's path are bridged.
 
-Results, judged in close-up strips of the finished videos, in an emulated iPhone
-on the 21 walk-arounds of [phone-camera.md](phone-camera.md#results-so-far). The
-tapped moment was the first frame, or the middle one for two books that start
-almost edge-on (`book_31_44`, `book_45_10`).
+Results, judged in close-up strips of the finished videos, in an emulated iPhone. The
+first 21 clips are the walk-arounds of
+[phone-camera.md](phone-camera.md#results-so-far); 29 more were added later. The
+tapped moment was the first frame, or a later one where the object starts edge-on.
 
-| | Clips |
-|---|---|
-| Right spot throughout | 12 |
-| Right spot, hidden for half a second (`book_45_10`) | 1 |
-| Right until the tapped side turns away | 2 |
-| Follows, but too large for the object (`book_20_35`: the outline includes the blanket) | 1 |
-| Lost early: plain or clear bottles and a clear cup | 5 |
+| | First 21 | Later 29 |
+|---|---|---|
+| Right spot whenever the tapped side is in view | 19 | 26 |
+| Right spot, but slightly past the edge from the side | 1 | 1 |
+| Wrong: too large, over a handle, or lost | 1 | 2 |
 
-Step 3 was tuned on these clips. A 30 second clip with sound took about a minute on
-a cloud CPU. It is not lit like the computer version, which also keeps
-objects with little print better, because it solves the whole scene.
+Of the 29 later clips, 20 were right the first time they were tried. The rest were used
+to improve steps 3 and 4, so the final counts are not a first-try score.
+
+Known limits:
+
+- `book_20_35`: the design is too large, because the outline includes the cushion.
+- `cup_46_4`: the design covers part of the handle.
+- `camera_9_15`: neither flat nor round. The design floats and is then hidden.
+- `bottle_12_8` and `bottle_8_11`: narrower at the label than elsewhere, so the design
+  sticks out slightly past the edge from the side.
+- An object that is moved during the clip is followed by its print only.
+
+A 30 second clip with sound took about 1 minute 50 seconds on a cloud CPU, of which 80 seconds
+pass while the person chooses a design. It is not lit like the computer version.
 
 ## AI drawing
 

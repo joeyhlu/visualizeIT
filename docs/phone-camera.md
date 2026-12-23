@@ -139,6 +139,7 @@ Focused commands:
 python -m unittest tools.test_phone_static
 node --test tools/test_phone_selection.js tools/test_design_studio_engine.js
 node tools/test_phone_tracker.js
+node tools/test_phone_scene.js
 ```
 
 `tools/check_phone_camera_browser.js` preserves the earlier frozen-flow regression
