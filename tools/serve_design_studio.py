@@ -39,7 +39,8 @@ PHONE_STATIC = {
     **{path: STATIC[path] for path in ("/studio.css", "/design-engine.js")},
     **{f"/{name}.js": (f"{name}.js", "text/javascript; charset=utf-8")
        for name in ("phone-camera", "phone-segment-worker", "phone-selection", "phone-pipeline", "phone-glass-helpers",
-                    "phone-surface", "phone-overlay", "phone-tracker", "phone-track-worker", "phone-track-client", "phone-ai")},
+                    "phone-surface", "phone-overlay", "phone-tracker", "phone-scene", "phone-live",
+                    "phone-track-worker", "phone-map-worker", "phone-track-client", "phone-ai")},
 }
 STATIC.update(PHONE_STATIC)
 
@@ -256,8 +257,8 @@ class Handler(BaseHTTPRequestHandler):
         """One file of the phone camera page."""
         if path in PHONE_STATIC:
             data, kind = self._static(path), PHONE_STATIC[path][1]
-            # OpenCV builds its bindings with new Function. Only the worker that runs it may do that.
-            scripts = " 'unsafe-eval'" if path == "/phone-track-worker.js" else ""
+            # OpenCV builds its bindings with new Function. Only the workers that run it may do that.
+            scripts = " 'unsafe-eval'" if path in ("/phone-track-worker.js", "/phone-map-worker.js") else ""
             return self._send(self._page(data) if kind.startswith("text/html") else data, kind, scripts=scripts)
         data, kind = self.server.phone_runtime.get(path)
         # Several megabytes over Wi-Fi: allow more than the usual ten seconds, and let the phone keep them.

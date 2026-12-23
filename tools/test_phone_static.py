@@ -54,11 +54,13 @@ class PhoneStaticTests(unittest.TestCase):
         self.assertIn(b'id="start"', body)
         scripts = re.findall(rb'(?:src|href)="([^"#]+)"', body)
         self.assertIn(b'phone-overlay.js', scripts)
-        for name in {*scripts, b'phone-segment-worker.js', b'phone-track-worker.js', b'phone-tracker.js'} - {b'./'}:
+        for name in {*scripts, b'phone-segment-worker.js', b'phone-track-worker.js', b'phone-tracker.js',
+                     b'phone-map-worker.js', b'phone-scene.js', b'phone-live.js'} - {b'./'}:
             self.assertFalse(name.startswith(b'/'), 'paths stay relative so that the page can be hosted under a folder')
             self.assertEqual(self.get(server, '/' + name.decode())[0], 200, name)
         self.assertNotIn("'unsafe-eval'", headers['Content-Security-Policy'])
-        self.assertIn("'unsafe-eval'", self.get(server, '/phone-track-worker.js')[1]['Content-Security-Policy'])
+        for worker in ('/phone-track-worker.js', '/phone-map-worker.js'):
+            self.assertIn("'unsafe-eval'", self.get(server, worker)[1]['Content-Security-Policy'])
         self.assertIn("worker-src 'self'", headers['Content-Security-Policy'])
         self.assertIn("'wasm-unsafe-eval'", headers['Content-Security-Policy'])
         self.assertEqual(headers['Permissions-Policy'], 'camera=(self), microphone=(), geolocation=()')

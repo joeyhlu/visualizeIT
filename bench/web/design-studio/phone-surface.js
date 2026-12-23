@@ -49,16 +49,17 @@
   class Cylinder {
     constructor(spec){
       this.spec=spec;this.kind='cylinder';
-      this.f=FOCAL*Math.max(spec.width,spec.height);this.cx=spec.width/2;this.cy=spec.height/2;
-      this.radius=spec.radius;this.start=spec.start;
+      this.f=spec.focal||FOCAL*Math.max(spec.width,spec.height);this.cx=spec.width/2;this.cy=spec.height/2;
+      this.radius=spec.radius;this.taper=spec.taper||0;this.start=spec.start;
     }
-    point([a,h]){return [this.radius*Math.sin(a),h,-this.radius*Math.cos(a)];}
+    /** A cup widens along its axis by `taper` for each unit of height. */
+    point([a,h]){const r=this.radius+this.taper*h;return [r*Math.sin(a),h,-r*Math.cos(a)];}
     project(uv,s){
-      const X=this.point(uv),n=[Math.sin(uv[0]),0,-Math.cos(uv[0])];
+      const X=this.point(uv),n=[Math.sin(uv[0]),-this.taper,-Math.cos(uv[0])];
       const x=s[0]*X[0]+s[1]*X[1]+s[2]*X[2]+s[9],y=s[3]*X[0]+s[4]*X[1]+s[5]*X[2]+s[10],z=s[6]*X[0]+s[7]*X[1]+s[8]*X[2]+s[11];
       if(z<1e-3)return null;
-      const nx=s[0]*n[0]+s[2]*n[2],ny=s[3]*n[0]+s[5]*n[2],nz=s[6]*n[0]+s[8]*n[2];
-      return [this.f*x/z+this.cx,this.f*y/z+this.cy,-(nx*x+ny*y+nz*z)/Math.hypot(x,y,z)];
+      const nx=s[0]*n[0]+s[1]*n[1]+s[2]*n[2],ny=s[3]*n[0]+s[4]*n[1]+s[5]*n[2],nz=s[6]*n[0]+s[7]*n[1]+s[8]*n[2];
+      return [this.f*x/z+this.cx,this.f*y/z+this.cy,-(nx*x+ny*y+nz*z)/Math.hypot(x,y,z)/Math.hypot(1,this.taper)];
     }
     /** Radians between the directions two frames see the object from. */
     turned(a,b){
@@ -66,11 +67,11 @@
       return Math.acos(Math.min(1,Math.max(-1,dot(eye(a),eye(b)))));
     }
     lifter(s){
-      // The camera centre and a ray in object space, met with x² + z² = r².
+      // The camera centre and a ray in object space, met with x² + z² = (r + taper·y)².
       const back=(a,b,c)=>[s[0]*a+s[3]*b+s[6]*c,s[1]*a+s[4]*b+s[7]*c,s[2]*a+s[5]*b+s[8]*c];
-      const o=scale(back(s[9],s[10],s[11]),-1),k=o[0]*o[0]+o[2]*o[2]-this.radius**2;
+      const o=scale(back(s[9],s[10],s[11]),-1),g=this.taper,e=this.radius+g*o[1],k=o[0]*o[0]+o[2]*o[2]-e*e;
       return (x,y)=>{
-        const d=back((x-this.cx)/this.f,(y-this.cy)/this.f,1),a=d[0]*d[0]+d[2]*d[2],b=o[0]*d[0]+o[2]*d[2],q=b*b-a*k;
+        const d=back((x-this.cx)/this.f,(y-this.cy)/this.f,1),a=d[0]*d[0]+d[2]*d[2]-g*g*d[1]*d[1],b=o[0]*d[0]+o[2]*d[2]-g*e*d[1],q=b*b-a*k;
         if(q<0||a<1e-9)return null;
         const t=(-b-Math.sqrt(q))/a;if(t<=0)return null;
         return [Math.atan2(o[0]+t*d[0],-(o[2]+t*d[2])),o[1]+t*d[1]];

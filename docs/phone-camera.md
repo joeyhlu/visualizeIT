@@ -54,24 +54,39 @@ recipes retain the existing exact camera/studio round trip.
 
 ## How the design stays on the object
 
-Tap a printed part of the object, check the outline and press **Use object**.
+Tap the object, check the outline and press **Use object**.
 The current design goes on straight away. Drag it to move it, pinch to resize
 and twist to turn.
 
 1. `phone-segment-worker.js` outlines the tapped object with MediaPipe's
    interactive segmenter, inside the browser.
-2. `phone-tracker.js` straightens the design to the object's edges and follows
-   the object's own print. It keeps a set of saved views and matches every
-   frame against the closest one, so error does not build up as you walk. A flat
-   side is followed as a plane and a bottle or can as a cylinder.
-3. `phone-camera.js` shows a camera frame together with the result for that same
+2. `phone-live.js` works out where the camera is in the whole room, so the object
+   itself may be plain, clear or shiny. It starts learning the room as soon as
+   the camera is on, before the tap. One worker (`phone-track-worker.js`) follows
+   corners in every frame. A second one (`phone-map-worker.js`, using
+   `phone-scene.js`) maps the room and measures the object's shape from its
+   outline in several key frames, so a slow map never holds up the picture.
+3. `phone-tracker.js` straightens the design to the object's edges and follows
+   the object's own print. It leads until the room is known and agrees, and
+   whenever the object itself is moved by hand.
+4. `phone-camera.js` shows a camera frame together with the result for that same
    frame. Poses are never smoothed, because averaging made the design slide.
-4. When the object cannot be recognised, the design is hidden. It comes back in
-   the same place when the object is seen again. The tapped side is the only side
-   that carries the design.
+5. When neither the room nor the object can be recognised, the design is hidden.
+   It comes back in the same place when they are seen again. The tapped side is
+   the only side that carries the design.
 
-Tracking needs print. Plain, clear or shiny objects, and a side tapped almost
-edge-on, are lost early.
+Things to keep when changing this:
+
+- Phones differ. Lenses from .55 to 1.6 of the picture's long side were seen, so
+  the map must stay free to move away from the usual lens (`belief`).
+- Phones change the exposure all the time. Corners are followed in a picture
+  without its local brightness (`even`), or plain scenes are lost in one frame.
+- After a loss, a few chance matches must not place the camera (`enough`,
+  `near`), or the design comes back in the wrong place.
+
+The room must have something to follow. A plain object on a plain, glossy table
+filling the picture is still lost, and the object must stand still unless it has
+print of its own.
 
 ## Start on a phone
 
@@ -118,15 +133,26 @@ page close the camera.
 
 ## Results so far
 
-The whole page was run in an emulated iPhone 13 with 21 recorded walk-arounds as
-its camera, judged in close-up strips. The design stayed on the right spot
-throughout on 11, held on 2 more until the tapped side turned away, and was lost
-early on 8 (plain or clear objects, steep taps, one outline that took in the
-blanket). Nine of the 21 clips had not been used while the tracker was built: 3
-held throughout, 2 until the side turned away, 4 were lost early. The edge
-alignment was tuned on frames from all 21. After 12 seconds out of view the
-design returned to the same place. Tracking took 15 to 27 ms per frame on a cloud
-CPU. No physical phone has been measured.
+Live tracking was replayed on recorded walk-arounds, with the outline half a
+second late and the map on its own clock, as on a phone. "Before" is the version
+that followed print only. Every score is a first try on clips not used before.
+
+| Clips | Before | Now |
+|---|---|---|
+| 96 from iPhones (Objectron), share of time on the right spot | 43% | 71% |
+| 48 from many phones (uCO3D), share of time the design is missing | 53% | 11% |
+| 32 more from many phones, share of time the design is missing | 69% | 9% |
+
+Judged by eye in strips, the design held properly on 35 of those 48 and 26 of
+those 32. The first row was measured before the changes for other lenses and
+exposure, and the 41 iPhone clips used while building scored the same after them
+(77%, then 80%). With pictures at 10 a second and a map three times slower, 19
+iPhone clips scored 68% against 43% before. The uCO3D files do not say which
+phone filmed them.
+
+The whole page was run in an emulated iPhone 13 on some of these clips. It ran
+without page errors, but slower than the replay, and two plain scenes that held
+in the replay were lost there. No physical phone has been measured.
 
 ## Verification
 
@@ -136,6 +162,7 @@ Focused commands:
 python -m unittest tools.test_phone_static
 node --test tools/test_phone_selection.js tools/test_design_studio_engine.js
 node tools/test_phone_tracker.js
+node tools/test_phone_live.js
 ```
 
 `tools/check_phone_camera_browser.js` preserves the earlier frozen-flow regression
@@ -148,6 +175,8 @@ and `tools/check_studio_return_browser.js`. Camera and mask fixtures are
 manufactured; image imports use actual browser encoders/decoders. These do not
 establish real-camera segmentation or physical phone readiness. The tracker test
 draws a printed plane and cylinder at known poses and checks where the design lands.
+The live room test walks a drawn camera round a plain board, with a usual and a long
+lens, exposure steps, and a look away and back.
 
 `tools/check_iphone_camera_debug_browser.js` covers startup callback starvation,
 copy failures, geometry changes, raw-video recovery, delayed playback promises,
@@ -169,7 +198,7 @@ If tapping does not select an object, open Settings and expand
 **Camera diagnostics · local only**. Refresh diagnostics to inspect frame
 verification, runtime/worker readiness, selection errors and tracker failure
 reasons. This disclosure contains no images or device identifiers, is not saved,
-and sends no telemetry. A plain or reflective object may have too little print
+and sends no telemetry. A plain object in a plain room may have too little
 to follow even when an outline is found;
 the page reports that failure instead of enabling an unsupported attachment.
 
