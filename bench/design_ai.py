@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass
+import io
 import json
 import os
 from pathlib import Path
@@ -16,8 +17,8 @@ import urllib.error
 import urllib.request
 from uuid import uuid4
 
-import cv2
 import numpy as np
+from PIL import Image
 
 API = 'https://api.openai.com/v1/images/'
 MODEL = 'gpt-image-2.6-flare'
@@ -160,12 +161,34 @@ def find(name: str, folder: Path) -> tuple[Path, str]:
 
 
 def read_rgba(png: bytes) -> np.ndarray:
-    image = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_UNCHANGED)
-    if image is None or image.dtype != np.uint8:
-        raise DesignError('The design picture could not be read.')
-    if image.ndim == 2:
-        image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
-    return cv2.cvtColor(image, cv2.COLOR_BGRA2RGBA if image.shape[2] == 4 else cv2.COLOR_BGR2RGBA)
+    try:
+        with Image.open(io.BytesIO(png)) as image:
+            return np.array(image.convert('RGBA'))
+    except OSError:
+        raise DesignError('The design picture could not be read.') from None
+
+
+def preview(path: Path) -> dict:
+    """The id of a saved design and a small PNG of it, for a list to pick from."""
+    small = io.BytesIO()
+    with Image.open(path) as image:
+        image.thumbnail((320, 320))
+        image.convert('RGBA').save(small, 'PNG')
+    return dict(id=path.stem, preview_b64=base64.b64encode(small.getvalue()).decode())
+
+
+def recent(folder: Path | None = None) -> list[dict]:
+    """Previews of the latest saved designs, newest first."""
+    folder, found = folder or DESIGNS, []
+    for path in sorted(folder.glob('*.png'), reverse=True):
+        try:
+            find(path.stem, folder)
+            found.append(preview(path))
+        except (ValueError, OSError):
+            continue            # not one of ours, or damaged
+        if len(found) == MAX_OPTIONS:
+            break
+    return found
 
 
 def trimmed(rgba: np.ndarray) -> np.ndarray:

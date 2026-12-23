@@ -551,26 +551,10 @@ class StudioEngine:
             path, kind = design_ai.find(change_id, self.designs)
             change = path.read_bytes()
         pictures = design_ai.draw(prompt, kind, count=count, change=change)
-        return {'designs': [self._design_info(p) for p in design_ai.save(pictures, kind, self.designs)]}
+        return {'designs': [design_ai.preview(p) for p in design_ai.save(pictures, kind, self.designs)]}
 
     def recent_designs(self) -> dict:
-        paths = sorted(self.designs.glob('*.png'), reverse=True)
-        found = []
-        for path in paths:
-            try:
-                design_ai.find(path.stem, self.designs)
-                found.append(self._design_info(path))
-            except (ValueError, OSError):
-                continue        # not one of ours, or damaged
-            if len(found) == design_ai.MAX_OPTIONS:
-                break
-        return {'designs': found}
-
-    @staticmethod
-    def _design_info(path):
-        with Image.open(path) as im:
-            im.thumbnail((320, 320))
-            return dict(id=path.stem, preview_b64=_encoded(np.array(im.convert('RGBA')), 'PNG'))
+        return {'designs': design_ai.recent(self.designs)}
 
     def design_file(self, design_id):
         return design_ai.find(design_id, self.designs)[0].read_bytes()

@@ -45,6 +45,8 @@ The built-in shapes are free and work offline, but they only cover crowns, gems,
 
 Stickers come with a see-through background. Labels, covers and patterns fill their whole shape. Descriptions, and the chosen design when you ask for a change, are sent to OpenAI; camera pictures are not. Every design is saved at full size in `.cache/designs`.
 
+On a phone, start the phone page on the same computer, scan its code, then tap **Design** and **Generate**. The key stays on the computer and is never sent to the phone. Only a phone that scanned the code can draw, and one run of the phone page draws at most 60 pictures.
+
 For a recorded video, add `--kind sticker`, `label`, `cover` or `pattern` to `--prompt`:
 
 ```powershell

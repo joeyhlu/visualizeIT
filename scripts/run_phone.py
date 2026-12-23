@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from tools import phone_runtime                                            # noqa: E402
+from tools.phone_designs import PREFIX as AI_PREFIX, PhoneDesigns          # noqa: E402
 from tools.design_studio import StudioError                                # noqa: E402
 from tools.serve_design_studio import PHONE_STATIC, Handler, StudioServer, tls_context   # noqa: E402
 
@@ -37,6 +38,8 @@ class PhoneHandler(Handler):
     def _dispatch(self):
         if self.headers.get('Host', '').lower() not in self.server.allowed_hosts:
             raise StudioError('forbidden_host', 'Open the address printed on the computer.', 403)
+        if self.path.startswith(AI_PREFIX):
+            return self.server.designs.handle(self, self.path)
         if self.command != 'GET':
             raise StudioError('method_not_allowed', 'This method is not supported.', 405)
         path = self.path.partition('?')[0]
@@ -91,6 +94,7 @@ def create_server(address, port, *, tls=None, hosts=()):
     server = StudioServer((address, port), PhoneHandler)
     server.scheme = 'https'
     server.token = secrets.token_urlsafe(24)          # in the QR code only; routes that cost money can ask for it
+    server.designs = PhoneDesigns(server.token)
     server.static_root = ROOT / 'bench' / 'web' / 'design-studio'
     server.phone_runtime = phone_runtime.PhoneRuntime()
     server.allowed_hosts = {f'{address}:{server.server_port}', f'localhost:{server.server_port}', *hosts}
