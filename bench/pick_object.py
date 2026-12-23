@@ -325,8 +325,10 @@ def align(scene, tracks, frame, bgr, click, shape='auto', mask=None):
         problem = e
     if shape != 'planar':
         surface = _all_around(scene, tracks, frame, mask, side, click)
-        if surface is not None:
+        if surface:
             return surface
+        if surface is False and shape == 'auto':
+            shape = 'planar'
     if problem:
         raise problem
     outline = mask
@@ -336,6 +338,11 @@ def align(scene, tracks, frame, bgr, click, shape='auto', mask=None):
     if surface.shape == 'planar':
         surface = _settle(scene, tracks, frame, surface, mask)
     surface = replace(surface, room=_room(scene, frame, mask, whole, surface, click))
+    if surface.shape == 'cylinder':
+        C, d = _rays(scene, frame, [click])
+        u, v, hit, _ = _trace(surface, surface.axes @ (C - surface.origin), *(surface.axes @ d[0])[:, None])
+        if not hit[0] or (np.abs([u[0], v[0]]) > .6 * np.array(surface.size)).any():
+            raise MappingError(ELSEWHERE)
     if surface.shape == 'planar':
         tapped = _at_tap(scene, frame, surface, mask, click)
         if tapped is not surface:
@@ -347,7 +354,10 @@ def align(scene, tracks, frame, bgr, click, shape='auto', mask=None):
 
 
 def _all_around(scene, tracks, frame, mask, side, click):
-    """The side of a bottle or cup, measured from its outline in many pictures. None when it is not round."""
+    """The side of a bottle or cup, measured from its outline in many pictures.
+
+    None when that does not show whether it is round, and False when it has corners like a box.
+    """
     if _boxiness(mask) < .035:
         return None
     pose = scene.poses[frame]
@@ -371,12 +381,16 @@ def _all_around(scene, tracks, frame, mask, side, click):
         moved, point = np.linalg.norm(middle - point) / far, C + d[0] * ((middle - C) @ d[0])
         if moved < .12:
             break
-    if np.median([_boxiness(m) for _, m in views]) < .05:
-        return None
+    corners = np.median([_boxiness(m) for _, m in views])
     down, right = _unit(d[4] - d[3]), _unit(d[2] - d[1])
     depth = np.linalg.norm(middle - C)
     standing = _standing_axis(scene, middle, down, right, d[0], depth)
     found = turned_shape(scene, views, down, standing)
+    if corners < .05:
+        # A straight glass has the outline of a box, but keeps its width when seen from another side.
+        if found is None or standing is None or not (
+                found.turn > 60 and np.median(found.spread[found.count > 0]) < .02 and abs(found.axis @ standing) > .98):
+            return False if corners < .045 else None
     if found is None or found.turn < 25:
         return None
     axis = found.axis * (1 if found.axis @ down > 0 else -1)
@@ -430,7 +444,7 @@ def _all_around(scene, tracks, frame, mask, side, click):
                 agree = True
             if not agree:
                 return None
-    if not agree and (rough > .028 or abs(at - h) > .35 * radius):
+    if not agree and (rough > .024 or abs(at - h) > .35 * radius):
         return None
     g = (np.arange(49) - 24) / 49 * ROOM
     uv = np.stack([a.ravel() for a in np.meshgrid(g, g)], 1) * s.size
