@@ -125,8 +125,11 @@
       this.keys=this.keys.filter((k,i)=>{k.was=k.camera;k.camera=at.get(k.n)||null;if(!k.camera&&i<this.keys.length-12){k.image.delete();k.descriptors.delete();return false;}return true;});
       this.f=map.f;this.own.clear();
       // Key frames the mapper has not reached yet: where they are in the newer map.
-      if(!first)for(const k of this.keys)if(!k.camera){const X=[],p=[];k.ids.forEach((id,i)=>{const w=this.where(id);if(w){X.push(w);p.push(k.at[i]);}});k.camera=this.pose({X,p},k.was||null,LEAST);if(k.camera)this.extend(k);}
-      if(first)this.guess=map.cameras.at(-1)[1];if(first)this.camera=null;this.locate();
+      let near=null;for(const k of this.keys){
+        if(!k.camera){const X=[],p=[];k.ids.forEach((id,i)=>{const w=this.where(id);if(w){X.push(w);p.push(k.at[i]);}});k.camera=this.pose({X,p},near||(first?null:k.was),LEAST);if(k.camera)this.extend(k);}
+        near=k.camera||near;
+      }
+      if(first)this.guess=near||map.cameras.at(-1)[1];if(first)this.camera=null;this.locate();
     }
     close(){for(const m of this.map?.marks||[])m.descriptors.delete();super.close();}
   }
@@ -221,7 +224,7 @@
         // The place of a newly tapped object comes first.
         if(this.placed().length>grown&&!(this.object&&!this.shape)){this.adjust(4);this.prune();this.triangulate();if(this.keys.length%4===0){this.revisit(5);this.adjust(4);this.prune();}}
       }
-      this.again();this.trim();if(this.known&&!(this.object&&!this.shape))this.landmarks();this.known=true;return this.report();
+      this.again();this.restart();this.trim();if(!this.started)return null;if(this.known&&!(this.object&&!this.shape))this.landmarks();this.known=true;return this.report();
     }
     /** A key frame that shares no followed corners with the map, after a jump or a blur: place it by what it looks like. */
     refind(){
@@ -256,6 +259,11 @@
       const few=this.tracks.filter(t=>t.seen.size>2).sort((a,b)=>b.seen.size-a.seen.size).slice(0,1.5*FEW),best=this.from(few,2,null);
       if(best&&best.score>1.3*this.first.score){this.triangulate();this.grow();if(this.placed().length>=.8*was.placed){this.first=best;this.flat=null;this.shape=null;this.serial++;return;}}
       this.f=was.f;this.keys.forEach((k,i)=>{k.camera=was.cameras[i];});this.tracks.forEach((t,i)=>Object.assign(t,was.tracks[i]));
+    }
+    /** New key frames share plenty of corners with the map and still fit nowhere: the map itself is wrong. Begin again. */
+    restart(){
+      const late=this.keys.slice(-3);if(this.keys.length<6||late.some((k,i)=>k.camera||this.seen(this.keys.length-3+i).X.length<40))return;
+      this.started=this.checked=false;this.shape=null;this.flat=null;this.serial++;this.f=Surface.FOCAL*this.long;for(const t of this.tracks)t.X=null;for(const k of this.keys){k.camera=null;k.marks=null;k.found2=null;k.tried=null;}
     }
     /** How strong the edges are in a key frame, softened by s pixels. */
     edges(key,s){
