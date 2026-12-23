@@ -14,7 +14,8 @@ let spot = null;         // {x, y, frame, outline}
 let design = 'sample';
 let own = null;          // the user's picture
 let preview = null;     // the chosen moment with the design really on the object
-let asked = 0;           // the newest frame or outline request, so that late answers are dropped
+let asked = 0;           // the newest outline request, so that late answers are dropped
+let loading = 0;         // the same for the shown moment
 
 const show = name => {
   for (const id of ['pick', 'send', 'place', 'work', 'finish']) $(id).hidden = id !== name;
@@ -100,21 +101,22 @@ async function getReady() {
 // ---------------------------------------------------------- moment and object
 
 async function frame() {
-  const turn = ++asked, n = +$('moment').value;
+  const turn = ++loading, n = +$('moment').value;
   const image = new Image();
   image.src = `/api/video/${job.id}/frame?n=${n}`;
   try { await image.decode(); } catch {
-    if (turn === asked) problem('This moment could not be loaded. Move the slider a little.');
+    if (turn === loading) problem('This moment could not be loaded. Move the slider a little.');
     return;
   }
-  if (turn !== asked) return;
+  if (turn !== loading) return;
   picture = image;
   draw();
 }
 let slow;
 $('moment').addEventListener('input', () => {
-  spot = preview = null; asked++; $('finding').hidden = true;
-  ready();
+  // A finished tap stays: the design is shown at every other moment too.
+  if (!spot || !spot.outline) { spot = null; asked++; $('finding').hidden = true; }
+  ready(); renew();
   clearTimeout(slow);
   slow = setTimeout(frame, 120);
 });
@@ -147,7 +149,7 @@ function ready() {
   $('start').textContent = ok ? 'Make the video' : spot && !spot.outline ? 'Finding the object' : 'Tap the object first';
   $('placeTitle').textContent = preview ? 'Adjust it, or tap another spot' : 'Tap the object';
   $('state').textContent = !job ? '' : job.unsolvable || (!job.solved ? `Getting an exact preview ready: ${Math.round(job.done * 100)}%`
-    : busy && !preview ? 'Placing the design' : preview ? 'Light and shadow are added in the video.' : '');
+    : busy && !preview ? 'Placing the design' : preview ? 'Move the slider to check other moments. Light and shadow are added in the video.' : '');
 }
 
 function draw() {
@@ -155,7 +157,7 @@ function draw() {
   const view = $('view'), g = view.getContext('2d'), w = view.width = picture.naturalWidth, h = view.height = picture.naturalHeight;
   g.drawImage(preview || picture, 0, 0, w, h);
   if (preview) return;
-  if (!spot) return;
+  if (!spot || spot.frame !== +$('moment').value) return;
   if (!spot.outline) {
     g.fillStyle = '#ff9e70'; g.beginPath(); g.arc(spot.x * w, spot.y * h, w / 60, 0, 7); g.fill();
     return;
@@ -174,7 +176,7 @@ async function renew() {
   const turn = asked;
   ready();
   try {
-    const image = new Image(), url = URL.createObjectURL(await call(`/${job.id}/preview`, wish(), true));
+    const image = new Image(), url = URL.createObjectURL(await call(`/${job.id}/preview`, {...wish(), show: +$('moment').value}, true));
     image.src = url;
     await image.decode();
     URL.revokeObjectURL(url);
@@ -294,7 +296,7 @@ $('save').onclick = async () => {
   link.href = url + '&download'; link.download = 'visualizeit.mp4'; link.click();
 };
 $('again').onclick = () => { show('place'); ready(); draw(); getReady(); };
-$('restart').onclick = () => { asked++; if (job) call(`/${job.id}/stop`, {}).catch(() => {}); job = spot = picture = preview = null; problem(''); $('result').removeAttribute('src'); show('pick'); };
+$('restart').onclick = () => { asked++; loading++; if (job) call(`/${job.id}/stop`, {}).catch(() => {}); job = spot = picture = preview = null; problem(''); $('result').removeAttribute('src'); show('pick'); };
 
 call('').then(about => {
   $('limits').textContent = `Up to ${about.max_seconds} seconds.`;

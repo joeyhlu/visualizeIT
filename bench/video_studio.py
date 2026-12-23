@@ -327,8 +327,9 @@ class VideoStudio:
         return video.surface[1]
 
     def _preview(self, video, data):
-        """The chosen moment with the design where the video will have it."""
+        """Any moment of the video with the design where the video will have it."""
         frame, click = self._spot(video, data)
+        shown = int(_number(data, 'show', 0, video.frames - 1, frame))
         design, placement = self._art(data)
         if not video.solved:
             raise _Refused(409, 'The preview is not ready yet.')
@@ -337,9 +338,10 @@ class VideoStudio:
         if surface is None:
             raise _Refused(422, 'The camera is hard to place at this moment. You can still make the video.')
         tracks, scene = video.solved
-        picture = video.picture(frame)
+        picture = video.picture(shown)
         size = np.array(picture.shape[1::-1]) / tracks.size
-        Painter(scene, surface, _bgra(design), placement, tuple(size)).draw(picture, scene.poses[frame])
+        if np.isfinite(scene.poses[shown]).all():       # otherwise the object is out of view
+            Painter(scene, surface, _bgra(design), placement, tuple(size)).draw(picture, scene.poses[shown])
         return cv2.imencode('.jpg', picture, [cv2.IMWRITE_JPEG_QUALITY, 88])[1].tobytes()
 
     def _start(self, video, data):

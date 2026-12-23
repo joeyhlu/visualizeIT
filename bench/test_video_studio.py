@@ -165,6 +165,13 @@ class TestVideoStudio(unittest.TestCase):
         picture = cv2.imdecode(np.frombuffer(jpeg, np.uint8), 0)
         self.assertGreater(int(picture[48, 32]), 150)       # the light design over a dark frame
         self.assertLess(int(picture[5, 5]), 80)
+        for moment, light in ((9, True), (23, False)):      # the camera's place is unknown at 23
+            r, jpeg = self.ask('POST', f'/api/video/{job}/preview', json.dumps(wish | dict(show=moment)), Authorization='Bearer secret')
+            self.assertEqual(r.status, 200, jpeg)
+            plain = self.ask('GET', f'/api/video/{job}/frame?n={moment}')[1]
+            shown, plain = (int(cv2.imdecode(np.frombuffer(p, np.uint8), 0)[48, 32]) for p in (jpeg, plain))
+            self.assertEqual(shown - plain > 25, light, (moment, shown, plain))
+        self.assertEqual(self.post(f'/api/video/{job}/preview', wish | dict(show=24))[0], 400)
         self.assertEqual(self.post(f'/api/video/{job}/preview', wish | dict(frame=23))[0], 422)
         with mock.patch.object(video_studio, 'map_video', side_effect=MappingError('reached')):
             self.start(job, frame=23)
