@@ -1217,7 +1217,7 @@ class Painter:
                 low = [cv2.resize(a, small, interpolation=cv2.INTER_AREA) for a in (rx, ry, rz)]
                 u, v, hit, facing = (np.asarray(a, np.float32) for a in _trace(s, c, *low))
                 # Lone specks appear along the horizon when the side is nearly out of sight.
-                hit = cv2.morphologyEx(hit, cv2.MORPH_OPEN, np.ones((2, 2)))
+                hit = np.minimum(hit, cv2.morphologyEx(hit, cv2.MORPH_OPEN, np.ones((3, 3))))
                 # Spread the hits a little, so that misses do not leak into the edge.
                 wide = np.maximum(cv2.blur(hit, (3, 3)), 1e-6)
                 u, v = (np.where(hit > 0, a, cv2.blur(a * hit, (3, 3)) / wide) for a in (u, v))
