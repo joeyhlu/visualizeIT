@@ -13,7 +13,7 @@ FILES = (
     'README.md', 'Start_VisualizeIT_Studio.bat', 'docs/sample-card.png', 'docs/studio-v2.md',
     'bench/studio_ui.html',
     *(f'bench/{module}.py' for module in (
-        '__init__', 'bop_assets', 'cad_onboarding', 'camera_tracking', 'design_generator',
+        '__init__', 'bop_assets', 'cad_onboarding', 'camera_tracking', 'design_ai', 'design_generator',
         'fast_tracker', 'gpu_model_overlay', 'gpu_overlay', 'hand_control', 'hd_experiment', 'instant_target',
         'live_pipeline', 'mapping_candidates', 'model', 'motion_model', 'obj_model',
         'occlusion_mask', 'performance_experiment', 'pick_object', 'ply_model', 'recorded_cache',

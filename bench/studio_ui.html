@@ -28,6 +28,7 @@ input[type=range],input[type=checkbox]{margin:0;accent-color:var(--accent)}input
 summary{padding:5px 0}summary:hover,header a:hover{color:var(--ink)}details[open]>summary{margin-bottom:8px}#placement summary{color:var(--ink);font-weight:600;font-size:15px}
 .chips{gap:6px}.chips button{font-size:12px;padding:5px 8px;min-height:32px}.drop{padding:12px;border:1px dashed #8394bb;border-radius:8px;overflow-wrap:anywhere}.drop.over{border-color:var(--sky);background:var(--active)}input[type=file]{width:100%}
 #meshTint{padding:2px;width:46px;cursor:pointer}.preview{flex-wrap:nowrap;gap:14px;margin-top:4px}.checker{width:68px;height:68px;flex:none;background:repeating-conic-gradient(var(--line) 0 25%,var(--control) 0 50%) 0 0/14px 14px;border-radius:9px;overflow:hidden}.checker img{width:100%;height:100%;object-fit:contain}
+.options3{display:grid;grid-template-columns:repeat(auto-fill,minmax(88px,1fr));gap:8px}.options3 button{padding:4px;aspect-ratio:1;background:repeating-conic-gradient(var(--line) 0 25%,var(--control) 0 50%) 0 0/14px 14px}.options3 img{display:block;width:100%;height:100%;object-fit:contain}.options3 button[aria-pressed=true]{outline:3px solid var(--accent);outline-offset:1px}
 #assetTitle{overflow-wrap:anywhere}.exports{margin-top:5px;font-size:12px}.exports a[aria-disabled=true]{display:none}
 .stage{align-self:start;min-width:0;scroll-margin:14px}.stageHead{margin:0 0 14px}#frameNo{margin-left:auto;font-size:13px;color:var(--muted)}
 #state{color:var(--muted);font-size:11px;font-weight:650;letter-spacing:.04em}#state::before{content:'';display:inline-block;background:currentColor;border-radius:50%;width:7px;height:7px;margin:0 6px 1px 0}
@@ -70,7 +71,7 @@ summary{padding:5px 0}summary:hover,header a:hover{color:var(--ink)}details[open
   </div></section>
   <section class="controls" id="design"><h2><small>02</small>Customize your design</h2><div class="stack">
     <div class="segments" aria-label="Design source" role="group"><button id="promptTab" aria-pressed="true">Prompt</button><button id="pictureTab" aria-pressed="false">Picture</button><button id="meshTab" aria-pressed="false">3D Mesh</button></div>
-    <div id="promptPane" class="stack"><label class="field">Describe your design<input id="prompt" value="gold royal crown" maxlength="2048"></label><details><summary>Try a preset</summary><div class="chips" id="presets" aria-label="Prompt presets"></div></details>
+    <div id="promptPane" class="stack"><div class="segments" role="group" aria-label="How to draw it"><button id="aiTab" aria-pressed="false" disabled>AI drawing</button><button id="shapesTab" aria-pressed="true">Built-in shapes</button></div><p id="aiHint" class="hint">Built-in shapes cover crowns, gems, stars, badges and simple patterns. To draw anything else, set up <a href="https://github.com/joeyhlu/visualizeIT#draw-designs-with-ai" target="_blank" rel="noopener">AI drawing</a>.</p><label class="field">Describe your design<input id="prompt" value="gold royal crown" maxlength="2048"></label><div id="aiPane" class="stack" hidden><div class="pair"><label class="field">Kind<select id="kind"><option value="sticker">Sticker or shirt print</option><option value="label">Bottle label</option><option value="cover">Book or box cover</option><option value="pattern">All-over pattern</option></select></label><label class="field">Options<select id="count"><option>1</option><option>2</option><option selected>3</option><option>4</option></select></label></div><p class="hint">Each option is charged to your OpenAI account, about 5 cents in December 2026.</p></div><details id="presetBox"><summary>Try a preset</summary><div class="chips" id="presets" aria-label="Prompt presets"></div></details>
     </div>
     <div id="picturePane" class="stack" hidden><label class="field drop" id="drop">Drop a design picture or choose a file<input type="file" id="designFile" accept="image/png,image/jpeg,image/webp"><span id="fileName" class="hint"></span></label><label class="line"><input type="checkbox" id="removeBg" checked> Remove background</label></div>
     <div id="meshPane" class="stack" hidden><label class="field drop" id="meshDrop">Drop a GLB, OBJ, or ASCII PLY, or choose a file<input type="file" id="meshFile" accept=".glb,.obj,.ply"><span id="meshName" class="hint"></span></label><label class="line hint">Mesh tint (if untextured) <input type="color" id="meshTint" value="#e8c462"></label></div>
@@ -80,6 +81,8 @@ summary{padding:5px 0}summary:hover,header a:hover{color:var(--ink)}details[open
       <label id="providerLabel" class="line hint" title="Set OPENAI_API_KEY or HF_TOKEN to enable"><input type="checkbox" id="useProvider" disabled> Use AI provider for prompts</label>
     </div></details>
     <button id="generate" class="primary">Generate design</button>
+    <div id="results" class="stack" hidden><p id="resultsTitle" class="hint" role="status"></p><div id="options" class="options3"></div>
+      <div id="changePane" class="stack" hidden><label class="field">Ask for a change<input id="change" maxlength="2048" placeholder="Make the background navy"></label><div class="pair"><button id="applyChange">Redraw with this change</button><a id="fullSize" class="hint" download>Download full size</a></div></div></div>
     <div class="preview"><div class="checker"><img id="preview" alt="Current design artwork" hidden></div><div><strong id="assetTitle">Current design</strong><div id="mesh" class="assetMeta">Loading…</div><div class="exports"><span class="hint">Export</span><a data-fmt="ply" download>PLY</a><a data-fmt="obj" download>OBJ</a><a data-fmt="png" download>PNG</a></div></div></div>
     <a href="#viewport" class="mobile">Back to preview ↑</a>
   </div></section>
@@ -137,6 +140,7 @@ const view = $('view'), ctx = view.getContext('2d');
 // The clean source buffer never contains selection chrome or composited artwork.
 const source = document.createElement('canvas'), src = source.getContext('2d');
 const video = $('liveVideo'), overlayCanvas = $('glOverlay'), screenEl = view.parentElement;
+let aiReady = false, aiOn = false, drawing = false, chosenDesign = null;
 let mode = 'model_3d', designSource = 'prompt', designFile = null, meshFile = null, stream = null, stillImage = null;
 let active = null, selecting = false, frozen = false, box = null, anchor = null;
 let lastAsset = null, lastTelemetry = null, facingMode = 'environment';
@@ -180,6 +184,8 @@ function sync() {
   $('reselect').hidden = !stream || active!=='instant'; $('reselect').disabled = busy || !stream?.active;
   $('cameraTools').hidden = !stream; $('lock').hidden = !selecting;
   $('generate').disabled = busy || (designSource === 'picture' && !designFile) || (designSource === 'mesh' && !meshFile);
+  $('generate').disabled ||= drawing; $('applyChange').disabled = busy || drawing;
+  for (const option of $('options').children) option.disabled = busy;
   $('designFile').disabled = $('meshFile').disabled = busy;
   for (const chip of $('presets').children) chip.disabled = busy;
   $('prepare').disabled = $('quickDemo').disabled = $('loadCad').disabled = busy || !$('clips').value;
@@ -406,7 +412,8 @@ $('prompt').onkeydown = e => { if (e.key==='Enter' && !e.isComposing && !e.repea
 function designTab(name) {
   designSource = name;
   $('generate').textContent = name==='prompt' ? 'Generate design' : 'Apply changes';
-  $('providerLabel').hidden = name !== 'prompt';
+  $('providerLabel').hidden = name !== 'prompt' || aiReady;
+  $('results').hidden = name !== 'prompt' || !aiOn || !$('resultsTitle').textContent;
   for (const id of designSources) {
     $(id+'Tab').setAttribute('aria-pressed',String(id === name)); $(id+'Pane').hidden = id !== name;
   }
@@ -472,26 +479,80 @@ async function requestDesign(path, body) {
     throw e;
   }
 }
-$('generate').onclick = () => action('Generating design…',async () => {
+function drawWith(ai) {
+  aiOn = ai; pressed('aiTab','shapesTab',ai);
+  $('aiPane').hidden = !ai; $('presetBox').hidden = ai; $('aiHint').hidden = aiReady;
+  assetMode(!ai); designTab(designSource);
+}
+$('aiTab').onclick = () => drawWith(true); $('shapesTab').onclick = () => drawWith(false);
+function showOptions(designs, title) {
+  $('resultsTitle').textContent = title; $('results').hidden = designSource !== 'prompt' || !aiOn;
+  $('changePane').hidden = true; chosenDesign = null;
+  $('options').replaceChildren(...designs.map((design,i) => {
+    const button = document.createElement('button'), image = document.createElement('img');
+    image.src = 'data:image/png;base64,' + design.preview_b64; image.alt = `Option ${i+1}`;
+    button.append(image); button.setAttribute('aria-pressed','false');
+    button.onclick = () => applyDesign('Applying design…',async options => {
+      const result = await requestDesign('design/use',{...options,design_id:design.id});
+      chosenDesign = design.id; $('resultsTitle').textContent = designs.length>1 ? 'Using this one. Click another to swap.' : 'Using this design.';
+      for (const other of $('options').children) other.setAttribute('aria-pressed',String(other===button));
+      $('changePane').hidden = false; $('fullSize').href = '/api/design/file?id=' + encodeURIComponent(design.id);
+      return result;
+    });
+    return button;
+  }));
+  sync();
+}
+// Drawing can take a minute. Leave the camera and the rest of the studio usable meanwhile.
+async function drawDesigns(body) {
+  if (drawing) return;
+  drawing = true; sync();
+  const title = $('resultsTitle').textContent, started = Date.now();
+  $('results').hidden = false;
+  const tell = () => { $('resultsTitle').textContent = `Drawing… ${Math.round((Date.now()-started)/1000)} s. This can take a minute.`; };
+  tell(); const timer = setInterval(tell,1000);
+  try {
+    const {designs} = await api('design/draw',body);
+    clearInterval(timer);
+    showOptions(designs,designs.length>1 ? 'Pick the one you like.' : 'Pick it to use it.');
+    if (designs.length===1 && !busy) $('options').firstChild.click();
+  } catch (e) { $('resultsTitle').textContent = title; $('results').hidden = !title; notice(e.message || String(e),true); }
+  finally { clearInterval(timer); drawing = false; sync(); }
+}
+$('change').onkeydown = e => { if (e.key==='Enter' && !e.isComposing && !e.repeat) $('applyChange').click(); };
+$('applyChange').onclick = () => {
+  if (!$('change').value.trim()) return notice('Describe the change you want first.',true);
+  void drawDesigns({prompt:$('change').value,count:1,change_id:chosenDesign});
+};
+$('generate').onclick = () => {
+  if (designSource==='prompt' && aiOn) {
+    if (!$('prompt').value.trim()) return notice('Describe your design first.',true);
+    void drawDesigns({prompt:$('prompt').value,kind:$('kind').value,count:+$('count').value}); return;
+  }
+  void applyDesign('Generating design…',requestSource);
+};
+async function requestSource(options) {
+  if (designSource === 'mesh') {
+    const color_rgb = $('meshTint').value.slice(1).match(/../g).map(channel => parseInt(channel,16));
+    return requestDesign('generate/mesh',{size_m:options.size_m,filename:meshFile.name,color_rgb,mesh_b64:(await readData(meshFile)).split(',')[1]});
+  }
+  if (designSource === 'picture')
+    return requestDesign('generate/image',{...options,remove_bg:$('removeBg').checked,image_b64:(await readData(designFile)).split(',')[1]});
+  return requestDesign('generate/prompt',{...options,prompt:$('prompt').value,use_env_provider:!aiReady && !$('useProvider').disabled && $('useProvider').checked});
+}
+const applyDesign = (label, request) => action(label,async () => {
   if(prepared){invalidatePrepared(); await drainFrames();}
   if (pendingComposite?.token===epoch) await pendingComposite.promise;
   else if (inFlight && !native) epoch++; // Cancel a camera encode not yet submitted.
   const options = {mode,size_m:+$('size').value/1000,depth_m:+$('depth').value/1000};
-  let result;
-  if (designSource === 'mesh') {
-    const color_rgb = $('meshTint').value.slice(1).match(/../g).map(channel => parseInt(channel,16));
-    result = await requestDesign('generate/mesh',{size_m:options.size_m,filename:meshFile.name,color_rgb,mesh_b64:(await readData(meshFile)).split(',')[1]});
-  } else if (designSource === 'picture') {
-    result = await requestDesign('generate/image',{...options,remove_bg:$('removeBg').checked,image_b64:(await readData(designFile)).split(',')[1]});
-  } else {
-    result = await requestDesign('generate/prompt',{...options,prompt:$('prompt').value,use_env_provider:!$('useProvider').disabled && $('useProvider').checked});
-  }
+  const result = await request(options);
   const wasNative=native;
   if (!wasNative && active) frameRendered=false;
   showAsset(result); syncLayers();
   if(wasNative!==native)refreshFrame=true;
   if (native) void ensureMesh(result.revision);
   else if (!prepared && !wasNative && active && result.frame) await display(result.frame,epoch,false);
+  if (result.ignored) return notice(`Built-in shapes can't draw “${result.ignored}”, so this is a badge with those words. ${aiReady ? 'Switch to AI drawing to draw it.' : 'AI drawing can draw it once it is set up.'}`,true);
   notice(active ? 'Design applied. Drag the preview to reposition it.' : selecting ? 'Design ready. Lock your selection to see it.' : 'Design ready. Choose a scene to see it in AR.');
 });
 function pause(finishComposite=false) {
@@ -1145,6 +1206,9 @@ window.addEventListener('pagehide',() => {
 });
 action('Connecting to studio…',async () => {
   const data=await api('status'); showAsset(data.asset);
+  aiReady = data.ai_drawing; $('aiTab').disabled = !aiReady; drawWith(aiReady);
+  if (aiReady) { $('prompt').value = ''; $('prompt').placeholder = 'Vintage coffee label with a sleepy owl, saying "Night Owl"';
+    const {designs} = await api('design/recent'); if (designs.length) showOptions(designs,'Your latest designs.'); }
   $('useProvider').disabled = !data.ai_provider_available; $('useProvider').checked = false;
   if (data.ai_provider_available) $('providerLabel').title = 'Send the prompt to the configured image provider';
   if (placementDue===null) { for (const input of placementInputs) input.value=data.placement[input.id]; appliedPlacement=placementValues(); showPlacement(); }

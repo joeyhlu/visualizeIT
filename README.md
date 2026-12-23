@@ -34,6 +34,23 @@ Run `.\.venv\Scripts\python.exe scripts\check_studio_camera.py` for a synthetic 
 
 To verify the local server, renderer and playback cache, run `.\.venv\Scripts\python.exe -m unittest bench.test_studio_server bench.test_recorded_cache bench.test_gpu_overlay` in a separate terminal. Prepared playback uses cached measurements and cannot establish live-camera speed.
 
+## Draw designs with AI
+
+The built-in shapes are free and work offline, but they only cover crowns, gems, stars, badges and simple patterns. To draw anything you can describe, Studio can use OpenAI's image model (`gpt-image-2.6-flare`).
+
+1. Create a key at [platform.openai.com/api-keys](https://platform.openai.com/api-keys) and add a few dollars of credit. A ChatGPT subscription does not cover this. At December 2026 prices each design costs about 5 cents.
+2. In PowerShell, run `setx OPENAI_API_KEY "your-key"`. Close every terminal, then start Studio again. Never put the key in a file inside this repository.
+3. In **Customize your design**, choose **AI drawing**. Describe the design, pick what it is for, and choose how many options you want. Put words that must appear in quotes.
+4. Click the option you like to place it on the object. **Redraw with this change** alters the chosen one, for example "make the background navy".
+
+Stickers come with a see-through background. Labels, covers and patterns fill their whole shape. Descriptions, and the chosen design when you ask for a change, are sent to OpenAI; camera pictures are not. Every design is saved at full size in `.cache/designs`.
+
+For a recorded video, add `--kind sticker`, `label`, `cover` or `pattern` to `--prompt`:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\map_video.py --video walk.mp4 --prompt 'coffee label with a sleepy owl, saying "Night Owl"' --kind label --output mapped.mp4
+```
+
 ## Put a design into a recorded video
 
 Film a still object while you walk around it, then run:
@@ -43,7 +60,7 @@ Film a still object while you walk around it, then run:
 .\.venv\Scripts\python.exe scripts\map_video.py --video walk.mp4 --design logo.png --output mapped.mp4
 ```
 
-Click the object and press Enter. The design lines up with the clicked side's edges, wraps around a bottle where you clicked, or follows a curved shape such as a shoe. To choose the area yourself, draw a box instead. Without the window, use `--click 0.5,0.4` or `--box 0.3,0.2,0.7,0.8`. If a click picks up only a picture printed on the object, click a plainer spot, or pass a rough `--box` with `--snap` to line up with the edges inside it. `--shape` forces `planar` or `cylinder`. Use `--prompt "neon shield"` instead of `--design` to generate a design. `--frame`, `--scale`, `--dx`, `--dy` and `--rotate` adjust the placement. The design takes on the shadows, glare, brightness and movement blur of the object under it, and its colours shift to match the light and tones around it. `--color-match 0.5` shifts them less, which helps with brand colours, and `--no-shading` leaves the design untouched. The output has no sound. ffmpeg is used when it is on PATH.
+Click the object and press Enter. The design lines up with the clicked side's edges, wraps around a bottle where you clicked, or follows a curved shape such as a shoe. To choose the area yourself, draw a box instead. Without the window, use `--click 0.5,0.4` or `--box 0.3,0.2,0.7,0.8`. If a click picks up only a picture printed on the object, click a plainer spot, or pass a rough `--box` with `--snap` to line up with the edges inside it. `--shape` forces `planar` or `cylinder`. Use `--prompt "neon shield"` instead of `--design` to generate a design from the built-in shapes. `--frame`, `--scale`, `--dx`, `--dy` and `--rotate` adjust the placement. The design takes on the shadows, glare, brightness and movement blur of the object under it, and its colours shift to match the light and tones around it. `--color-match 0.5` shifts them less, which helps with brand colours, and `--no-shading` leaves the design untouched. The output has no sound. ffmpeg is used when it is on PATH.
 
 This path (`bench/video_map.py`) solves the camera movement from the whole scene, so the object needs only a little visible detail. It then locks the design to the object's own print in every frame, and finds the place again after the object has been out of view. Quick jerks that throw the object out of the frame and back are fine too, though the design can be missing or slightly off in the few most blurred frames. It assumes the object and most of the background stay still. It does not yet handle a moving object, cloth that changes shape, or hands passing in front of the design. Shading is measured from changes over the clip, so light that never changes is partly a guess, and small sharp highlights come out softer.
 
