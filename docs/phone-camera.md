@@ -12,12 +12,14 @@ Analyze circle is exactly 1.3 times the diameter of the side circles. Open the
 rear camera, then hold Analyze to request the center object's outline, or tap
 an object directly. The camera stays live. A fresh observed outline exposes
 **Use object**; pressing it puts the current design on.
-The glow indicates the press, not successful tracking.
+The glow indicates the press, not successful tracking. Nothing glows at rest:
+buttons light up while pressed and fade when released (`--glow` in `phone.css`). Box sizes, corners and spacing are set at the top of
+that file; controls that look smaller keep a 44 px touch area.
 
-The six interface states share frosted glass, a restrained pink/purple/peach rim,
+The six interface states share neutral dark glass, white primary buttons,
 system typography and safe-area spacing:
 
-- **Camera:** circular Ask / Analyze / Design controls; the rim brightens only
+- **Camera:** circular Ask / Analyze / Design controls; edge light shows only
   while Analyze is held and clears on release or cancellation.
 - **Ask:** a full-screen glass conversation with its own close control. This is
   an explicitly labelled local, rule-based idea helper. It collects object,
@@ -40,7 +42,7 @@ Settings contains camera switching, selection reset, Stop, artwork options,
 Refresh app and Back to studio. Scene taps are blocked behind open surfaces;
 keyboard focus stays within the active dialog. Reduced motion removes the long
 spin, and reduced transparency supplies stronger material backing. Text-bearing
-panels and gradient actions use contrast-budgeted foregrounds over bright footage.
+panels and buttons use contrast-budgeted foregrounds over bright footage.
 Native phone status bars and browser chrome belong to the operating system.
 
 Import accepts PNG, JPEG and WebP content up to 12 MiB and 24 megapixels. Headers

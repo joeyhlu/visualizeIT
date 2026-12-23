@@ -29,6 +29,10 @@ Speed: time changes back to back with the previous commit on the same idle machi
 
 `bench/pick_object.py` turns a click into an outline, a flat or round shape and squared-up edges. `bench/hand_control.py` finds hands and turns pinches into placement. Both run MediaPipe models through OpenCV, so neither needs the `mediapipe` package. Studio serves them at `/api/pick` and `/api/hands`. The hand models run in a separate one-core process: running them inside the server took processor time from live tracking and caused `LOST`. Compare live tracking with Hand control on and off after changing it. Tests: `python -m unittest bench.test_hand_control`.
 
+## Generated designs
+
+`bench/design_ai.py` draws designs with OpenAI; `bench/design_generator.py` holds the free built-in shapes. Every call costs the owner money, so never call it without being asked, and keep saving each picture before using it. Drawing runs outside the graphics thread, or live tracking would freeze. Never remove the background of a label, cover or pattern: their plain edges belong to the design. OpenAI retires models (`gpt-image-1` stopped working in October 2026), so check `MODEL` first if drawing fails. The phone page reaches it through `tools/phone_designs.py` and `bench/web/design-studio/phone-ai.js`: the key never leaves the computer, every route checks the QR code's key, and drawings are polled because a phone or tunnel drops long requests. Tests use stand-in replies: `python -m unittest bench.test_design_ai tools.test_phone_designs`.
+
 ## What shipped
 
 | Reference | Progress |

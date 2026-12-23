@@ -30,7 +30,7 @@ async page=>{
     check(await page.evaluate(()=>{const side=document.querySelector('#ask-button .dock-circle').getBoundingClientRect(),center=document.querySelector('#analyze .dock-circle').getBoundingClientRect();return Math.abs(center.width/side.width-1.3)<.005&&Math.abs(center.height/side.height-1.3)<.005;}),`Analyze circle is exactly 1.3x ${width}x${height}`);
     for(const id of ['ask-button','analyze','design-button','ask-open','camera-menu-toggle'])check(await onScreen(page.locator('#'+id)),`${id} reachable ${width}x${height}`);
     await page.locator('#design-button').click();await surface('chooser');
-    check(!(await page.locator('#primary-controls').isVisible()),`Chooser hides home controls ${width}x${height}`);if(height>width)check(await page.locator('#chooser-sheet .sheet').evaluate(el=>el.getBoundingClientRect().height>=innerHeight*.33),'Portrait chooser matches reference height');
+    check(!(await page.locator('#primary-controls').isVisible()),`Chooser hides home controls ${width}x${height}`);if(height>width)check(await page.locator('#chooser-sheet .sheet').evaluate(el=>el.getBoundingClientRect().height<=innerHeight*.33),'Portrait chooser is no taller than a third of the screen');
     check(await onScreen(page.locator('#choose-generate'))&&await onScreen(page.locator('#import-design')),`Chooser actions in viewport ${width}x${height}`);
     await page.locator('#choose-generate').click();await surface('generate');
     check(await onScreen(page.locator('#generate-close')),`Generate close reachable ${width}x${height}`);await page.locator('#generate-artwork').scrollIntoViewIfNeeded();check(await onScreen(page.locator('#generate-artwork')),`Generate CTA reachable by panel scroll ${width}x${height}`);

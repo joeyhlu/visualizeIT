@@ -336,7 +336,7 @@ class DesignGeneratorTests(unittest.TestCase):
             self.assertEqual(req.get_header("Authorization"), "Bearer openai-env")
             self.assertEqual(urlopen.call_args.kwargs["timeout"], 45.0)
             body = json.loads(req.data)
-            self.assertEqual((body["model"], body["size"]), ("gpt-image-1", "1024x1024"))
+            self.assertEqual((body["model"], body["size"]), ("gpt-image-2.6-flare", "1024x1024"))
             self.assertTrue(body["prompt"].startswith(prompt))
             self.assertIn("solid", body["prompt"])
 

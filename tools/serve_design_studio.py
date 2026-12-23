@@ -32,13 +32,14 @@ PHONE_STATIC = {
     "/camera": ("phone.html", "text/html; charset=utf-8"),
     "/phone.html": ("phone.html", "text/html; charset=utf-8"),
     "/phone.css": ("phone.css", "text/css; charset=utf-8"),
+    "/phone-ai.css": ("phone-ai.css", "text/css; charset=utf-8"),
     "/phone.webmanifest": ("phone.webmanifest", "application/manifest+json"),
     "/phone-icon.svg": ("phone-icon.svg", "image/svg+xml"),
     "/phone-icon.png": ("phone-icon.png", "image/png"),
     **{path: STATIC[path] for path in ("/studio.css", "/design-engine.js")},
     **{f"/{name}.js": (f"{name}.js", "text/javascript; charset=utf-8")
        for name in ("phone-camera", "phone-segment-worker", "phone-selection", "phone-pipeline", "phone-glass-helpers",
-                    "phone-surface", "phone-overlay", "phone-tracker", "phone-track-worker", "phone-track-client")},
+                    "phone-surface", "phone-overlay", "phone-tracker", "phone-track-worker", "phone-track-client", "phone-ai")},
 }
 STATIC.update(PHONE_STATIC)
 
