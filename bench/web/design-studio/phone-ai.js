@@ -47,7 +47,7 @@
   function setMode(ai){
     on=ai;aiButton.setAttribute('aria-pressed',String(ai));patternButton.setAttribute('aria-pressed',String(!ai));
     extra.classList.toggle('ai-hidden',!ai);results.classList.toggle('ai-hidden',!ai||!options.children.length);
-    $('generate-capability').textContent=ai?'About 5 cents per option. OpenAI gets your words and any design you change, never camera pictures.':plain.capability;
+    $('generate-capability').textContent=ai?'About 5¢ each, drawn by OpenAI. It never sees your camera.':plain.capability;
     for(const id of ['ideas-title','prompt-ideas'])$(id).classList.toggle('ai-hidden',ai);
     $('phone-prompt').placeholder=ai?'Coffee label with a sleepy owl, saying "Night Owl"':plain.placeholder;
     say('');sync();
