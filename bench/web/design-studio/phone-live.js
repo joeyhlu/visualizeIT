@@ -5,7 +5,8 @@
  *             camera from those whose place in the room is known.
  *   Mapper    runs beside it on key frames. It gives corners their place in the room (phone-scene.js),
  *             and fits the tapped object's shape to its outline from several sides.
- * phone-tracker.js still leads until the map is ready, and whenever the object itself is moved.
+ * The room is learned while the person points the camera, before they tap (`watch`), so the tapped object gets
+ * its place almost at once. phone-tracker.js leads until the map is ready, and whenever the object itself is moved.
  * Positions are measured in every frame and never averaged over time. */
 (function(root,factory){
   const node=typeof module==='object'&&module.exports,api=node?factory(require('./phone-surface.js'),require('./phone-scene.js'),require('./phone-tracker.js')):factory(root.PhoneSurface,root.PhoneScene,root.PhoneTracker);
@@ -44,7 +45,7 @@
       if(!fresh&&!this.held){
         const moved=this.live.filter(l=>l.key===key.n).map(l=>Math.hypot(l.at[0]-l.from[0],l.at[1]-l.from[1]));
         fresh=median(moved)>(this.map?.045:.02)*this.long||moved.length<.55*key.count||moved.length<40;
-        if(this.camera===null&&this.map)fresh=fresh&&(moved.length>40||this.n-key.n>=10);
+        if(this.camera===null&&this.map)fresh=fresh&&this.n-key.n>=(moved.length>40?5:10);
       }
       return fresh?this.mark(image):null;
     }
@@ -55,9 +56,18 @@
       for(const l of this.live){const w=this.where(l.id);if(w){X.push(w);p.push(l.at);who.push(l);}}
       let c=null;
       if(X.length>=LEAST)c=this.pose({X,p},this.camera||this.guess,LEAST);
+      if(c&&this.lost&&!this.near(c,X)&&X.filter((w,i)=>this.error(c,w,p[i])<REACH).length<this.enough(X))c=null;
       if(c){let n=0;who.forEach((l,i)=>{const off=this.error(c,X[i],p[i]);if(off<REACH)n++;l.off=off<REACH?0:(l.off||0)+(off<2*REACH?.4:1);});if(who.some(l=>l.off>4))this.live=this.live.filter(l=>!(l.off>4));this.agree=n/X.length;}
-      if(!c)c=this.lost%2===0?this.reach()||this.recognise():this.recognise();
+      // One search a frame, and fewer after a while: slow frames would only make the next jump bigger.
+      if(!c&&(this.lost<12||this.lost%3===0))c=this.lost%2===0?this.reach():this.recognise();
       if(c){this.camera=c;this.guess=c;this.lost=0;}else{this.camera=null;this.lost++;}
+    }
+    /** After a loss a few chance matches must not decide where the camera is: everything after would build on it. */
+    enough(X){return Math.max(20,.5*X.length);}
+    /** Whether a camera is where the last one could have moved to since. */
+    near(c,X){
+      const g=this.guess;if(!g||this.lost>15)return false;const e=eye(g),far=median(X.map(w=>gap(w,e))),k=.05+.01*this.lost,turn=Math.acos(Math.max(-1,Math.min(1,(c[0]*g[0]+c[1]*g[1]+c[2]*g[2]+c[3]*g[3]+c[4]*g[4]+c[5]*g[5]+c[6]*g[6]+c[7]*g[7]+c[8]*g[8]-1)/2)));
+      return gap(eye(c),e)<k*far&&turn<k;
     }
     where(id){return this.map.X.get(id)||this.own.get(id);}
     /** The mapper is a second or so behind. Until it has placed a corner, two key frames give a first place,
@@ -80,7 +90,8 @@
       cv.calcOpticalFlowPyrLK(a,b,p,q,status,err,new cv.Size(21,21),2,this.criteria,0,1e-4);
       const guess=from.map((_,i)=>[q.data32F[i*2]*4,q.data32F[i*2+1]*4]);for(const o of [a,b,p,q,status,err])o.delete();
       const there=this.flow(k.image,this.last,from,guess),back=this.flow(this.last,k.image,there.to,from),good=ids.map((_,i)=>i).filter(i=>there.ok[i]&&back.ok[i]&&Math.hypot(back.to[i][0]-from[i][0],back.to[i][1]-from[i][1])<.7);
-      if(good.length<LEAST)return null;const c=this.pose({X:good.map(i=>X[i]),p:good.map(i=>there.to[i])},k.camera,Math.max(LEAST,.4*good.length));if(!c)return null;
+      if(good.length<LEAST)return null;const c=this.pose({X:good.map(i=>X[i]),p:good.map(i=>there.to[i])},k.camera,LEAST);if(!c)return null;
+      if(!this.near(c,good.map(i=>X[i]))&&good.filter(i=>this.error(c,X[i],there.to[i])<REACH).length<this.enough(good))return null;
       const had=new Set(this.live.map(l=>l.id));for(const i of good)if(!had.has(ids[i])&&this.error(c,X[i],there.to[i])<REACH)this.live.push({id:ids[i],at:there.to[i]});return c;
     }
     /** Find the camera again from what key frames looked like. */
@@ -92,7 +103,7 @@
         const order=marks.slice().sort((a,b)=>this.guess?gap(eye(a.camera),eye(this.guess))-gap(eye(b.camera),eye(this.guess)):0),n=order.length,picks=new Set([order[0],order[1+this.lost%Math.max(1,n-1)],order[1+(this.lost*3+1)%Math.max(1,n-1)]]);
         for(const m of picks){
           if(!m)continue;const X=[],p=[];for(const [a,b] of this.pair({descriptors:m.descriptors,spots:m.X},now))if(a){X.push(a);p.push(b);}
-          if(X.length<12)continue;const c=this.pose({X,p},null,10);if(!c)continue;
+          if(X.length<12)continue;const c=this.pose({X,p},null,Math.max(12,.4*X.length));if(!c)continue;
           this.live=[];this.recall(c,m);return c;
         }
         return null;
@@ -129,7 +140,7 @@
         if(!k.camera){const X=[],p=[];k.ids.forEach((id,i)=>{const w=this.where(id);if(w){X.push(w);p.push(k.at[i]);}});k.camera=this.pose({X,p},near||(first?null:k.was),LEAST);if(k.camera)this.extend(k);}
         near=k.camera||near;
       }
-      if(first)this.guess=near||map.cameras.at(-1)[1];if(first)this.camera=null;this.locate();
+      if(first)this.guess=near||map.cameras.at(-1)[1];if(first)this.camera=null;else if(near&&this.camera)this.camera=near;this.locate();
     }
     close(){for(const m of this.map?.marks||[])m.descriptors.delete();super.close();}
   }
@@ -466,7 +477,7 @@
       if(!this.outline){this.print.update(frame);return this.out=this.answer(null,'awaiting-mask');}
       // Once the room carries the design, the print is only looked at now and then.
       const sure=this.scene();let r=null;
-      if(!sure||!this.print.lost&&this.print.state)r=this.print.update(frame);
+      if(!sure&&!(this.print.lost&&this.follower.map&&this.follower.n%3)||!this.print.lost&&this.print.state)r=this.print.update(frame);
       if(r?.valid&&this.keyed!==null){const tap=this.at(r,this.outline.point);if(tap)this.send({type:'spot',n:this.keyed,tap});}
       const out=this.out=this.choose(r,sure);out.key=this.keyed;if(out.by&&out.by!=='print')out.gain=this.light(frame.gray,out);else this.gain=out.gain||1;return out;
     }
