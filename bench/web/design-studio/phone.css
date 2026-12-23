@@ -39,7 +39,7 @@ body.glass-camera{font-family:var(--font);color:var(--text);-webkit-font-smoothi
 .glass-camera #camera-studio{position:fixed;inset:0;width:100%;max-width:none;height:100%;margin:0;padding:0;overflow:hidden;isolation:isolate}
 .camera-stage{position:absolute;inset:0;background:radial-gradient(ellipse at 40% 30%,#4a4150,#16111b 72%)}
 #camera,#scene{position:absolute;inset:0;display:block;width:100%;height:100%;object-fit:cover;touch-action:manipulation}
-#scene{z-index:1}
+#scene{z-index:1;touch-action:none}
 .camera-stage:focus-within #scene{outline:2px solid rgba(255,255,255,.7);outline-offset:-4px}
 /* Text-backing scrims (repair1): only the top branding band and the bottom control-label band are
    darkened to a measured rgba(14,8,18,.58) (white >=4.8:1 over white footage); the center stays clear. */
@@ -345,3 +345,7 @@ body[data-surface="chooser"] .camera-topbar,body[data-surface="generate"] .camer
   .surface.chat{background:rgba(26,18,32,.92)}
   .surface.result{background:rgba(26,18,32,.7)}
 }
+/* Served on its own by scripts/run_phone.py: there is no studio to go back to. */
+.phone-only #back-to-studio,.phone-only #open-pipeline{display:none}
+/* Hosted as plain files by tools/build_phone_site.py: hide what needs a computer. */
+.hosted .server-only{display:none}

@@ -53,6 +53,25 @@ While choosing a target, click the object instead of drawing a box. Click the sa
 
 The click and hand models (6 MB and 8 MB, from Google MediaPipe) download on first use to `~/.cache/visualizeit`, or to the folder in `VISUALIZEIT_MODELS`. They run on your computer; camera pictures are not uploaded. Hand control has been tested on photos and a simulated camera, not yet with a physical one.
 
+## Phone camera
+
+Point a phone at a printed object, tap it and press **Use object**. The design stays on that side while you walk around it, and comes back after the object has been out of view.
+
+On Windows, double-click **[Start_VisualizeIT_Phone.bat](Start_VisualizeIT_Phone.bat)**. Elsewhere:
+
+```
+pip install cryptography segno
+python scripts/run_phone.py
+```
+
+1. Connect the phone to the same Wi-Fi as the computer and scan the QR code.
+2. The phone warns about the certificate once, because your own computer made it. Continue to the page.
+3. Press **Open camera**, tap a printed part of the object, then press **Use object**. Drag, pinch or twist to adjust the design.
+
+If the page does not open, allow Python through the Windows firewall for private networks. If Wi-Fi blocks devices from each other or the phone refuses the camera, install [cloudflared](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/) and add `--tunnel`. That link is public while the window is open.
+
+Everything runs in the phone's browser and camera pictures are not uploaded. `python -m tools.build_phone_site` builds the page as plain files, so it can be hosted and used with no computer. Plain, clear and shiny objects are often lost, and it has not been tried on a physical phone yet. See [phone camera details and results](docs/phone-camera.md).
+
 ## Build the Studio ZIP
 
 From a checkout of `v2`, run `py -3.10 scripts\package_studio.py`. This creates `dist\VisualizeIT-Studio-V2.zip` with the launcher, sample card, Studio source and camera checks. Extract it before launching. The recipient needs the Python packages listed above. Recordings and local settings are excluded. See [recorded playback checks](bench/OFFLINE_PIPELINE.md#prepared-studio-playback) for the separate browser benchmark.

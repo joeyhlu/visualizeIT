@@ -11,7 +11,7 @@ The camera home has three actions: **Ask**, **Analyze** and **Design**. The
 Analyze circle is exactly 1.3 times the diameter of the side circles. Open the
 rear camera, then hold Analyze to request the center object's outline, or tap
 an object directly. The camera stays live. A fresh observed outline exposes
-**Use object**; artwork attachment still requires separate confirmation and Apply.
+**Use object**; pressing it puts the current design on.
 The glow indicates the press, not successful tracking.
 
 The six interface states share frosted glass, a restrained pink/purple/peach rim,
@@ -50,119 +50,90 @@ one newest waiting file are retained. Imported images stay in memory. Their stud
 action exports a PNG rather than manufacturing a procedural recipe; generated
 recipes retain the existing exact camera/studio round trip.
 
-This is an **experimental live 2D translation preview**. A bounded local patch
-tracker follows textured regions while the mask is pending. The mask is accepted
-only with surviving, spatially distributed features from inside the original
-selection. Uncertain tracking hides the artwork and requires another tap. It
-cannot estimate rotation, scale, perspective, geometry or curved attachment.
-The trained GoTrack head remains pinned and is not used by this auxiliary path.
-Stop, hiding the tab and leaving the page close camera tracks and pending work.
+## How the design stays on the object
 
-## Start locally and enable phone HTTPS
+Tap a printed part of the object, check the outline and press **Use object**.
+The current design goes on straight away. Drag it to move it, pinch to resize
+and twist to turn.
 
-The existing runtime serves the page without starting any computer-side model:
+1. `phone-segment-worker.js` outlines the tapped object with MediaPipe's
+   interactive segmenter, inside the browser.
+2. `phone-tracker.js` straightens the design to the object's edges and follows
+   the object's own print. It keeps a set of saved views and matches every
+   frame against the closest one, so error does not build up as you walk. A flat
+   side is followed as a plane and a bottle or can as a cylinder.
+3. `phone-camera.js` shows a camera frame together with the result for that same
+   frame. Poses are never smoothed, because averaging made the design slide.
+4. When the object cannot be recognised, the design is hidden. It comes back in
+   the same place when the object is seen again. The tapped side is the only side
+   that carries the design.
 
-```powershell
-& C:/Users/Achita/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe -B -S tools/prototype_bootstrap.py tools.serve_design_studio
+Tracking needs print. Plain, clear or shiny objects, and a side tapped almost
+edge-on, are lost early.
+
+## Start on a phone
+
+```
+python scripts/run_phone.py            # phone and computer on the same Wi-Fi
+python scripts/run_phone.py --tunnel   # any network, needs cloudflared
 ```
 
-Desktop loopback camera checks can use `http://127.0.0.1:8891/camera`.
-Phones need HTTPS with a certificate they trust. Provide a certificate whose SAN
-matches the bound private IP, plus its private key:
+On Windows, double-click `Start_VisualizeIT_Phone.bat`. The first start downloads
+about 60 MB of pinned, checksum-verified files into `.cache/phone-camera-runtime`.
+Scan the printed QR code. Phones allow the camera only over HTTPS, so on Wi-Fi the
+computer makes its own certificate and the phone shows a warning once; continue
+past it, or use `--tunnel` if the phone still refuses the camera. The link in the
+QR code ends in `#key=`, which later features use to reach the computer. The
+launcher serves the page's own files only, and none of the studio's routes.
 
-```powershell
-& C:/Users/Achita/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe -B -S tools/prototype_bootstrap.py tools.serve_design_studio --lan-host 10.0.0.240 --tls-cert C:/path/to/trusted-cert.pem --tls-key C:/path/to/private-key.pem
+The design studio (`python -m tools.serve_design_studio`) also serves the page at
+`http://127.0.0.1:8891/camera` for desktop checks. It accepts `--lan-host`,
+`--tls-cert` and `--tls-key` for a certificate the phone already trusts.
+
+## Run on the phone alone
+
+```
+python -m tools.build_phone_site       # writes dist/phone-site
 ```
 
-Open `https://10.0.0.240:8891/camera` on the same private network. Replace the IP
-and certificate paths with the actual operator configuration. A self-signed
-certificate that the phone has not trusted is insufficient. Certificate trust,
-firewall access and physical iPhone/Android checks have not been configured or
-verified by this change. The existing public comparison tunnel is unchanged.
-Camera selection requires no pairing token; optional computer artwork storage
-still requires pairing in the design studio. Certificate/key paths are never
-served. TLS handshakes have a three-second timeout inside bounded workers.
+This makes a folder of plain files (58 MB) for any HTTPS file host. No computer
+has to be on, and after the first visit the page also opens without a connection.
+Rebuild and upload to update: phones pick up the new version on the visit after.
+`.github/workflows/phone-site.yml` publishes it to GitHub Pages when someone
+starts it by hand; Pages must first be enabled with "GitHub Actions" as its
+source. A hosted page is public, but camera pictures still never leave the phone.
+Elements with the class `server-only` are hidden there.
 
 ### Home-screen launch
 
-The camera includes a standalone web manifest, an iPhone touch icon and safe-area
-layout. Open the HTTPS camera URL in Safari and use Share → Add to Home Screen,
-with Open as Web App enabled when offered. Safari remains supported for quick
-iteration. The app menu's Refresh action retrieves current source; the server
-serves application assets with `Cache-Control: no-store` and registers no service
-worker. The computer and local network connection remain required. Manifest,
-icon and browser layouts are software-verified; physical standalone iPhone and
-Android validation remains pending.
+In Safari use Share, then Add to Home Screen. Not yet tried on a physical phone.
 
-## Local inference and assets
+## Privacy
 
-Camera frames, masks and corrections stay in browser memory. Segmentation runs
-inside a browser worker; no frame-upload or server-inference endpoint exists.
-The page loads same-origin model/runtime assets. Loading assets requires a
-connection; this release does not implement offline installation or persistent
-model caching. Explicit PNG downloads are the only camera-preview export.
+Camera frames, masks and imported pictures stay in browser memory. Nothing is
+uploaded and there is no server inference. Stop, hiding the tab and leaving the
+page close the camera.
 
-The pinned runtime is MediaPipe Tasks Vision **1.1.1**, with the cached v2
-interactive segmentation task:
+## Results so far
 
-```text
-38431bc66b883404e8397f74c3579404315b9b52b04a46c6346fe906a7309b03
-```
-
-JavaScript/WASM assets occupy about 41 MB under `.cache/phone-camera-runtime/1.1.1`.
-The existing 30.5 MB model is served in place. To reproduce staging, run:
-
-```powershell
-& C:/Users/Achita/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe -B -S tools/prototype_bootstrap.py tools.phone_runtime --prepare
-```
-
-Staging verifies the pinned npm archive, exact extracted members and manifest,
-preserving a 1 GiB free-space reserve. It executes no npm scripts. The server
-checks pinned assets and the worker verifies model/module bytes before use.
-Missing or incompatible assets explicitly disable automatic selection. No
-fabricated mask or server inference is substituted. The live flow currently uses
-tap selection; frozen brush correction is deferred. Version 1.1.1 declares
-positive/negative brush values 1/2 but omits
-the JavaScript enum export; the adapter applies those values only to this version.
-
-One segmentation request runs at a time, only after a tap or deliberate Analyze hold. Captured reference
-frames have a maximum 640-pixel edge; tracking uses at most 192 pixels per edge
-and 192 features, without a frame-history queue. The camera image and its valid
-artwork overlay are composed from the same checked frame. The underlying video
-stays mounted and renderable for Safari. When verified frames are unavailable,
-the page shows raw video only: masks, artwork, Confirm and Apply are disabled.
-The first-frame watchdog also runs while the playback promise is pending.
-Successful fresh copies commit pixels and geometry together; rejected frames
-cannot resize or clear the last accepted source. A desktop CPU
-compatibility smoke took about eight seconds for the first manufactured-image
-selection. Phone speed, mask quality and sustained operation remain unverified.
-
-The camera fills the viewport behind the Ask / Analyze / Design controls. The
-Generate screen owns its prompt; the camera home has no always-visible composer.
-A contextual **Use object** button appears only for a fresh valid outline.
-**View last design** is in Settings. A labeled marker acknowledges selection while
-segmentation runs; it is not an object outline. A nonempty, registered mask with
-fresh valid correspondence produces a mint contour with a dark halo. That contour
-remains visible after Apply. Empty/rejected masks and lost tracking have separate
-persistent explanations, and late replies cannot announce a usable outline after
-selection was lost.
-
-Feature selection reserves four eligible points in each of 8×6 normalized image
-cells, then backfills unused slots by the original score ordering, capped at 192.
-Quality, patch spacing, mask footprint, matching, inlier, spatial-support and timing
-gates are unchanged. Manufactured tests show improved support for a lower-contrast
-target surrounded by stronger texture. This does not establish physical tracking
-accuracy. A transparent target can still match background texture visible through
-it, which is not evidence of surface attachment.
+The whole page was run in an emulated iPhone 13 with 21 recorded walk-arounds as
+its camera, judged in close-up strips. The design stayed on the right spot
+throughout on 11, held on 2 more until the tapped side turned away, and was lost
+early on 8 (plain or clear objects, steep taps, one outline that took in the
+blanket). Nine of the 21 clips had not been used while the tracker was built: 3
+held throughout, 2 until the side turned away, 4 were lost early. The edge
+alignment was tuned on frames from all 21. After 12 seconds out of view the
+design returned to the same place. Tracking took 15 to 27 ms per frame on a cloud
+CPU. No physical phone has been measured.
 
 ## Verification
 
 Focused commands:
 
-```powershell
-& C:/Users/Achita/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe -B -S tools/prototype_bootstrap.py unittest tools.test_phone_static
-& C:/Users/Achita/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node.exe --test tools/test_phone_selection.js tools/test_design_studio_engine.js
-& C:/Users/Achita/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node.exe tools/test_phone_tracker.js
+```
+python -m unittest tools.test_phone_static
+node --test tools/test_phone_selection.js tools/test_design_studio_engine.js
+node tools/test_phone_tracker.js
 ```
 
 `tools/check_phone_camera_browser.js` preserves the earlier frozen-flow regression
@@ -173,8 +144,8 @@ layout contracts. Current six-state checks are `tools/check_six_state_ui_browser
 `tools/check_six_state_startup_order_browser.js`, `tools/check_glass_import_browser.js`
 and `tools/check_studio_return_browser.js`. Camera and mask fixtures are
 manufactured; image imports use actual browser encoders/decoders. These do not
-establish real-camera segmentation or physical phone readiness. Tracker controls use
-known array-index translations, occlusion, timing failures and delayed masks.
+establish real-camera segmentation or physical phone readiness. The tracker test
+draws a printed plane and cylinder at known poses and checks where the design lands.
 
 `tools/check_iphone_camera_debug_browser.js` covers startup callback starvation,
 copy failures, geometry changes, raw-video recovery, delayed playback promises,
@@ -185,17 +156,19 @@ contract, and `tools/check_phone_reference_camera_browser.js` retains the
 superseded compact-composer contract. The current camera home and six surfaces
 are covered by `tools/check_six_state_ui_browser.js`.
 `tools/check_phone_outline_states_browser.js` covers contour visibility,
-Apply, empty/rejected masks, persistent loss and delayed replies.
-`tools/test_phone_feature_coverage.js` contains independent coverage and distractor
-controls. `tools/profile_phone_tracker.js` reports bounded manufactured desktop CPU
-measurements; those measurements are not phone performance or surface accuracy.
+the design replacing it, empty/rejected masks, paused frames and delayed replies.
+
+`check_phone_camera_browser.js`, `check_live_camera_browser.js`,
+`check_glass_camera_browser.js`, `check_phone_glass_dock_browser.js`,
+`check_phone_reference_camera_browser.js` and `check_artwork_inspector_browser.js`
+describe earlier layouts and do not pass on the current page.
 
 If tapping does not select an object, open Settings and expand
 **Camera diagnostics · local only**. Refresh diagnostics to inspect frame
 verification, runtime/worker readiness, selection errors and tracker failure
 reasons. This disclosure contains no images or device identifiers, is not saved,
-and sends no telemetry. A flat or reflective object may yield too few features
-for the current experimental 2D tracker even when segmentation finds an outline;
+and sends no telemetry. A plain or reflective object may have too little print
+to follow even when an outline is found;
 the page reports that failure instead of enabling an unsupported attachment.
 
 Diagnostics retain at most 32 numeric/state trace entries and a copied snapshot
@@ -203,8 +176,7 @@ of the first correspondence failure, including failures while segmentation is
 pending. New taps and explicit selection resets clear the previous snapshot.
 Stopping the camera, hiding the page or leaving it also clears that snapshot;
 use **Copy diagnostics** before ending the session. Clipboard denial reveals
-selectable JSON for manual copying. None of this is required for normal use, and
-it does not establish that the reported physical-phone tracking failure is fixed.
+selectable JSON for manual copying. None of this is required for normal use.
 
 Retain the existing design storage reserve. Save regressions can fail with HTTP
 507 when disk space is below that reserve; camera processing itself does not
