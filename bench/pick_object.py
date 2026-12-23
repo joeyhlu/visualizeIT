@@ -1,0 +1,627 @@
+"""Click an object and work out where a design belongs on it.
+
+One click gives an outline of the object (a small segmentation model run by
+OpenCV). The 3D points inside the outline say whether the clicked side is flat
+or round. A flat side is then viewed straight on, where its four edges are
+straight lines, and the design is squared up to those edges.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+import hashlib
+import os
+from pathlib import Path
+import tempfile
+import urllib.request
+
+import cv2
+import numpy as np
+
+from bench.object_shape import finer, heights, measure_depth
+from bench.video_map import (MappingError, Surface, _fit_cylinder, _rays, _standing_axis, _trace, _unit, points_in_view,
+                             surface_normals, surface_points)
+
+MODELS = {
+    'touch.tflite': (
+        'https://storage.googleapis.com/mediapipe-models/interactive_segmenter/magic_touch/float32/1/magic_touch.tflite',
+        'e24338a717c1b7ad8d159666677ef400babb7f33b8ad60c4d96db4ecf694cd25'),
+    'hand_landmarker.task': (
+        'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
+        'fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1'),
+}
+SIDE = 420                              # pixels across the straight-on view
+TOO_PLAIN = ('Too little detail was found on the object to place a design. '
+             'Add some print or tape to it, or click a busier side.')
+
+
+def model_path(name, models=MODELS):
+    """Return a model file, downloading it once on first use."""
+    url, digest = models[name]
+    folder = Path(os.environ.get('VISUALIZEIT_MODELS') or Path.home() / '.cache' / 'visualizeit')
+    path = folder / name
+    if path.exists() and hashlib.sha256(path.read_bytes()).hexdigest() == digest:
+        return path
+    folder.mkdir(parents=True, exist_ok=True)
+    try:
+        with urllib.request.urlopen(url, timeout=60) as r:
+            data = r.read()
+    except OSError as e:
+        raise MappingError(f'Could not download the model {name}: {e}') from e
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise MappingError(f'The downloaded model {name} is not the expected file.')
+    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as f:
+        f.write(data)
+    os.replace(f.name, path)
+    return path
+
+
+_nets = {}
+
+
+def object_mask(bgr, click):
+    """click: x, y in pixels. Returns the clicked object as a True/False image."""
+    if 'touch' not in _nets:
+        _nets['touch'] = cv2.dnn.readNetFromTFLite(str(model_path('touch.tflite')))
+    H, W = bgr.shape[:2]
+    rgb = cv2.resize(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), (512, 512)).astype(np.float32) / 255
+    dot = np.zeros((512, 512), np.float32)
+    at = int(np.clip(click[0] / W * 512, 0, 511)), int(np.clip(click[1] / H * 512, 0, 511))
+    cv2.circle(dot, at, 5, 1., -1)
+    _nets['touch'].setInput(np.dstack([rgb, dot]).transpose(2, 0, 1)[None])
+    raw = _nets['touch'].forward()
+    mask = (cv2.resize(raw[0, 0], (W, H)) > .5).astype(np.uint8)
+    # Close pinholes left by print, then keep the piece under the click.
+    k = max(3, round(min(H, W) * .012)) | 1
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((k, k), np.uint8))
+    x, y = int(np.clip(click[0], 0, W - 1)), int(np.clip(click[1], 0, H - 1))
+    count, label, stats, _ = cv2.connectedComponentsWithStats(mask)
+    near = label[max(0, y - 2 * k):y + 2 * k + 1, max(0, x - 2 * k):x + 2 * k + 1]
+    near = near[near > 0]
+    if not len(near):
+        raise MappingError('No object was found under the click. Click the middle of the object.')
+    piece = (label == np.bincount(near).argmax()).astype(np.uint8)
+    outer, _ = cv2.findContours(piece, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    return cv2.drawContours(np.zeros_like(piece), outer, -1, 1, -1).astype(bool)
+
+
+def _body(mask, click):
+    """The part of a round object that has about the same width as at the click."""
+    H = len(mask)
+    first, last = mask.argmax(1), mask.shape[1] - 1 - mask[:, ::-1].argmax(1)
+    width = np.where(mask.any(1), last - first + 1, 0)
+    y = int(np.clip(click[1], 0, H - 1))
+    ref = np.median(width[max(0, y - 5):y + 6])
+    good = np.abs(width - ref) < .1 * ref
+    top = bottom = y
+    while top > 0 and good[top - 1]:
+        top -= 1
+    while bottom < H - 1 and good[bottom + 1]:
+        bottom += 1
+    rows = slice(top, bottom + 1)
+    return float(np.median(first[rows])), float(top), float(np.median(last[rows])) + 1, float(bottom + 1)
+
+
+def outlines(bgr, click):
+    """The clicked object, then any larger box-like things around it, smallest first.
+
+    Clicking a picture printed on a book cover selects just that picture. The
+    cover itself turns up when nearby spots are clicked as well.
+    """
+    mask = object_mask(bgr, click)
+    found = [mask]
+    if _boxiness(mask) < .05:
+        return found
+    H, W = mask.shape
+    for r in (.1, .2):
+        for a in np.radians(range(0, 360, 60)):
+            q = np.asarray(click, float) + r * min(H, W) * np.array([np.cos(a), np.sin(a)])
+            if not (0 <= q[0] < W and 0 <= q[1] < H) or any(m[int(q[1]), int(q[0])] for m in found):
+                continue
+            try:
+                wide = object_mask(bgr, q)
+            except MappingError:
+                continue
+            rim = np.r_[wide[0], wide[-1], wide[:, 0], wide[:, -1]].mean()
+            if (rim < .05 and wide.sum() > 1.5 * mask.sum() and (wide & mask).sum() > .9 * mask.sum()
+                    and _boxiness(wide) < .06):
+                found.append(wide)
+    return sorted(found, key=np.sum)
+
+
+def pick_box(bgr, click, larger=0):
+    """One click to a selection for the live tracker, from a single picture.
+
+    `larger` steps outward to the next thing around the click, then starts over.
+    Returns (left, top, right, bottom) in pixels, 'planar' or 'cylinder', and how
+    many choices there are.
+    """
+    found = outlines(bgr, click)
+    mask = found[larger % len(found)]
+    if _boxiness(mask) > .07:
+        box, shape = _body(mask, click), 'cylinder'
+    else:
+        y, x = np.nonzero(mask)
+        box, shape = (x.min(), y.min(), x.max() + 1, y.max() + 1), 'planar'
+    return [int(round(v)) for v in box], shape, len(found)
+
+
+def _points_in(scene, tracks, frame, mask):
+    y, x = np.nonzero(mask)
+    X, xy = points_in_view(scene, tracks, frame, (x.min(), y.min(), x.max() + 1, y.max() + 1))
+    at = np.minimum(xy.astype(int), np.array(mask.shape[::-1]) - 1)
+    keep = mask[at[:, 1], at[:, 0]]
+    if keep.sum() < 4:
+        raise MappingError(TOO_PLAIN)
+    return X[keep], xy[keep]
+
+
+@dataclass
+class _Side:
+    """What is known about the 3D shape inside the outline."""
+    X: np.ndarray
+    xy: np.ndarray
+    trust: np.ndarray
+    step: float                         # pixels between points, or 0 when they are scattered
+    marks: tuple                        # scattered points on clear print and edges, and their pixels
+
+
+def _measure(scene, tracks, frame, mask, click):
+    """3D points on the clicked object: dense where several views allow it."""
+    X, xy = _points_in(scene, tracks, frame, mask)
+    pose = scene.poses[frame]
+    z = X @ pose[2, :3] + pose[2, 3]
+    weight = np.exp(-((xy - click) ** 2).sum(1) / (2 * .09 * mask.sum())) + 1e-6
+    order = np.argsort(z)
+    near = z[order][np.searchsorted(np.cumsum(weight[order]), .5 * weight.sum())]
+    dense = measure_depth(scene, tracks, frame, mask, click, near)
+    if dense is None or dense.trust.sum() < 250:
+        if len(X) < 8:
+            raise MappingError(TOO_PLAIN)
+        return _Side(X, xy, np.ones(len(X)), 0., (X, xy))
+    return _Side(dense.points, dense.pixels, dense.trust, dense.step, (X, xy))
+
+
+def _some(side, count=2500):
+    """Fewer points, the trusted ones first in line."""
+    if len(side.X) <= count:
+        return np.arange(len(side.X))
+    return np.random.default_rng(0).choice(len(side.X), count, False, side.trust / side.trust.sum())
+
+
+def _clicked_plane(X, xy, C, ray, click, reach, tol):
+    """The flat side under the click, even when other sides are in view."""
+    weight = np.exp(-((xy - click) ** 2).sum(1) / (2 * (.35 * reach) ** 2)) + .02
+    rng = np.random.default_rng(0)
+    pick = rng.choice(len(X), (600, 3), p=weight / weight.sum())
+    a = X[pick[:, 0]]
+    n = np.cross(X[pick[:, 1]] - a, X[pick[:, 2]] - a)
+    size = np.linalg.norm(n, axis=1)
+    ok = size > 1e-12
+    n, a = n[ok] / size[ok, None], a[ok]
+    ok = np.abs(n @ ray) > .15
+    n, a = n[ok], a[ok]
+    if not len(n):
+        raise MappingError('The clicked side is seen too edge-on. Pick a frame that faces it.')
+    off = np.abs(n @ X.T - (n * a).sum(1)[:, None])
+    best = (np.maximum(0, 1 - (off / tol) ** 2) @ weight).argmax()
+    on = off[best] < tol
+    for _ in range(3):
+        w = weight[on]
+        mid = (X[on] * w[:, None]).sum(0) / w.sum()
+        normal = np.linalg.svd((X[on] - mid) * np.sqrt(w)[:, None], full_matrices=False)[2][2]
+        on = np.abs((X - mid) @ normal) < tol
+        if on.sum() < 6:
+            raise MappingError('Too little detail was found on the clicked side to place a design.')
+    return mid, normal * (-1 if normal @ ray > 0 else 1), on
+
+
+def _square_up(gray, mask, on, off, click):
+    """Find the rectangular side in its straight-on view.
+
+    Returns the turn in radians, and left, top, right, bottom in the turned view.
+    """
+    S = len(gray)
+    blur = cv2.GaussianBlur(gray, (0, 0), 1.5).astype(np.float32)
+    gx, gy = cv2.Sobel(blur, cv2.CV_32F, 1, 0) / 8, cv2.Sobel(blur, cv2.CV_32F, 0, 1) / 8
+    inside = cv2.dilate(mask.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+    # Edges and print mostly run along the sides, so find the turn that lines them up.
+    size = np.minimum(np.hypot(gx, gy), 12) * inside
+    angle = np.degrees(np.arctan2(gy, gx)) % 90
+    hist = np.bincount((angle.ravel() * 2).astype(int) % 180, size.ravel(), 180)
+    soft = np.convolve(np.r_[hist[-6:], hist, hist[:6]], np.hanning(9), 'same')[6:-6]
+    turn = soft.argmax() / 2 + .25
+    turn = np.radians(turn - 90 if turn > 45 else turn)
+
+    M = cv2.getRotationMatrix2D((S / 2 - .5, S / 2 - .5), np.degrees(turn), 1)
+    def spin(im, flag=cv2.INTER_LINEAR):
+        return cv2.warpAffine(im, M, (S, S), flags=flag)
+    move = lambda p: np.asarray(p, float).reshape(-1, 2) @ M[:, :2].T + M[:, 2]
+    blur, m = spin(blur), spin(mask.astype(np.float32))
+    seen = spin(np.ones((S, S), np.float32)) > .99
+    ex = np.minimum(np.abs(cv2.Sobel(blur, cv2.CV_32F, 1, 0)) / 8, 8) / 8 * seen
+    ey = np.minimum(np.abs(cv2.Sobel(blur, cv2.CV_32F, 0, 1)) / 8, 8) / 8 * seen
+    mx, my = np.abs(cv2.Sobel(m, cv2.CV_32F, 1, 0)), np.abs(cv2.Sobel(m, cv2.CV_32F, 0, 1))
+    # A side may be drawn by the picture, by the outline, or both.
+    ex, ey = ex + .5 * np.minimum(cv2.blur(mx, (7, 1)), 1), ey + .5 * np.minimum(cv2.blur(my, (1, 7)), 1)
+    ex, ey = cv2.dilate(ex, np.ones((1, 3))), cv2.dilate(ey, np.ones((3, 1)))
+    cx, cy = np.clip(move(click)[0], 8, S - 9)
+
+    def lines(e, at, across):
+        """Positions with a strong straight edge, either side of the click."""
+        band = m.max(1 - across) > .5
+        line = (e * (cv2.dilate(m, np.ones((9, 9))) > .5)).sum(1 - across)
+        peak = (line >= cv2.dilate(line.reshape(-1, 1), np.ones((5, 1))).ravel()) & (line > 0)
+        ends = np.flatnonzero(band)
+        if not len(ends):
+            raise MappingError('Could not find the edges of the clicked side.')
+        out = []
+        for part, end in ((np.arange(S) < at - 6, ends.min()), (np.arange(S) > at + 6, ends.max())):
+            spots = np.flatnonzero(peak & part)
+            spots = spots[np.argsort(-line[spots])[:14]]
+            out.append(np.unique(np.r_[spots, end]).astype(int))
+        return out
+    left, right = lines(ex, cx, 1)
+    top, bottom = lines(ey, cy, 0)
+    l, t, r, b = (g.ravel() for g in np.meshgrid(left, top, right, bottom, indexing='ij'))
+    keep = (r - l > 12) & (b - t > 12)
+    l, t, r, b = l[keep], t[keep], r[keep], b[keep]
+    if not len(l):
+        raise MappingError('Could not find the edges of the clicked side.')
+    down = np.vstack([np.zeros((1, S)), np.cumsum(ex, 0)])
+    over = np.hstack([np.zeros((S, 1)), np.cumsum(ey, 1)])
+    area = cv2.integral(m)
+    sides = np.stack([(down[b, l] - down[t, l]) / (b - t), (down[b, r] - down[t, r]) / (b - t),
+                      (over[t, r] - over[t, l]) / (r - l), (over[b, r] - over[b, l]) / (r - l)])
+    filled = (area[b, r] - area[t, r] - area[b, l] + area[t, l]) / ((b - t) * (r - l))
+    share = filled * (b - t) * (r - l) / m.sum()
+    def held(P, slack):
+        if not len(P):
+            return np.zeros(len(l))
+        x, y = move(P).T
+        return ((x > l[:, None] + slack) & (x < r[:, None] - slack) &
+                (y > t[:, None] + slack) & (y < b[:, None] - slack)).mean(1)
+    score = (sides.mean(0) + .5 * sides.min(0) + 2.5 * filled + .6 * share
+             + 1.2 * held(on, -3) - 1.5 * held(off, 4) * min(1, len(off) / 10))
+    i = score.argmax()
+    return turn, M, (l[i], t[i], r[i], b[i])
+
+
+def align(scene, tracks, frame, bgr, click, shape='auto', mask=None, side=None):
+    """Place a design-ready surface on the clicked object.
+
+    bgr and click use working pixels. Returns the surface; its size is the
+    visible size of the clicked side, and its axes follow the side's edges.
+    """
+    if not np.isfinite(scene.poses[frame]).all():
+        raise MappingError('The camera position is unknown on the selected frame. Pick another frame.')
+    click = np.asarray(click, float)
+    if mask is None:
+        mask = object_mask(bgr, click) if shape == 'cylinder' else _whole_side(scene, tracks, frame, bgr, click)
+    if side is None:
+        side = _measure(scene, tracks, frame, mask, click)
+        if side.step and _boxiness(mask) > .05:
+            mask, side = _connected(scene, frame, mask, side, click)
+    if shape == 'auto':
+        found, problem = {}, None
+        for kind in ('planar', 'cylinder'):
+            try:
+                found[kind] = align(scene, tracks, frame, bgr, click, kind, mask, side)
+            except MappingError as e:
+                problem = problem or e
+        # A sliver too thin for any design means the shape was wrong.
+        least = .12 * np.sqrt(mask.sum()) / scene.K[0, 0]
+        C, d = _rays(scene, frame, [click])
+        least *= _near(side, C, d[0], click, mask)
+        whole = {k: s for k, s in found.items() if min(s.size) > least}
+        return _choose(scene, frame, mask, side, click, whole or found, problem, not whole)
+    if shape == 'cylinder':
+        return _round_side(scene, frame, mask, side, click)
+    C, d = _rays(scene, frame, [click])
+    some = _some(side)
+    X, xy, trust = side.X[some], side.xy[some], side.trust[some]
+    depth = _near(side, C, d[0], click, mask)
+    reach = np.sqrt(mask.sum())
+    for slack in (.008, .016, .03):         # blurred frames give rougher points
+        try:
+            mid, n, on = _clicked_plane(X, xy, C, d[0], click, reach, slack * depth)
+            support = int(on.sum())
+            break
+        except MappingError as e:
+            problem = e
+    else:
+        raise problem
+    if side.step:
+        mask = _same_side(mask, side, np.abs((side.X - mid) @ n) > max(2.5 * slack, .02) * depth, click)
+
+    # View the side straight on, with "up" as close to the picture's up as possible.
+    R = scene.poses[frame][:, :3]
+    v = _unit(R[1] - (R[1] @ n) * n)
+    u = _unit(np.cross(v, -n))
+    if u @ R[0] < 0:
+        u = -u
+    flat = lambda P: (np.asarray(P) - mid) @ np.stack([u, v], 1)
+    edge = np.argwhere(mask)[::7, ::-1]
+    _, rays = _rays(scene, frame, edge)
+    lean = rays @ n
+    ok = lean < -.05
+    spread = flat(C + rays[ok] * (((mid - C) @ n) / lean[ok])[:, None])
+    at = flat(C + d * (((mid - C) @ n) / (d @ n))[:, None])[0]
+    # Other sides stretch out when projected here, so limit how far to look.
+    lim = 2.2 * reach * depth / scene.K[0, 0] / max(.35, abs(n @ d[0]))
+    lo = np.maximum(np.percentile(spread, .2, 0), at - lim)
+    hi = np.minimum(np.percentile(spread, 99.8, 0), at + lim)
+    centre, scale = (lo + hi) / 2, np.ptp([lo, hi], axis=0).max() * 1.15 / SIDE
+    if not scale > 0:
+        raise MappingError('Could not find the edges of the clicked side.')
+    gx, gy = np.meshgrid(np.arange(SIDE), np.arange(SIDE))
+    grid = np.c_[gx.ravel(), gy.ravel()]
+    grid = (grid - SIDE / 2 + .5) * scale + centre
+    P = mid + grid[:, :1] * u + grid[:, 1:] * v
+    pose = scene.poses[frame]
+    ahead = P @ pose[2, :3] + pose[2, 3] > .05 * depth
+    px = cv2.projectPoints(P, cv2.Rodrigues(pose[:, :3])[0], pose[:, 3], scene.K,
+                           np.array([scene.k1, 0, 0, 0.]))[0].reshape(SIDE, SIDE, 2).astype(np.float32)
+    px[~ahead.reshape(SIDE, SIDE)] = -9
+    gray = cv2.remap(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), px, None, cv2.INTER_LINEAR)
+    m = cv2.remap(mask.astype(np.uint8), px, None, cv2.INTER_NEAREST) > 0
+    pix = lambda q: (q - centre) / scale + SIDE / 2 - .5
+    # Points off the plane are drawn where they appear, since that is what must stay outside.
+    X, xy = side.marks
+    on = np.abs((X - mid) @ n) < slack * depth
+    to = X - C
+    seen = pix(flat(C + to * (((mid - C) @ n) / (to @ n))[:, None]))
+    far = np.abs((X - mid) @ n) > .02 * depth
+    turn, M, (l, t, r, b) = _square_up(gray, m, seen[on], seen[far], pix(at))
+    back = cv2.invertAffineTransform(M)
+    middle = back @ [(l + r) / 2, (t + b) / 2, 1]
+    q = (middle - SIDE / 2 + .5) * scale + centre
+    side = back[:, :2] @ [1, 0]
+    a = _unit(side[0] * u + side[1] * v)
+    down = side[0] * v - side[1] * u
+    return Surface('planar', mid + q[0] * u + q[1] * v, np.stack([a, _unit(down), n]), 0.,
+                   (float((r - l) * scale), float((b - t) * scale)), support)
+
+
+def _near(side, C, ray, click, mask):
+    """Distance to the object at the click."""
+    weight = np.exp(-((side.xy - click) ** 2).sum(1) / (2 * .04 * mask.sum())) * side.trust + 1e-9
+    along = (side.X - C) @ ray
+    order = np.argsort(along)
+    return along[order][np.searchsorted(np.cumsum(weight[order]), .5 * weight.sum())]
+
+
+def _connected(scene, frame, mask, side, click):
+    """Keep what joins up with the clicked spot, without jumps in depth.
+
+    This separates the outside of a shoe or a cup from the inside behind its rim.
+    """
+    pose = scene.poses[frame]
+    z = side.X @ pose[2, :3] + pose[2, 3]
+    at = np.rint((side.xy - side.xy.min(0)) / side.step).astype(int)
+    grid = np.full(at.max(0)[::-1] + 1, np.nan, np.float32)
+    grid[at[:, 1], at[:, 0]] = z
+    known = np.isfinite(grid)
+    high = cv2.dilate(np.where(known, grid, -1e9).astype(np.float32), np.ones((3, 3)))
+    low = cv2.erode(np.where(known, grid, 1e9).astype(np.float32), np.ones((3, 3)))
+    # A jump is steeper than a surface that can still be seen.
+    calm = known & (high - low < 8 * side.step / scene.K[0, 0] * np.median(z))
+    _, label = cv2.connectedComponents(calm.astype(np.uint8), connectivity=4)
+    mine = label[at[:, 1], at[:, 0]]
+    weight = np.exp(-((side.xy - click) ** 2).sum(1) / (2 * .01 * mask.sum())) * side.trust
+    votes = np.bincount(mine, weight)
+    votes[0] = 0
+    if votes.max() < .3 * weight.sum():
+        return mask, side
+    keep = mine == votes.argmax()
+    if side.trust[keep].sum() < 250:
+        return mask, side
+    trimmed = _same_side(mask, side, ~keep & (mine > 0), click)
+    return trimmed, replace(side, X=side.X[keep], xy=side.xy[keep], trust=side.trust[keep])
+
+
+def _same_side(mask, side, off, click):
+    """Leave out the parts of the outline that were measured to lie elsewhere."""
+    low = side.xy.min(0)
+    at = np.rint((side.xy - low) / side.step).astype(int)
+    away = np.zeros(at.max(0)[::-1] + 1, np.uint8)
+    away[at[off, 1], at[off, 0]] = 1
+    # Stray points and small shiny spots do not count.
+    away = cv2.morphologyEx(away, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    _, label, stats, _ = cv2.connectedComponentsWithStats(away)
+    away[stats[label, cv2.CC_STAT_AREA] < .015 * mask.sum() / side.step ** 2] = 0
+    H, W = mask.shape
+    M = np.array([[side.step, 0, low[0]], [0, side.step, low[1]]])
+    left = (mask & (cv2.warpAffine(away, M, (W, H), flags=cv2.INTER_NEAREST) == 0)).astype(np.uint8)
+    k = max(3, round(2 * side.step)) | 1
+    left = cv2.morphologyEx(left, cv2.MORPH_OPEN, np.ones((k, k), np.uint8))
+    _, label = cv2.connectedComponents(left)
+    x, y = np.clip(np.rint(click).astype(int), 0, [W - 1, H - 1])
+    return label == label[y, x] if label[y, x] else mask
+
+
+def _round_side(scene, frame, mask, side, click):
+    """A cylinder with the design in front of the click, rather than facing the camera."""
+    x0, y0, x1, y1 = _body(mask, click)
+    inside = (side.xy[:, 0] > x0) & (side.xy[:, 0] < x1) & (side.xy[:, 1] > y0) & (side.xy[:, 1] < y1)
+    if inside.sum() < 8:
+        raise MappingError(TOO_PLAIN)
+    part = _Side(side.X[inside], side.xy[inside], side.trust[inside], side.step, side.marks)
+    X = part.X[_some(part, 1200)]
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    C, d = _rays(scene, frame, [[cx, cy], [x0, cy], [x1, cy], [cx, y0], [cx, y1], click])
+    down, right = _unit(d[4] - d[3]), _unit(d[2] - d[1])
+    depth = np.median((X - C) @ d[0])
+    s = _fit_cylinder(X, C, d, down, right, depth, _standing_axis(scene, C + d[0] * depth, down, right, d[0], depth),
+                      _near(part, C, d[5], click, mask) if side.step else None)
+    u, v, hit, _ = _trace(s, s.axes @ (C - s.origin), *(s.axes @ d[5])[:, None])
+    if not hit[0]:
+        return s
+    # Turn toward the click, but stop short of the rim, where there is nothing to see yet.
+    a = float(np.clip(u[0] / s.radius, -.9, .9))
+    n, t = np.cos(a) * s.axes[2] + np.sin(a) * s.axes[0], np.cos(a) * s.axes[0] - np.sin(a) * s.axes[2]
+    tall = s.size[1]
+    at = float(np.clip(v[0], -.3 * tall, .3 * tall))
+    return replace(s, origin=s.origin + at * s.axes[1], axes=np.stack([t, s.axes[1], n]),
+                   size=(s.size[0], tall - 2 * abs(at)))
+
+
+def _around(side, click, mask, share=.22):
+    """Which points lie where a design would go."""
+    return np.abs(side.xy - click).max(1) < share * np.sqrt(mask.sum())
+
+
+def _on_mask(scene, frame, mask, P):
+    """Which 3D points appear inside the outline."""
+    pose = scene.poses[frame]
+    px = cv2.projectPoints(P, cv2.Rodrigues(pose[:, :3])[0], pose[:, 3], scene.K, np.array([scene.k1, 0, 0, 0.]))[0][:, 0]
+    at = np.rint(px).astype(int)
+    ok = (at >= 0).all(1) & (at < mask.shape[::-1]).all(1)
+    ok[ok] = mask[at[ok, 1], at[ok, 0]]
+    return ok
+
+
+def _choose(scene, frame, mask, side, click, found, problem, thin=False):
+    """Flat, round, or neither. Only dense points can show that it is neither."""
+    if not found:
+        raise problem
+    best = found[next(iter(found))]
+    if len(found) == 2:
+        some = _some(side)
+        best = found['cylinder' if _is_round(found['cylinder'], found['planar'], side.X[some], mask) else 'planar']
+    if not side.step or _boxiness(mask) < .05:
+        return best
+    C, d = _rays(scene, frame, [click])
+    depth = _near(side, C, d[0], click, mask)
+    near = _around(side, click, mask)
+    if side.trust[near].sum() < 60:
+        return best
+    X, trust = side.X[near], side.trust[near]
+    off = {k: float(np.average(np.minimum(_distance(s, X) / depth, .05), weights=trust)) for k, s in found.items()}
+    if best.shape == 'planar':
+        # Without real edges the flat side can end up partly off the object.
+        g = np.linspace(-.4, .4, 15)
+        P = surface_points(best, np.stack([a.ravel() for a in np.meshgrid(g, g)], 1) * best.size)
+        hit = C + d[0] * (((best.origin - C) @ best.axes[2]) / (d[0] @ best.axes[2]))
+        aside = (np.abs(best.axes[:2] @ (hit - best.origin)) / best.size).max()
+        thin |= aside > .5 or _on_mask(scene, frame, mask, P).mean() < .93
+        if aside > (.35 if _boxiness(mask) > .09 else .5):      # next to the click, such as inside a cup
+            best, thin = found.get('cylinder', best), True
+    if off[best.shape] < .008 and not thin:
+        return best
+    try:
+        free = _free_side(scene, frame, mask, side, click, depth)
+    except MappingError:
+        return best
+    miss = float(np.average(np.minimum(_distance(free, X) / depth, .05), weights=trust))
+    return free if miss < (1.3 if thin else .45) * off[best.shape] else best
+
+
+def _free_side(scene, frame, mask, side, click, depth):
+    """A smooth curved patch around the click, for objects that are neither flat nor round."""
+    C, d = _rays(scene, frame, [click])
+    spread = .2 * np.sqrt(mask.sum())
+    weight = close = np.exp(-((side.xy - click) ** 2).sum(1) / (2 * spread ** 2)) * side.trust
+    for _ in range(6):
+        mid = weight @ side.X / weight.sum()
+        n = np.linalg.eigh(((side.X - mid) * weight[:, None]).T @ (side.X - mid))[1][:, 0]
+        away = (side.X - mid) @ n
+        weight = close / (1 + (away / (.02 * depth)) ** 2) ** 2
+    if n @ d[0] > 0:
+        n = -n
+    if -(n @ d[0]) < .3:
+        raise MappingError('The clicked side is seen too edge-on. Pick a frame that faces it.')
+    R = scene.poses[frame][:, :3]
+    v = _unit(R[1] - (R[1] @ n) * n)
+    u = np.cross(v, -n)
+    if u @ R[0] < 0:
+        u = -u
+    axes = np.stack([u, v, n])
+    start = C + d[0] * (((mid - C) @ n) / (d[0] @ n))
+    reach = .75 * np.sqrt(mask.sum()) * depth / scene.K[0, 0]
+    q = (side.X - start) @ axes.T
+    relief = heights(q[:, :2], q[:, 2], side.trust, reach)
+    s = Surface('free', start, axes, 0., (reach, reach), int(_around(side, click, mask).sum()), relief, reach)
+    # The largest square around the click that stays on the object and does not bend away.
+    g = np.linspace(-reach, reach, 81)
+    uv = np.stack([a.ravel() for a in np.meshgrid(g, g)], 1)
+    P, normal = surface_points(s, uv), surface_normals(s, uv)
+    to = C - P
+    ok = _on_mask(scene, frame, mask, P) & (normal @ n > .55) & ((normal * to).sum(1) / np.linalg.norm(to, axis=1) > .15)
+    room = cv2.distanceTransform(cv2.copyMakeBorder(ok.reshape(81, 81).astype(np.uint8), 1, 1, 1, 1, cv2.BORDER_CONSTANT),
+                                 cv2.DIST_C, 3)[1:-1, 1:-1].ravel() * (g[1] - g[0])
+    # Sliding a little to one side is fine when it gives the design clearly more room.
+    best = (room - .8 * np.linalg.norm(uv, axis=1)).argmax()
+    if room[best] < .1 * reach:
+        raise MappingError('The clicked spot curves too sharply for a design. Click a smoother side.')
+    # A height that nobody measured is a guess, and a wrong one slides.
+    cell = np.floor((q[:, :2] - uv[best]) / room[best] * 3 + 3).astype(int)
+    cell = cell[((cell >= 0) & (cell < 6)).all(1) & (side.trust > .3)]
+    if len(np.unique(cell, axis=0)) < .6 * 36:
+        raise MappingError(TOO_PLAIN)
+    # Move the middle of the grid there.
+    s = replace(s, origin=start + axes.T @ np.r_[uv[best], 0], size=(2 * room[best], 2 * room[best]))
+    q = (side.X - s.origin) @ axes.T
+    return replace(s, relief=finer(heights(q[:, :2], q[:, 2], side.trust, reach)))
+
+
+def _boxiness(mask):
+    """Smallest error, as a share of the size, when the outline gets six corners."""
+    outer, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    hull = cv2.convexHull(max(outer, key=cv2.contourArea))
+    size = np.sqrt(max(cv2.contourArea(hull), 1.))
+    low, high = 0., .4
+    for _ in range(14):
+        e = (low + high) / 2
+        low, high = (low, e) if len(cv2.approxPolyDP(hull, e * size, True)) <= 6 else (e, high)
+    return high
+
+
+def _is_round(cylinder, flat, X, mask):
+    """Boxes have straight outlines with at most six corners. Bottles and cups do not.
+
+    The 3D points settle the cases where the outline alone is unclear.
+    """
+    points = np.clip(np.log2((_misfit(cylinder, X) + 1e-9) / (_misfit(flat, X) + 1e-9)), -4, 4)
+    return np.log2(_boxiness(mask) / .07) - .3 * points > 0
+
+
+def _whole_side(scene, tracks, frame, bgr, click):
+    """The largest outline around the click that the clicked thing lies flat on.
+
+    This grows a printed picture to its cover, but not a bottle to its table mat.
+    """
+    found = outlines(bgr, click)
+    C, d = _rays(scene, frame, [click])
+    for wide in found[:0:-1]:
+        try:
+            X, xy = _points_in(scene, tracks, frame, wide)
+            depth = np.median((X - C) @ d[0])
+            mid, n, _ = _clicked_plane(X, xy, C, d[0], click, np.sqrt(wide.sum()), .008 * depth)
+        except MappingError:
+            continue
+        at = np.minimum(xy.astype(int), np.array(wide.shape[::-1]) - 1)
+        own = X[found[0][at[:, 1], at[:, 0]]]
+        if len(own) >= 4 and (np.abs((own - mid) @ n) < .012 * depth).mean() > .8:
+            return wide
+    return found[0]
+
+
+def _distance(s, X):
+    q = X - s.origin
+    if s.shape == 'cylinder':
+        return np.abs(np.linalg.norm(q - np.outer(q @ s.axes[1], s.axes[1]), axis=1) - s.radius)
+    high = q @ s.axes[2]
+    return np.abs(high if s.shape == 'planar' else high - s.height(q @ s.axes[0], q @ s.axes[1]))
+
+
+def _misfit(s, X):
+    return float(np.median(_distance(s, X)))
+
+
+def corners(scene, frame, surface):
+    """The clicked side's four corners in working pixels."""
+    w, h = np.array(surface.size) / 2
+    P = surface_points(surface, [[-w, -h], [w, -h], [w, h], [-w, h]])
+    pose = scene.poses[frame]
+    return cv2.projectPoints(P, cv2.Rodrigues(pose[:, :3])[0], pose[:, 3], scene.K,
+                             np.array([scene.k1, 0, 0, 0.]))[0][:, 0]

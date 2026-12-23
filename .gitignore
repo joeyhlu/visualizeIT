@@ -1,6 +1,9 @@
 # Local caches and generated experiment reports
 .cache/
 artifacts/
+.slim/deepwork/
+.opencode/graph/
+.playwright-cli/
 
 # Unity-generated files and builds
 mobile/Library/

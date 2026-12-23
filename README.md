@@ -1,5 +1,64 @@
 # VisualizeIt
 
+## Run VisualizeIT AR Studio locally
+
+Studio V2 starts a camera lock from one view of a flat or cylindrical surface. It can learn up to six additional views during that lock. **Classic** remains available in **Camera / photo**. The engine selector applies to the next camera lock; opening a photo and playing a prepared clip use their existing paths.
+
+On Windows, double-click **[Start_VisualizeIT_Studio.bat](Start_VisualizeIT_Studio.bat)**. Leave the terminal open and use [http://127.0.0.1:8765/](http://127.0.0.1:8765/). The launcher uses `.venv` when present, then the current user's Python 3.10 installation, then `python` on PATH. To start without opening a browser or choose another port, run `./Start_VisualizeIT_Studio.bat --no-open --port 8766`.
+
+For a fresh Windows environment, run these commands from the repository root with Python 3.10 and a working OpenGL graphics driver:
+
+```powershell
+py -3.10 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install numpy==1.25.1 scipy==1.14.0 Pillow==10.0.0 opencv-python==4.10.0.84 moderngl==5.9.0 glcontext==2.5.0
+.\Start_VisualizeIT_Studio.bat
+```
+
+1. With recordings in `.cache/hd-showcase`, pick **Demo clip** → **Prepare smooth playback**. After analysis, pause and scrub to a frame. Without the optional clip cache, choose **Camera / photo** → **Open photo**, select the surface type and width, draw a box around a textured area and choose **Lock selection**.
+2. Choose **Flat decal**, enter `neon shield` and click **Generate design**. Drag the artwork to reposition it. **Foreground mask** and **Split view** let you inspect occlusion. The local design presets work without a provider key.
+3. Click **Save PNG** below the viewport to download the composited frame. The PNG link in the design panel exports the artwork alone.
+
+To try Studio without a camera or recording, open [the sample card](docs/sample-card.png) as a photo. Choose **Flat** and draw a box around the entire green card, including the border.
+
+For a live test, choose **Camera / photo** → **Start camera**, grant access, and frame a distinctive printed label. Set the surface and width, draw a tight box around the print and click **Lock selection**. Start facing the label and turn it slowly. If the artwork disappears, show the same print again. **Select again** starts a new lock without switching cameras. Fast turns and nearly edge-on labels can still lose tracking.
+
+On five development recordings at a simulated 20 Hz, V2 placed the design accurately on **65 of 70 movement frames and 29 of 103 turn frames**. Classic scored 58 and 23 respectively. Those scores stayed the same in this update.
+
+V2 now checks sudden rotation after a capture gap on a cylinder. Replaying the exact requests from Chrome run T reduced the BBQ bottle’s orientation error at frame 26 from **59.9° to 14.3°**. The design stayed within the placement limit on frames 29 and 31, where the previous build lost tracking. Rotation was still about 25° off on those frames, and V2 hid the design at frame 34.
+
+Across 23 historical request schedules, the check added six accurate placements on four distinct BBQ frames. The score rose from 2,177 to 2,183 out of 3,078. Counting server replies later than 250 ms as misses reduced the score from 2,175 to 2,162 in these separately timed replays.
+
+In two real-time Chrome runs on those recordings, V2 displayed accurate overlays on **57/218 and 77/218** visible frames. It covered 21/70 and 35/70 movement frames, but only 5/103 and 8/103 turns. The second run misplaced one overlay on BBQ frame 30. The previous build displayed 101/218 on a different submission schedule. The replay gains did not translate into better display coverage in these runs. Fast rotation remains unreliable, and physical-camera performance is unverified.
+
+Run `.\.venv\Scripts\python.exe scripts\check_studio_camera.py` for a synthetic movement, rotation and blackout comparison without camera access. See [Studio V2 results and limitations](docs/studio-v2.md) for the matched recording tests, browser checks and scoring rules.
+
+To verify the local server, renderer and playback cache, run `.\.venv\Scripts\python.exe -m unittest bench.test_studio_server bench.test_recorded_cache bench.test_gpu_overlay` in a separate terminal. Prepared playback uses cached measurements and cannot establish live-camera speed.
+
+## Put a design into a recorded video
+
+Film a still object while you walk around it, then run:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install pycolmap
+.\.venv\Scripts\python.exe scripts\map_video.py --video walk.mp4 --design logo.png --output mapped.mp4
+```
+
+Click the object and press Enter. The design lines up with the clicked side's edges, wraps around a bottle where you clicked, or follows a curved shape such as a shoe. To choose the area yourself, draw a box instead. Without the window, use `--click 0.5,0.4` or `--box 0.3,0.2,0.7,0.8`. If a click picks up only a picture printed on the object, click a plainer spot, or pass a rough `--box` with `--snap` to line up with the edges inside it. `--shape` forces `planar` or `cylinder`. Use `--prompt "neon shield"` instead of `--design` to generate a design. `--frame`, `--scale`, `--dx`, `--dy` and `--rotate` adjust the placement. The design takes on the shadows, glare, brightness and movement blur of the object under it, and its colours shift to match the light and tones around it. `--color-match 0.5` shifts them less, which helps with brand colours, and `--no-shading` leaves the design untouched. The output has no sound. ffmpeg is used when it is on PATH.
+
+This path (`bench/video_map.py`) solves the camera movement from the whole scene, so the object needs only a little visible detail. It then locks the design to the object's own print in every frame, and finds the place again after the object has been out of view. Quick jerks that throw the object out of the frame and back are fine too, though the design can be missing or slightly off in the few most blurred frames. It assumes the object and most of the background stay still. It does not yet handle a moving object, cloth that changes shape, or hands passing in front of the design. Shading is measured from changes over the clip, so light that never changes is partly a guess, and small sharp highlights come out softer.
+
+## Click and hand control in Studio
+
+While choosing a target, click the object instead of drawing a box. Click the same spot again to step out from a printed picture to the whole cover. With the camera running, turn on **Hand control**, pinch thumb and index finger to hold the design and move your hand to slide it. Pinch with both hands to resize and turn it. A closed fist also holds. Let go to leave the design there.
+
+The click and hand models (6 MB and 8 MB, from Google MediaPipe) download on first use to `~/.cache/visualizeit`, or to the folder in `VISUALIZEIT_MODELS`. They run on your computer; camera pictures are not uploaded. Hand control has been tested on photos and a simulated camera, not yet with a physical one.
+
+## Build the Studio ZIP
+
+From a checkout of `v2`, run `py -3.10 scripts\package_studio.py`. This creates `dist\VisualizeIT-Studio-V2.zip` with the launcher, sample card, Studio source and camera checks. Extract it before launching. The recipient needs the Python packages listed above. Recordings and local settings are excluded. See [recorded playback checks](bench/OFFLINE_PIPELINE.md#prepared-studio-playback) for the separate browser benchmark.
+
+## Other prototypes
+
 VisualizeIt explores how designs can be mapped onto 3D objects. The comparison viewer plays saved frames, masks, and poses from prerecorded footage; it does not track a live camera. The separate initialized prototype below provides PC frame processing and a browser camera client.
 
 Tracking and mapping results are experimental. Independent accuracy, broader object coverage, live performance, and phone validation remain unverified. The Unity mobile project is a deferred source scaffold, and the reconstruction server has not been implemented.
