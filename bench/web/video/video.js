@@ -79,6 +79,7 @@ function open(data) {
   spot = null;
   $('moment').max = job.frames - 1;
   $('moment').value = 0;
+  level($('moment'));
   show('place');
   ready();
   frame();
@@ -147,9 +148,9 @@ function ready() {
   const ok = spot && spot.outline && (design !== 'own' || own);
   $('start').disabled = !ok;
   $('start').textContent = ok ? 'Make the video' : spot && !spot.outline ? 'Finding the object' : 'Tap the object first';
-  $('placeTitle').textContent = preview ? 'Adjust it, or tap another spot' : 'Tap the object';
-  $('state').textContent = !job ? '' : job.unsolvable || (!job.solved ? `Getting an exact preview ready: ${Math.round(job.done * 100)}%`
-    : busy && !preview ? 'Placing the design' : preview ? 'Move the slider to check other moments. Light and shadow are added in the video.' : '');
+  $('placeTitle').textContent = preview ? 'Adjust the design' : 'Tap the object';
+  $('state').textContent = !job ? '' : job.unsolvable || (!job.solved ? `Exact preview: ${Math.round(job.done * 100)}%`
+    : busy && !preview ? 'Placing the design' : preview ? 'Shading is added in the video' : '');
 }
 
 function draw() {
@@ -185,6 +186,15 @@ async function renew() {
   busy = false;
   if (stale) { stale = false; renew(); } else ready();
 }
+// The filled part of each slider and the value beside it.
+const read = {
+  moment: v => { const s = v * (job ? job.seconds / job.frames : 0); return `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`; },
+  scale: v => `${v}%`, rotate: v => `${v}°`};
+function level(slider) {
+  slider.style.setProperty('--at', `${100 * (slider.value - slider.min) / Math.max(1, slider.max - slider.min)}%`);
+  slider.nextElementSibling.textContent = read[slider.id](+slider.value);
+}
+for (const id in read) { $(id).addEventListener('input', () => level($(id))); level($(id)); }
 $('scale').addEventListener('input', renew);
 $('rotate').addEventListener('input', renew);
 
