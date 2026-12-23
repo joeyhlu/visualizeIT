@@ -64,14 +64,17 @@ class Turned:
         return (self.heights[lo], self.heights[hi]) if hi > lo else None
 
     def roundness(self, at):
-        """How much the pictures disagree about the width around one height, as a share of the radius."""
+        """How much the pictures disagree about the width of the side around one height, as a share of the radius."""
         seen = self.count >= max(6, .35 * self.count.max())
         if not seen.any():
             return 1.
         near = np.flatnonzero(seen)
         k = near[np.abs(self.heights[near] - at).argmin()]
         near = near[np.abs(near - k) <= max(3, round(.15 * np.ptp(near)))]
-        return max(float(np.median(self.spread[near])), .8 * float(np.median(self.spread[seen])))
+        # A neck or a foot may be measured badly, but not the whole side that the design is on.
+        ends = self.wall(at)
+        side = seen & (self.heights >= ends[0]) & (self.heights <= ends[1]) if ends else seen
+        return max(float(np.median(self.spread[near])), .8 * float(np.median(self.spread[side if side.sum() > 5 else seen])))
 
     def smooth(self, low, high, way=1):
         """Heights and radii between two heights, without the noise of single outlines."""

@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from bench import pick_object as po
 from bench.outline_shape import look_around, middle_of, turned_shape
-from bench.video_map import (MappingError, Scene, Surface, Tracks, _trace, fit_room, surface_normals,
+from bench.video_map import (ROOM, MappingError, Scene, Surface, Tracks, _trace, fit_room, surface_normals,
                              surface_points)
 
 W, H, F = 480, 640, 700.
@@ -138,6 +138,16 @@ class TestProfile(unittest.TestCase):
             self.assertLess(np.abs((along * surface_normals(self.s, uv)).sum(1)).max(), .02)
 
 
+class TestSquareUp(unittest.TestCase):
+    def test_a_box_printed_on_a_cover_is_not_its_edge(self):
+        cover = np.zeros((300, 300), bool)
+        cover[30:270, 60:240] = True
+        gray = np.full((300, 300), 150, np.uint8)       # the cover looks like the table under it
+        gray[135:165, 120:180] = 20
+        _, _, (l, t, r, b) = po._square_up(gray, cover, np.zeros((0, 2)), np.zeros((0, 2)), np.array([150., 150.]))
+        self.assertGreater((r - l) * (b - t), .8 * cover.sum())
+
+
 class TestTap(unittest.TestCase):
     def test_on_a_long_side_the_design_goes_to_the_tap(self):
         s = Surface('planar', np.zeros(3), np.eye(3), 0., (1., 5.), 9, room=np.ones((49, 49), bool))
@@ -146,6 +156,15 @@ class TestTap(unittest.TestCase):
             shift, share = fit_room(s, .8, .8, np.eye(2))
             self.assertAlmostEqual(shift[1], want, delta=.01)
             self.assertEqual(share, 1)
+
+    def test_a_design_that_would_miss_the_tap_is_drawn_smaller_right_there(self):
+        room = np.zeros((49, 49), bool)
+        room[:, 20:] = room[18:31, 5:16] = True         # a wide part, and a small one that was tapped
+        s = Surface('planar', np.zeros(3), np.eye(3), 0., (1., 1.), 9, room=room)
+        s.tap = ((10 - 24) / 49 * ROOM, 0.)
+        shift, share = fit_room(s, .6, .6, np.eye(2))
+        self.assertTrue(np.allclose(shift, s.tap))
+        self.assertLess(share, .6)
 
     def test_a_side_behind_the_tap_is_refused(self):
         space = Scene(K, 0., np.array(WALK[10:11]), {})

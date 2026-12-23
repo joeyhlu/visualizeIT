@@ -1053,6 +1053,12 @@ def fit_room(surface, w, h, rot):
         for k in (1., .8, .6, .4, .2):
             if inside((shift + k * move)[None] / size, share)[0] > .985:
                 return shift + k * move, share
+        if (np.abs(off) > .5 * share * np.array([w, h])).any():
+            # It would miss the tapped spot, so rather draw it smaller, right there.
+            tap = np.array(surface.tap)
+            for less in np.arange(share, .24, -.04):
+                if inside(tap[None] / size, less)[0] > .985:
+                    return tap, float(less)
         return shift, share
 
     if inside(np.zeros((1, 2)), 1.)[0] > .985:

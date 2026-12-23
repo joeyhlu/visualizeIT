@@ -302,7 +302,8 @@ def _square_up(gray, mask, on, off, click):
         return ((x > l[:, None] + slack) & (x < r[:, None] - slack) &
                 (y > t[:, None] + slack) & (y < b[:, None] - slack)).mean(1)
     score = (sides.mean(0) + .5 * sides.min(0) + 2.5 * filled + .6 * share
-             + 1.2 * held(on, -3) - 1.5 * held(off, 4) * min(1, len(off) / 10))
+             + 1.2 * held(on, -3) - 1.5 * held(off, 4) * min(1, len(off) / 10)
+             - 2 * np.clip(1 - share / .08, 0, 1))        # so little of the outline is print, not a side
     i = score.argmax()
     return turn, M, (l[i], t[i], r[i], b[i])
 
@@ -328,7 +329,7 @@ def align(scene, tracks, frame, bgr, click, shape='auto', mask=None):
         if surface:
             return surface
         if surface is False and shape == 'auto':
-            shape = 'planar'
+            shape = 'not round'
     if problem:
         raise problem
     outline = mask
@@ -337,12 +338,11 @@ def align(scene, tracks, frame, bgr, click, shape='auto', mask=None):
     surface = _shape(scene, tracks, frame, bgr, click, shape, mask, side, (outline, whole))
     if surface.shape == 'planar':
         surface = _settle(scene, tracks, frame, surface, mask)
+    if surface.shape == 'cylinder' and shape == 'auto' and not _tapped(scene, frame, surface, click):
+        surface = _shape(scene, tracks, frame, bgr, click, 'not round', mask, side, (outline, whole))
+        if surface.shape == 'planar':
+            surface = _settle(scene, tracks, frame, surface, mask)
     surface = replace(surface, room=_room(scene, frame, mask, whole, surface, click))
-    if surface.shape == 'cylinder':
-        C, d = _rays(scene, frame, [click])
-        u, v, hit, _ = _trace(surface, surface.axes @ (C - surface.origin), *(surface.axes @ d[0])[:, None])
-        if not hit[0] or (np.abs([u[0], v[0]]) > .6 * np.array(surface.size)).any():
-            raise MappingError(ELSEWHERE)
     if surface.shape == 'planar':
         tapped = _at_tap(scene, frame, surface, mask, click)
         if tapped is not surface:
@@ -353,10 +353,17 @@ def align(scene, tracks, frame, bgr, click, shape='auto', mask=None):
     return surface
 
 
+def _tapped(scene, frame, s, click):
+    """Whether the tap is on this round side."""
+    C, d = _rays(scene, frame, [click])
+    u, v, hit, _ = _trace(s, s.axes @ (C - s.origin), *(s.axes @ d[0])[:, None])
+    return bool(hit[0]) and bool((np.abs([u[0], v[0]]) < .6 * np.array(s.size)).all())
+
+
 def _all_around(scene, tracks, frame, mask, side, click):
     """The side of a bottle or cup, measured from its outline in many pictures.
 
-    None when that does not show whether it is round, and False when it has corners like a box.
+    None when that does not show whether it is round, and False when it clearly is not.
     """
     if _boxiness(mask) < .035:
         return None
@@ -409,8 +416,8 @@ def _all_around(scene, tracks, frame, mask, side, click):
     h = (C + d[5] * t - found.origin) @ axis
     wall = found.wall(h * (axis @ found.axis))
     rough = found.roundness(h * (axis @ found.axis))
-    if wall is None or rough > .05:
-        return None
+    if wall is None or rough > .038:
+        return False if found.turn > 100 and corners < .07 else None
     low, high = sorted(np.array(wall) * (axis @ found.axis))
     tall = high - low
     at = float(np.clip(h, low + .2 * tall, high - .2 * tall))
@@ -444,7 +451,7 @@ def _all_around(scene, tracks, frame, mask, side, click):
                 agree = True
             if not agree:
                 return None
-    if not agree and (rough > .024 or abs(at - h) > .35 * radius):
+    if not agree and (rough > (.032 if found.turn > 120 and corners > .08 else .024) or abs(at - h) > .35 * radius):
         return None
     g = (np.arange(49) - 24) / 49 * ROOM
     uv = np.stack([a.ravel() for a in np.meshgrid(g, g)], 1) * s.size
@@ -522,9 +529,9 @@ def _rim(scene, frame, mask, side, s):
 
 def _shape(scene, tracks, frame, bgr, click, shape, mask, side, whole=None):
     """The surface of one shape, or of the shape that fits best."""
-    if shape == 'auto':
+    if shape in ('auto', 'not round'):
         found, problem = {}, None
-        for kind in ('planar', 'cylinder'):
+        for kind in ('planar', 'cylinder')[:2 if shape == 'auto' else 1]:
             try:
                 found[kind] = _shape(scene, tracks, frame, bgr, click, kind, mask, side, whole)
             except MappingError as e:
