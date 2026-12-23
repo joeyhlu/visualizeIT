@@ -25,7 +25,7 @@
   class Scene {
     constructor(cv,{width,height}){
       Object.assign(this,{cv,width,height,cx:width/2,cy:height/2,long:Math.max(width,height),f:Surface.FOCAL*Math.max(width,height),
-        frames:[],keys:[],tracks:[],live:[],last:null,cameras:null});
+        belief:1,frames:[],keys:[],tracks:[],live:[],last:null,cameras:null});   // belief: how firmly to expect a usual lens
       this.window=new cv.Size(17,17);this.none=new cv.Mat();
       this.criteria=new cv.TermCriteria(cv.TermCriteria_EPS+cv.TermCriteria_COUNT,20,.02);
       this.orb=new cv.ORB(900,1.25,6,15,0,2,cv.ORB_HARRIS_SCORE,31,10);this.matcher=new cv.BFMatcher(cv.NORM_HAMMING,false);
@@ -287,7 +287,7 @@
         let s=0;for(let i=0;i<N;i++){const X=Xs[i*3],Y=Xs[i*3+1],Z=Xs[i*3+2];for(let j=at[i];j<at[i+1];j++){
           const c=who[j]*12,z=cs[c+6]*X+cs[c+7]*Y+cs[c+8]*Z+cs[c+11];if(z<1e-3){s+=4;continue;}
           const a=f*(cs[c]*X+cs[c+1]*Y+cs[c+2]*Z+cs[c+9])/z+cx-px[j],b=f*(cs[c+3]*X+cs[c+4]*Y+cs[c+5]*Z+cs[c+10])/z+cy-py[j],e=a*a+b*b;s+=e/(1+e/4);}}
-        return s+PRIOR(f,this.long,N);
+        return s+PRIOR(f,this.long,N*this.belief);
       };
       let now=total(cs,Xs,f);
       for(let round=0;round<rounds;round++){
@@ -301,7 +301,7 @@
           S[F*m+F]+=w*(uf*uf+vf*vf);g[F]+=w*(uf*ex+vf*ey);
           for(let r=0;r<3;r++){for(let k=0;k<3;k++)V[i9+r*3+k]+=w*(A[r]*A[k]+B[r]*B[k]);h[i3+r]+=w*(A[r]*ex+B[r]*ey);l[j*3+r]=w*(uf*A[r]+vf*B[r]);}
         }}
-        const p0=PRIOR.slope(f,this.long,N);S[F*m+F]+=p0[0];g[F]+=p0[1];
+        const p0=PRIOR.slope(f,this.long,N*this.belief);S[F*m+F]+=p0[0];g[F]+=p0[1];
         let done=true;
         for(let attempt=0;attempt<5;attempt++){
           M.set(S);b.set(g);for(let r=0;r<m;r++)M[r*m+r]*=1+lambda;
@@ -337,8 +337,9 @@
       }
       this.f=f;cams.forEach((k,i)=>{this.keys[k].camera=Array.from(cs.subarray(i*12,i*12+12));});points.forEach((t,i)=>{t.X=[Xs[i*3],Xs[i*3+1],Xs[i*3+2]];});
     }
-    /** Look for every placed point in the key frames that should show it too. This ties the end of a walk to its start. */
-    revisit(){
+    /** Look for every placed point in the key frames that should show it too. This ties the end of a walk to its start.
+     *  `most` limits how many pairs of key frames are compared, those with the most to gain first and each only once. */
+    revisit(most=Infinity){
       const jobs=new Map();
       this.tracks.forEach((t,id)=>{
         if(!t.X)return;const views=[...t.seen].filter(([k])=>this.keys[k].camera).map(([k,p])=>{const d=eye(this.keys[k].camera).map((v,i)=>v-t.X[i]);return {k,p,far:Math.hypot(...d),d:unit(d)};});
@@ -349,8 +350,9 @@
           if(!best)return;const name=best.k+','+k;if(!jobs.has(name))jobs.set(name,[]);jobs.get(name).push([id,best.p,at]);
         });
       });
-      for(const [name,list] of jobs){
-        const [a,b]=name.split(',').map(Number),from=list.map(l=>l[1]),A=this.keys[a].image,B=this.keys[b].image,there=this.flow(A,B,from,list.map(l=>l[2])),back=this.flow(B,A,there.to,from);
+      const pairs=[...jobs].filter(([name])=>{if(most===Infinity)return true;const [a,b]=name.split(',').map(Number);return !this.keys[b].compared?.has(this.keys[a].n);}).sort((a,b)=>most===Infinity?0:b[1].length-a[1].length).slice(0,most);
+      for(const [name,list] of pairs){
+        const [a,b]=name.split(',').map(Number),from=list.map(l=>l[1]);(this.keys[b].compared||=new Set()).add(this.keys[a].n);const A=this.keys[a].image,B=this.keys[b].image,there=this.flow(A,B,from,list.map(l=>l[2])),back=this.flow(B,A,there.to,from);
         list.forEach(([id,p,at],i)=>{const q=there.to[i];if(there.ok[i]&&back.ok[i]&&Math.hypot(back.to[i][0]-p[0],back.to[i][1]-p[1])<.7&&Math.hypot(q[0]-at[0],q[1]-at[1])<12&&alike(A,B,p,q)>.75)this.tracks[id].seen.set(b,q);});
       }
     }
