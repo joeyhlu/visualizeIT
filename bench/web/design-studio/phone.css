@@ -347,3 +347,5 @@ body[data-surface="chooser"] .camera-topbar,body[data-surface="generate"] .camer
 }
 /* Served on its own by scripts/run_phone.py: there is no studio to go back to. */
 .phone-only #back-to-studio,.phone-only #open-pipeline{display:none}
+/* Hosted as plain files by tools/build_phone_site.py: hide what needs a computer. */
+.hosted .server-only{display:none}

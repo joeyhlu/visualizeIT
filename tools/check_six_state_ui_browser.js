@@ -4,7 +4,7 @@ async page=>{
   await page.addInitScript(()=>{
     window.__reference={freeze:false,flat:false,hold:false,tracks:[],requests:0};
     Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async()=>{throw new DOMException('Manufactured clipboard denial','NotAllowedError');}}});
-    window.Worker=class{
+    const TrackWorker=window.Worker;window.Worker=class{constructor(url){if(String(url).includes('phone-track-worker'))return new TrackWorker(url);}
       postMessage(d){if(d.type==='initialize'||d.type==='reset')return setTimeout(()=>{if(!this.closed)this.onmessage?.({data:{id:d.id,epoch:d.epoch,type:d.type==='initialize'?'ready':'reset'}});},10);
         if(d.type==='process'){__reference.requests++;d.image?.close();const mask=new Uint8Array(d.tag.width*d.tag.height);for(let y=20;y<100;y++)for(let x=30;x<130;x++)mask[y*d.tag.width+x]=255;const reply=()=>{if(!this.closed)this.onmessage?.({data:{id:d.id,epoch:d.epoch,type:'mask',tag:d.tag,mask:mask.buffer}});};if(__reference.hold)__reference.release=reply;else setTimeout(reply,250);}}
       terminate(){this.closed=true;}

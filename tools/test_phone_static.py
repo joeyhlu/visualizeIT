@@ -124,6 +124,33 @@ class PhoneStaticTests(unittest.TestCase):
         for path in ('/api/studio/status', '/studio.js', '/index.html', '/../README.md'):
             self.assertEqual(self.get(server, path, context=context)[0], 404, path)
 
+    def test_hosted_build(self):
+        from tools import build_phone_site
+        copies = self.root / 'runtime'
+        for name in runtime.ASSETS:
+            (copies / name).parent.mkdir(parents=True, exist_ok=True)
+            (copies / name).write_bytes(b'stand-in')
+        with patch.object(runtime, 'RUNTIME', copies), patch.object(runtime, 'prepare'):
+            site, _ = build_phone_site.build(self.root / 'site')
+            first = (site / 'phone-offline.js').read_text()
+            (copies / 'opencv.js').write_bytes(b'changed')
+            build_phone_site.build(site)
+            other = self.root / 'other'
+            other.mkdir()
+            (other / 'notes.txt').write_text('mine')
+            with self.assertRaises(ValueError):
+                build_phone_site.build(other)
+            self.assertTrue((other / 'notes.txt').exists())
+        self.assertNotEqual(first, (site / 'phone-offline.js').read_text(), 'A changed file needs a new saved copy')
+        page = (site / 'index.html').read_text('utf-8')
+        self.assertIn('phone-only hosted', page)
+        for link in re.findall(r'(?:src|href)="([^"#]+)"', page):
+            if link != './' and not link.startswith('data:'):
+                self.assertFalse(link.startswith('/'), link)
+                self.assertTrue((site / link).is_file(), link)
+        for name in json.loads(re.search(r'FILES=(\[.*?\]);', first)[1])[1:]:
+            self.assertTrue((site / name).is_file(), name)
+
     def test_tls_requires_both_files(self):
         with self.assertRaisesRegex(ValueError, 'both'):
             web.create_server(port=0, tls_cert='unused.pem', storage_root=self.root / 'store')
