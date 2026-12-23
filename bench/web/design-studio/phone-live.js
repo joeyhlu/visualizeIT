@@ -22,12 +22,18 @@
   const median=a=>{const s=Array.from(a).sort((x,y)=>x-y);return s.length?s[s.length>>1]:0;};
   const gap=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1],a[2]-b[2]);
 
+  /** The picture less its local brightness. Phones change the exposure all the time, and on plain things that
+   *  moves the brightness more than the texture itself, so corners are followed in this. */
+  function even(cv,gray,width,height){
+    const image=new cv.Mat(height,width,cv.CV_8UC1),soft=new cv.Mat();image.data.set(gray);cv.blur(image,soft,new cv.Size(31,31));cv.addWeighted(image,1.5,soft,-1.5,128,image);soft.delete();return image;
+  }
+
   /** Runs on every frame. */
   class Follower extends Scene {
-    constructor(cv,size){super(cv,size);this.map=null;this.camera=null;this.last3=null;this.serial=0;this.lost=0;this.n=-1;this.scale=1;}
+    constructor(cv,size){super(cv,size);this.map=null;this.camera=null;this.last3=null;this.serial=0;this.lost=0;this.n=-1;this.own=new Map();}
     /** Returns the key frame to hand to the mapper, or null. */
     next(gray,wanted=false){
-      const cv=this.cv,image=new cv.Mat(this.height,this.width,cv.CV_8UC1);image.data.set(gray);this.n++;
+      const image=even(this.cv,gray,this.width,this.height);this.n++;this.gray=gray;
       const before=this.last;
       if(before&&this.live.length){
         const from=this.live.map(l=>l.at),there=this.flow(before,image,from),back=this.flow(image,before,there.to,from);
@@ -38,20 +44,44 @@
       if(!fresh&&!this.held){
         const moved=this.live.filter(l=>l.key===key.n).map(l=>Math.hypot(l.at[0]-l.from[0],l.at[1]-l.from[1]));
         fresh=median(moved)>(this.map?.045:.02)*this.long||moved.length<.55*key.count||moved.length<40;
-        if(this.camera===null&&this.map)fresh=fresh&&moved.length>40;
+        if(this.camera===null&&this.map)fresh=fresh&&(moved.length>40||this.n-key.n>=10);
       }
       return fresh?this.mark(image):null;
     }
     /** Place the camera of the newest frame. */
     locate(){
       if(!this.map){this.camera=null;return;}
-      const {X:where,f}=this.map,X=[],p=[],who=[];this.f=f;
-      for(const l of this.live){const w=where.get(l.id);if(w){X.push(w);p.push(l.at);who.push(l);}}
+      const X=[],p=[],who=[];this.f=this.map.f;
+      for(const l of this.live){const w=this.where(l.id);if(w){X.push(w);p.push(l.at);who.push(l);}}
       let c=null;
       if(X.length>=LEAST)c=this.pose({X,p},this.camera||this.guess,LEAST);
-      if(c){let n=0;who.forEach((l,i)=>{const off=this.error(c,X[i],p[i]);if(off<REACH)n++;l.off=off<2*REACH?0:(l.off||0)+1;});if(who.some(l=>l.off>4))this.live=this.live.filter(l=>!(l.off>4));this.agree=n/X.length;}
-      if(!c&&this.lost%2===0)c=this.recognise();
+      if(c){let n=0;who.forEach((l,i)=>{const off=this.error(c,X[i],p[i]);if(off<REACH)n++;l.off=off<REACH?0:(l.off||0)+(off<2*REACH?.4:1);});if(who.some(l=>l.off>4))this.live=this.live.filter(l=>!(l.off>4));this.agree=n/X.length;}
+      if(!c)c=this.lost%2===0?this.reach()||this.recognise():this.recognise();
       if(c){this.camera=c;this.guess=c;this.lost=0;}else{this.camera=null;this.lost++;}
+    }
+    where(id){return this.map.X.get(id)||this.own.get(id);}
+    /** The mapper is a second or so behind. Until it has placed a corner, two key frames give a first place,
+     *  so that a quick walk does not run off the edge of the map. */
+    extend(key=this.keys.at(-1)){
+      const placed=this.keys.filter(k=>k.camera);if(placed.length<2)return;
+      for(const id of key.ids){
+        if(this.where(id))continue;let rays=[];for(const k of placed){const p=k.at[k.ids.indexOf(id)];if(p)rays.push([k.camera,p]);}
+        if(rays.length<2)continue;const v=PhoneScene.locate({width:this.width,height:this.height,f:this.f},rays);if(v&&v.off<1.5&&v.angle>.02)this.own.set(id,v.X);
+      }
+    }
+    /** After a jerk or a blur corners land too far away to follow. Find roughly where a key frame's corners went in
+     *  a small picture first, where a big jump is a small one, and then exactly. */
+    reach(){
+      const placed=this.keys.filter(k=>k.camera);if(!placed.length)return null;
+      const cv=this.cv,k=placed[placed.length-1-(this.lost/2|0)%Math.min(8,placed.length)],ids=[],from=[],X=[];
+      k.ids.forEach((id,i)=>{const w=this.where(id);if(w){ids.push(id);from.push(k.at[i]);X.push(w);}});if(ids.length<LEAST)return null;
+      const small=m=>{const o=new cv.Mat();cv.resize(m,o,new cv.Size(Math.round(this.width/4),Math.round(this.height/4)),0,0,cv.INTER_AREA);return o;},a=small(k.image),b=small(this.last);
+      const p=cv.matFromArray(from.length,1,cv.CV_32FC2,from.flatMap(q=>[q[0]/4,q[1]/4])),q=new cv.Mat(),status=new cv.Mat(),err=new cv.Mat();
+      cv.calcOpticalFlowPyrLK(a,b,p,q,status,err,new cv.Size(21,21),2,this.criteria,0,1e-4);
+      const guess=from.map((_,i)=>[q.data32F[i*2]*4,q.data32F[i*2+1]*4]);for(const o of [a,b,p,q,status,err])o.delete();
+      const there=this.flow(k.image,this.last,from,guess),back=this.flow(this.last,k.image,there.to,from),good=ids.map((_,i)=>i).filter(i=>there.ok[i]&&back.ok[i]&&Math.hypot(back.to[i][0]-from[i][0],back.to[i][1]-from[i][1])<.7);
+      if(good.length<LEAST)return null;const c=this.pose({X:good.map(i=>X[i]),p:good.map(i=>there.to[i])},k.camera,Math.max(LEAST,.4*good.length));if(!c)return null;
+      const had=new Set(this.live.map(l=>l.id));for(const i of good)if(!had.has(ids[i])&&this.error(c,X[i],there.to[i])<REACH)this.live.push({id:ids[i],at:there.to[i]});return c;
     }
     /** Find the camera again from what key frames looked like. */
     recognise(){
@@ -70,10 +100,10 @@
     }
     /** Pick up known corners again that are in view but not being followed. */
     recall(camera,only=null){
-      const where=this.map.X,busy=new Set(this.live.map(l=>l.id)),e=eye(camera),near=this.keys.filter(k=>k.camera).sort((a,b)=>gap(eye(a.camera),e)-gap(eye(b.camera),e)).slice(0,only?3:2);
+      const busy=new Set(this.live.map(l=>l.id)),e=eye(camera),near=this.keys.filter(k=>k.camera).sort((a,b)=>gap(eye(a.camera),e)-gap(eye(b.camera),e)).slice(0,only?3:2);
       for(const k of near){
         const ids=[],from=[],to=[];
-        k.ids.forEach((id,i)=>{const X=where.get(id);if(!X||busy.has(id))return;const at=this.project(camera,X);if(!at||at[0]<8||at[1]<8||at[0]>this.width-8||at[1]>this.height-8)return;if(this.live.some(l=>Math.abs(l.at[0]-at[0])<5&&Math.abs(l.at[1]-at[1])<5))return;ids.push(id);from.push(k.at[i]);to.push(at);});
+        k.ids.forEach((id,i)=>{const X=this.where(id);if(!X||busy.has(id))return;const at=this.project(camera,X);if(!at||at[0]<8||at[1]<8||at[0]>this.width-8||at[1]>this.height-8)return;if(this.live.some(l=>Math.abs(l.at[0]-at[0])<5&&Math.abs(l.at[1]-at[1])<5))return;ids.push(id);from.push(k.at[i]);to.push(at);});
         if(ids.length<4)continue;const there=this.flow(k.image,this.last,from,to),back=this.flow(this.last,k.image,there.to,from);
         ids.forEach((id,i)=>{const q=there.to[i];if(there.ok[i]&&back.ok[i]&&Math.hypot(back.to[i][0]-from[i][0],back.to[i][1]-from[i][1])<.7&&Math.hypot(q[0]-to[i][0],q[1]-to[i][1])<(only?14:7)){busy.add(id);this.live.push({id,at:q});}});
       }
@@ -82,9 +112,9 @@
       if(this.camera&&this.map)this.recall(this.camera);
       if(!this.map&&this.keys.length>=UNPLACED){const i=this.keys[0].n===this.hold?1:0,k=this.keys.splice(i,1)[0];k.image.delete();k.descriptors.delete();}
       const count=this.keys.length;this.frames={[this.n]:{}};this.key(this.n,image);const k=this.keys[count];
-      k.ids=this.live.map(l=>l.id);k.at=this.live.map(l=>l.at);k.camera=this.camera;
+      k.ids=this.live.map(l=>l.id);k.at=this.live.map(l=>l.at);k.camera=this.camera;if(this.camera&&this.map)this.extend();
       // Older key frames are only needed for their pictures: keep those that see the scene from different places.
-      const data={n:k.n,ids:k.ids,at:k.at,sharp:k.sharp,spots:k.spots,descriptors:new Uint8Array(k.descriptors.data),gray:new Uint8Array(image.data),camera:this.camera};
+      const data={n:k.n,ids:k.ids,at:k.at,sharp:k.sharp,spots:k.spots,descriptors:new Uint8Array(k.descriptors.data),gray:new Uint8Array(this.gray),camera:this.camera};
       k.descriptors.delete();k.descriptors=new this.cv.Mat();k.spots=[];return data;
     }
     /** Take over a newer map. */
@@ -92,7 +122,10 @@
       const cv=this.cv,first=!this.map||this.map.serial!==map.serial;for(const m of this.map?.marks||[])m.descriptors.delete();
       const marks=map.marks.map(m=>{const d=new cv.Mat(m.descriptors.length/32,32,cv.CV_8UC1);d.data.set(m.descriptors);return {camera:m.camera,X:m.X,descriptors:d};});
       this.map={...map,marks};const at=new Map(map.cameras);
-      this.keys=this.keys.filter((k,i)=>{k.camera=at.get(k.n)||null;if(!k.camera&&i<this.keys.length-6){k.image.delete();k.descriptors.delete();return false;}return true;});
+      this.keys=this.keys.filter((k,i)=>{k.was=k.camera;k.camera=at.get(k.n)||null;if(!k.camera&&i<this.keys.length-12){k.image.delete();k.descriptors.delete();return false;}return true;});
+      this.f=map.f;this.own.clear();
+      // Key frames the mapper has not reached yet: where they are in the newer map.
+      if(!first)for(const k of this.keys)if(!k.camera){const X=[],p=[];k.ids.forEach((id,i)=>{const w=this.where(id);if(w){X.push(w);p.push(k.at[i]);}});k.camera=this.pose({X,p},k.was||null,LEAST);if(k.camera)this.extend(k);}
       if(first)this.guess=map.cameras.at(-1)[1];if(first)this.camera=null;this.locate();
     }
     close(){for(const m of this.map?.marks||[])m.descriptors.delete();super.close();}
@@ -168,11 +201,11 @@
 
   /** Runs on key frames, away from the picture. */
   class Mapper extends Scene {
-    constructor(cv,size){super(cv,size);this.started=false;this.serial=0;this.belief=8;       // a few key frames say little about the lens
+    constructor(cv,size){super(cv,size);this.started=false;this.serial=0;this.belief=.2;        // phones differ: lenses from .55 to 1.6 of the long side were seen in clips
       this.views=[];this.asked=new Set();this.object=null;this.shape=null;}
     add({n,ids,at,sharp,spots,descriptors,gray,camera}){
-      const cv=this.cv,k=this.keys.length,image=new cv.Mat(this.height,this.width,cv.CV_8UC1),d=new cv.Mat(descriptors.length/32,32,cv.CV_8UC1);image.data.set(gray);d.data.set(descriptors);
-      this.keys.push({n,image,count:ids.length,sharp,spots,descriptors:d,camera:null,guess:camera,tap:null,marks:null});
+      const cv=this.cv,k=this.keys.length,image=even(cv,gray,this.width,this.height),d=new cv.Mat(descriptors.length/32,32,cv.CV_8UC1);d.data.set(descriptors);
+      this.keys.push({n,image,gray,count:ids.length,sharp,spots,descriptors:d,camera:null,guess:camera,tap:null,marks:null});
       ids.forEach((id,i)=>{while(this.tracks.length<=id)this.tracks.push({seen:new Map(),X:null});this.tracks[id].seen.set(k,at[i]);});
     }
     /** Bring the map up to date. Returns what the follower needs, or null while there is none. */
@@ -184,11 +217,22 @@
         this.triangulate();this.grow();if(this.placed().length<Math.min(3,this.keys.length)){this.keys.forEach(k=>{k.camera=null;});for(const t of this.tracks)t.X=null;return null;}
         this.started=true;
       }else{
-        const grown=this.placed().length;for(let next;(next=this.next());){next.camera=next.found;this.triangulate();}
+        const grown=this.placed().length;for(let next;(next=this.next()||this.refind());){next.camera=next.found;this.triangulate();}
         // The place of a newly tapped object comes first.
         if(this.placed().length>grown&&!(this.object&&!this.shape)){this.adjust(4);this.prune();this.triangulate();if(this.keys.length%4===0){this.revisit(5);this.adjust(4);this.prune();}}
       }
       this.again();this.trim();if(this.known&&!(this.object&&!this.shape))this.landmarks();this.known=true;return this.report();
+    }
+    /** A key frame that shares no followed corners with the map, after a jump or a blur: place it by what it looks like. */
+    refind(){
+      const marked=this.keys.filter(k=>k.camera&&k.marks);let left=6;
+      for(let i=this.keys.length-1;i>=0&&left;i--){
+        const key=this.keys[i];if(key.camera||key.tried===marked.length)continue;key.tried=marked.length;left--;
+        const near=marked.slice().sort((a,b)=>Math.abs(a.n-key.n)-Math.abs(b.n-key.n)).slice(0,4),X=[],p=[];
+        for(const m of near)for(const [q,,r] of this.match(m,key))if(m.marks[q]){X.push(m.marks[q]);p.push(r);}
+        const c=X.length>=12&&this.pose({X,p},null,10);if(c){key.found=c;return key;}
+      }
+      return null;
     }
     /** A first pair of key frames that gives a clear picture of the room. */
     begin(){
@@ -216,7 +260,7 @@
     /** How strong the edges are in a key frame, softened by s pixels. */
     edges(key,s){
       const had=key.edges||={};if(had[s])return had[s];const cv=this.cv,g=new cv.Mat(),x=new cv.Mat(),y=new cv.Mat(),m=new cv.Mat();
-      key.image.convertTo(g,cv.CV_32F);cv.GaussianBlur(g,g,new cv.Size(0,0),s);cv.Sobel(g,x,cv.CV_32F,1,0);cv.Sobel(g,y,cv.CV_32F,0,1);cv.magnitude(x,y,m);
+      const raw=new cv.Mat(this.height,this.width,cv.CV_8UC1);raw.data.set(key.gray);raw.convertTo(g,cv.CV_32F);raw.delete();cv.GaussianBlur(g,g,new cv.Size(0,0),s);cv.Sobel(g,x,cv.CV_32F,1,0);cv.Sobel(g,y,cv.CV_32F,0,1);cv.magnitude(x,y,m);
       const out=new Float32Array(m.data32F),most=96/s;for(let i=0;i<out.length;i++)if(out[i]>most)out[i]=most;for(const o of [g,x,y,m])o.delete();return had[s]=out;
     }
     /** Drop key frames that show nothing the others do not. */
