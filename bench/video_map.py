@@ -659,9 +659,16 @@ def _fill_in(tracks, scene, model, joined, lookup, seen):
             spots = np.array([model.points3D[k].xyz for k in looks])
             look = np.array([np.mean(v, 0) for v in looks.values()])
             look /= np.linalg.norm(look, axis=1)[:, None]
-            for f, got in zip(lost, list(pool.map(recognise, lost))):
-                if got is not None:
-                    poses[f], known_at[f] = got[0], got[1:]
+            # Most lost frames show something else, so try a few and look around each hit.
+            turn, tried = lost[::4], set()
+            while len(turn):
+                tried.update(turn.tolist())
+                hits = []
+                for f, got in zip(turn, list(pool.map(recognise, turn))):
+                    if got is not None:
+                        poses[f], known_at[f] = got[0], got[1:]
+                        hits.append(f)
+                turn = np.array([f for f in lost if f not in tried and any(abs(f - h) < 4 for h in hits)], int)
         known = np.isfinite(poses).all((1, 2))
         edges = np.flatnonzero(np.diff(np.r_[1, known.astype(int), 1]))
         gaps = []
