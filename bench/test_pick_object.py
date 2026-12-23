@@ -54,7 +54,7 @@ class TestAlign(unittest.TestCase):
         X = np.c_[rng.uniform(-.65, .65, 80), rng.uniform(-.85, .85, 80), rng.normal(0, .002, 80)]
         tracks = Tracks.__new__(Tracks)
         tracks.ids, tracks.xy = [np.arange(80)], [project(X, pose)]
-        tracks.size, tracks.fps = (W, H), 30.
+        tracks.size, tracks.fps, tracks.pictures = (W, H), 30., []
         return Scene(K, 0., pose[None], dict(enumerate(X))), tracks
 
     def test_one_click_finds_the_edges_of_a_tilted_cover(self):
@@ -109,6 +109,33 @@ class TestPickBox(unittest.TestCase):
             first, second = po.pick_box(image, (200, 180)), po.pick_box(image, (200, 180), 1)
         self.assertEqual(first[2], 2)
         self.assertEqual((second[0], second[1]), ([100, 60, 300, 300], 'planar'))
+
+
+class TestSettle(unittest.TestCase):
+    def test_a_border_corrects_a_plane_measured_from_reflections(self):
+        """A dark screen in a pale frame: only its border tells where it is."""
+        art = np.full((900, 700, 3), 40, np.uint8)
+        cv2.rectangle(art, (0, 0), (699, 899), (190, 190, 190), 45)
+        poses = np.array([pose_at(a, r) for a, r in zip(np.linspace(0, 36, 13), 4 * np.sin(np.arange(13)))])
+        tracks = Tracks((W, H), 30., [], [], [], [cv2.imencode('.jpg', picture(p, art))[1] for p in poses], [0.] * 13)
+        mask = cv2.fillConvexPoly(np.zeros((H, W), np.uint8), np.rint(project(CORNERS, poses[0])).astype(int), 1) > 0
+        lean = np.radians(6)
+        axes = np.array([[np.cos(lean), 0, np.sin(lean)], [0, 1, 0], [np.sin(lean), 0, -np.cos(lean)]])
+        wrong = Surface('planar', np.array([0, 0, .12]), axes, 0., (1.44, 1.85), 80)
+        scene = Scene(K, 0., poses, {})
+        off = lambda s: np.abs(po.corners(scene, 12, s) - project(CORNERS, poses[12])).max()
+        right = po._settle(scene, tracks, 0, wrong, mask)
+        self.assertGreater(off(wrong), 10)
+        self.assertLess(off(right), 4)
+        np.testing.assert_allclose(right.axes @ right.axes.T, np.eye(3), atol=1e-9)
+
+    def test_a_side_without_agreeing_views_is_left_alone(self):
+        rng = np.random.default_rng(0)
+        noise = [cv2.imencode('.jpg', cv2.GaussianBlur(rng.integers(0, 255, (H, W), np.uint8), (0, 0), 4))[1] for _ in range(9)]
+        poses = np.array([pose_at(a) for a in range(0, 36, 4)])
+        tracks = Tracks((W, H), 30., [], [], [], noise, [0.] * 9)
+        surface = Surface('planar', np.zeros(3), np.diag([1., 1, -1]), 0., (1.4, 1.8), 80)
+        self.assertIs(po._settle(Scene(K, 0., poses, {}), tracks, 0, surface, np.ones((H, W), bool)), surface)
 
 
 class TestSurfaceLock(unittest.TestCase):

@@ -12,6 +12,8 @@ NAME = 'VisualizeIT-Studio-V2'
 FILES = (
     'README.md', 'Start_VisualizeIT_Studio.bat', 'docs/sample-card.png', 'docs/studio-v2.md',
     'bench/studio_ui.html',
+    'bench/web/video/index.html', 'bench/web/video/video.css', 'bench/web/video/video.js',
+    'scripts/map_video.py',
     *(f'bench/{module}.py' for module in (
         '__init__', 'bop_assets', 'cad_onboarding', 'camera_tracking', 'design_ai', 'design_generator',
         'fast_tracker', 'gpu_model_overlay', 'gpu_overlay', 'hand_control', 'hd_experiment', 'instant_target',
@@ -19,7 +21,7 @@ FILES = (
         'occlusion_mask', 'performance_experiment', 'pick_object', 'ply_model', 'recorded_cache',
         'object_shape', 'recorded_tracking', 'relocalizer', 'remote_zip', 'renderer', 'scan_mapping', 'shading', 'storage',
         'studio_server', 'test_gpu_overlay', 'test_instant_target', 'test_recorded_cache',
-        'test_studio_server', 'tracker', 'video_experiment', 'video_map', 'vision', 'ycb_assets',
+        'test_studio_server', 'tracker', 'video_experiment', 'video_map', 'video_studio', 'vision', 'ycb_assets',
     )),
     'scripts/run_studio_web.py', 'scripts/check_studio_camera.py', 'scripts/bench_camera_v2.py',
     'scripts/bench_recorded_tracking.py', 'scripts/bench_e2e_studio.py',

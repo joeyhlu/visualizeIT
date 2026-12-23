@@ -38,6 +38,8 @@ class PhoneHandler(Handler):
     def _dispatch(self):
         if self.headers.get('Host', '').lower() not in self.server.allowed_hosts:
             raise StudioError('forbidden_host', 'Open the address printed on the computer.', 403)
+        if self.server.videos and self.server.videos.handle(self):     # /video: put a design in a recorded video
+            return
         if self.path.startswith(AI_PREFIX):
             return self.server.designs.handle(self, self.path)
         if self.command != 'GET':
@@ -49,6 +51,9 @@ class PhoneHandler(Handler):
         self._phone_file(path)
 
     def _page(self, data):
+        if self.server.videos:
+            back = b'<a id="back-to-studio"'
+            data = data.replace(back, b'<a class="menu-link" href="/video">Use a recorded video</a>' + back, 1)
         # Links that need the studio are hidden here.
         return data.replace(b'<body class="glass-camera"', b'<body class="glass-camera phone-only"', 1)
 
@@ -90,11 +95,12 @@ def certificate(address):
     return cert_path, key_path
 
 
-def create_server(address, port, *, tls=None, hosts=()):
+def create_server(address, port, *, tls=None, hosts=(), videos=None):
     server = StudioServer((address, port), PhoneHandler)
     server.scheme = 'https'
     server.token = secrets.token_urlsafe(24)          # in the QR code only; routes that cost money can ask for it
     server.designs = PhoneDesigns(server.token)
+    server.videos = videos and videos(server.token)
     server.static_root = ROOT / 'bench' / 'web' / 'design-studio'
     server.phone_runtime = phone_runtime.PhoneRuntime()
     server.allowed_hosts = {f'{address}:{server.server_port}', f'localhost:{server.server_port}', *hosts}
@@ -102,6 +108,17 @@ def create_server(address, port, *, tls=None, hosts=()):
         # Each connection's handshake runs in its own thread, so a silent one cannot block the rest.
         server.socket = tls_context(*tls).wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
     return server
+
+
+def recorded_videos():
+    """Makes the /video page, or None when this computer lacks what it needs. The camera page works without it."""
+    try:
+        import pycolmap                                                     # noqa: F401
+        from bench.video_studio import VideoStudio
+    except ImportError as error:
+        print(f'Recorded videos are off: {error}. See "Put a design into a recorded video" in README.md.')
+        return None
+    return lambda token: VideoStudio(token=token)
 
 
 def show(url, note):
@@ -144,10 +161,10 @@ def main(argv=None):
     except (OSError, ValueError) as error:
         parser.exit(1, f'The phone camera files could not be prepared: {error}\n')
 
-    process = None
+    process, videos = None, recorded_videos()
     try:
         if args.tunnel:
-            server = create_server('127.0.0.1', args.port)
+            server = create_server('127.0.0.1', args.port, videos=videos)
             process, host = tunnel(server.server_port)
             server.allowed_hosts.add(host)
             url = f'https://{host}/#key={server.token}'
@@ -158,7 +175,7 @@ def main(argv=None):
                 files = certificate(address)
             except ImportError:
                 parser.exit(1, 'One more package is needed: python -m pip install cryptography segno\n')
-            server = create_server(address, args.port, tls=files)
+            server = create_server(address, args.port, tls=files, videos=videos)
             url = f'https://{address}:{server.server_port}/#key={server.token}'
             note = ('  The phone must be on the same Wi-Fi as this computer.\n'
                     '  It will warn that the connection is not private, because this computer made its own certificate.\n'
@@ -174,6 +191,8 @@ def main(argv=None):
         pass
     finally:
         server.server_close()
+        if server.videos:
+            server.videos.close()
         if process:
             process.terminate()
 

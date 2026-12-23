@@ -1,6 +1,7 @@
 """Known-camera checks for recorded video mapping. No recordings or GPU needed."""
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 import cv2
@@ -11,8 +12,8 @@ try:
 except ImportError:
     pycolmap = None
 
-from bench.video_map import (MappingError, Painter, Placement, Scene, Surface, _flow, _follow_whip, _glide, _jumps,
-                             _link_wide, _look_wide, _standing_axis, map_video, surface_points)
+from bench.video_map import (BlurMatch, MappingError, Painter, Placement, Scene, Surface, Tracks, _attached, _flow, _follow_whip,
+                             _glide, _jumps, _link_wide, _look_wide, _standing_axis, map_video, surface_points)
 
 W, H, F = 480, 360, 420.
 K = np.array([[F, 0, W / 2 - .5], [0, F, H / 2 - .5], [0, 0, 1.]])
@@ -183,6 +184,47 @@ class TestWhips(unittest.TestCase):
         holes /= np.linalg.norm(holes, axis=1)[:, None]
         row = np.stack([np.linspace(20, 460, 90), np.linspace(200, 260, 90)], 1).astype(np.float32)
         self.assertIsNone(_link_wide((row, holes), (spots, looks)))
+
+
+class TestBlurredFrames(unittest.TestCase):
+    def test_a_smeared_turn_is_filled_in_on_the_object(self):
+        """The camera swings off an object and stops; the frames in between are smeared."""
+        yaws = [0, 0, 0, 3, 7, 11, 14, 14, 14]
+        cover, room = rect([0, 0, 0], [.6, 0, 0], [0, .6, 0]), rect([0, 0, 3], [9, 0, 0], [0, 7, 0])
+        pictures, walls = [], (texture(3), texture(8, 256))
+
+        def pose(yaw):
+            return cv2.Rodrigues(np.array([0, np.radians(yaw), 0]))[0] @ camera(0)
+
+        for i, yaw in enumerate(yaws):
+            speed = (yaws[min(i + 1, 8)] - yaws[max(i - 1, 0)]) / 2
+            total = np.zeros((H, W, 3), np.float32)
+            for k in np.linspace(-.25, .25, 15):        # the shutter is open half the time
+                shot = np.zeros((H, W, 3), np.uint8)
+                quad(shot, pose(yaw + k * speed), room, walls[1])
+                quad(shot, pose(yaw + k * speed), cover, walls[0])
+                total += shot
+            pictures.append(cv2.imencode('.jpg', (total / 15).astype(np.uint8))[1])
+        true = np.array([pose(y) for y in yaws])
+        known = true.copy()
+        known[3:6] = np.nan
+        tracks = Tracks((W, H), 30., [], [], [], pictures, [0, 0, 0, 60, 60, 60, 0, 0, 0])
+        surface = Surface('planar', np.zeros(3), np.diag([1., 1, -1]), 0., (1., 1.), 9)
+        got = BlurMatch(tracks, Scene(K, 0., known, {}), surface).solve(known)
+        self.assertTrue(np.isfinite(got).all())
+        for a, b in zip(got, true):
+            a, b = ((K @ p[:, 3])[:2] / p[2, 3] for p in (a, b))
+            self.assertLess(np.linalg.norm(a - b), 8)
+
+    def test_views_of_something_else_are_not_joined_to_the_object(self):
+        def view(points):
+            return SimpleNamespace(points2D=[SimpleNamespace(point3D_id=p, has_point3D=lambda: True) for p in points])
+
+        images = {1: view(range(0, 40)), 2: view(range(20, 60)), 3: view(range(40, 80)),
+                  7: view(range(100, 150)), 8: view(list(range(110, 150)) + [1, 2, 3])}
+        model = SimpleNamespace(images=images, reg_image_ids=lambda: list(images))
+        self.assertEqual(_attached(model, 1), {1, 2, 3})
+        self.assertEqual(_attached(model, 8), {7, 8})
 
 
 class TestPainter(unittest.TestCase):
