@@ -29,6 +29,7 @@ EDGE = .08                              # how far it reaches past the design on 
 LUMA = np.array([.0722, .7152, .2126], np.float32)      # BGR
 SHUTTERS = np.array([0, .08, .16, .25, .35, .5, .7, .95])
 REACH = 3                               # frames before and after that steady the light
+DIM = .006                              # brightness below which print cannot be told from noise
 BOUNCE = .1                             # share of the surroundings' colour that reaches the design
 _TO_LINEAR = (np.arange(256) / 255.).astype(np.float32) ** 2.2
 
@@ -54,9 +55,9 @@ def relight(paint, light, at=None):
         if light[..., :3].max() <= .8:
             return
         stored = paint[..., :3]
-        over = stored > .8 ** (1 / 2.2) * alpha
+        over = (stored > .8 ** (1 / 2.2) * alpha) & (alpha > .01)      # nothing to see where alpha is lower
         if over.any():
-            a = np.maximum(np.broadcast_to(alpha, stored.shape)[over], 1e-3)
+            a = np.broadcast_to(alpha, stored.shape)[over]
             stored[over] = _roll_off((stored[over] / a) ** 2.2) ** (1 / 2.2) * a
         return
     light = spread(light)
@@ -381,7 +382,8 @@ class Shading:
         cov = soft(dp * di * mask) / n
         var = soft(dp * dp * mask) / n
         spread = soft(di * di * mask) / n
-        plain = mi / (mp + 1e-3)
+        # In a dark room noise is as strong as the print. Lean on the overall brightness there.
+        plain = (mi + DIM * overall) / (mp + DIM)
         # Shade keeps the print's contrast in step with its brightness. Glare adds
         # brightness without contrast. Call it glare only where that explains the
         # picture much better than shade alone, and the print is there to show it.
