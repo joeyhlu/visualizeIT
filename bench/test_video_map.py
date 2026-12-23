@@ -11,8 +11,8 @@ try:
 except ImportError:
     pycolmap = None
 
-from bench.video_map import (MappingError, Painter, Placement, Scene, Surface, _jumps, _standing_axis,
-                             map_video, surface_points)
+from bench.video_map import (MappingError, Painter, Placement, Scene, Surface, _flow, _follow_whip, _glide, _jumps,
+                             _link_wide, _look_wide, _standing_axis, map_video, surface_points)
 
 W, H, F = 480, 360, 420.
 K = np.array([[F, 0, W / 2 - .5], [0, F, H / 2 - .5], [0, 0, 1.]])
@@ -138,6 +138,51 @@ class TestCameraChecks(unittest.TestCase):
         level = np.array([0, 0, 1.]), np.array([0, 1., 0])
         self.assertIsNone(_standing_axis(Scene(K, 0., None, dict(enumerate(wall))), np.zeros(3),
                                          level[1], right, level[0], 3.))
+
+
+class TestWhips(unittest.TestCase):
+    """The camera jerks away from the object and comes back."""
+
+    def moved(self, shift, blur):
+        wide = cv2.cvtColor(texture(3, 900), cv2.COLOR_BGR2GRAY)
+        view = lambda dx: wide[200:200 + H, 60 + dx:60 + dx + W]    # noqa: E731
+        after = np.mean([view(shift + d).astype(np.float32) for d in range(-blur, blur + 1)], 0)
+        return view(0), after.astype(np.uint8)
+
+    def test_points_are_followed_through_a_quick_blurred_turn(self):
+        before, after = self.moved(170, 8)
+        xy = np.float32([(x, y) for x in range(200, 460, 20) for y in range(30, 330, 20)])
+        to, ok = _follow_whip(before, after, xy, *_flow(before, after, xy, 21, .7))
+        self.assertGreater(ok.mean(), .4)
+        self.assertLess(np.percentile(np.linalg.norm(to[ok] - xy[ok] + [170, 0], axis=1), 95), 4)
+
+    def test_heavy_blur_still_tells_how_the_picture_moved(self):
+        M = _glide(*self.moved(90, 20))
+        self.assertIsNotNone(M)
+        np.testing.assert_allclose((M @ [W / 2, H / 2, 1])[:2] - [W / 2, H / 2], [-90, 0], atol=5)
+
+    def test_object_is_recognised_from_a_new_side(self):
+        views = []
+        for yaw in (-30, 32):
+            image, pose = np.full((H, W, 3), 90, np.uint8), camera(yaw)
+            for seed, z in ((5, 0.), (6, .5)):
+                quad(image, pose, rect((0, -.5 + seed % 2, z), (1.1, 0, 0), (0, .5, 0)), texture(seed))
+            views.append(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY))
+        a, b = map(_look_wide, views)
+        links = _link_wide(a, b)
+        self.assertIsNotNone(links)
+        self.assertGreaterEqual(len(links), 30)
+
+    def test_many_alike_spots_do_not_count_as_a_match(self):
+        """Every hole in a shelf resembles the same spot on a mug."""
+        rng = np.random.default_rng(1)
+        looks = np.abs(rng.normal(size=(120, 128))).astype(np.float32)
+        looks /= np.linalg.norm(looks, axis=1)[:, None]
+        spots = rng.uniform(20, 460, (120, 2)).astype(np.float32)
+        holes = looks[:1] + .02 * np.abs(rng.normal(size=(90, 128))).astype(np.float32)
+        holes /= np.linalg.norm(holes, axis=1)[:, None]
+        row = np.stack([np.linspace(20, 460, 90), np.linspace(200, 260, 90)], 1).astype(np.float32)
+        self.assertIsNone(_link_wide((row, holes), (spots, looks)))
 
 
 class TestPainter(unittest.TestCase):

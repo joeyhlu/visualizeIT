@@ -29,6 +29,7 @@ from scipy.optimize import least_squares
 MAX_TRACKS = 900
 GRID = 24                 # pixels between new feature points
 KEY_MOTION = 0.045        # keyframe spacing, as a fraction of the image diagonal
+QUICK = .04               # a turn this fast, per frame as a fraction of the diagonal, is left out of the solve
 KEY_MIN = 2               # frames between keyframes, unless most points were lost
 KEY_GAP = 12              # never go longer than this many frames without a keyframe
 PAIR_STEPS = (1, 2, 4, 8, 18)
@@ -49,6 +50,7 @@ class Tracks:
     xy: list[np.ndarray]                # per frame: positions, same order as ids
     keys: list[int]                     # keyframe indices
     pictures: list[np.ndarray] = field(default_factory=list)   # per frame: JPEG, working size
+    speed: list[float] = field(default_factory=list)           # per frame: pixels moved since the last one
 
     def gray(self, i):
         return cv2.imdecode(self.pictures[i], cv2.IMREAD_GRAYSCALE)
@@ -82,15 +84,76 @@ def _new_points(gray, existing, want):
     return np.empty((0, 2), np.float32) if p is None else p.reshape(-1, 2)
 
 
-def _flow(before, after, xy, window, tolerance):
+def _even(gray):
+    """Even out the contrast. Made fresh for each call, since threads cannot share one."""
+    return cv2.createCLAHE(2., (8, 8)).apply(gray)
+
+
+def _flow(before, after, xy, window, tolerance, shift=None):
     lk = dict(winSize=(window, window), maxLevel=4,
               criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 10, .03))
-    fwd, st, _ = cv2.calcOpticalFlowPyrLK(before, after, xy, None, **lk)
-    back, st2, _ = cv2.calcOpticalFlowPyrLK(after, before, fwd, None, **lk)
+    if shift is None:
+        fwd, st, _ = cv2.calcOpticalFlowPyrLK(before, after, xy, None, **lk)
+        back, st2, _ = cv2.calcOpticalFlowPyrLK(after, before, fwd, None, **lk)
+    else:
+        lk['flags'] = cv2.OPTFLOW_USE_INITIAL_FLOW
+        fwd, st, _ = cv2.calcOpticalFlowPyrLK(before, after, xy, (xy + shift).astype(np.float32), **lk)
+        back, st2, _ = cv2.calcOpticalFlowPyrLK(after, before, fwd, (fwd - shift).astype(np.float32), **lk)
     size = np.array(after.shape[::-1])
     return fwd, ((st.ravel() > 0) & (st2.ravel() > 0) &
                  (np.linalg.norm(back - xy, axis=1) < tolerance) &
                  (fwd > 3).all(1) & (fwd < size - 4).all(1))
+
+
+def _whole_shift(before, after):
+    """How far the whole picture moved, for turns too quick to follow point by point."""
+    small = [cv2.resize(g, None, fx=.25, fy=.25, interpolation=cv2.INTER_AREA).astype(np.float32) for g in (before, after)]
+    window = cv2.createHanningWindow(small[0].shape[::-1], cv2.CV_32F)
+    return np.array(cv2.phaseCorrelate(*small, window)[0], np.float32) * 4
+
+
+def _glide(before, after):
+    """How the whole picture moved between two badly blurred frames, as a 3x3 matrix, or None.
+
+    Single points are smeared out by then, but the picture as a whole still lines up.
+    """
+    small = [cv2.resize(g, None, fx=.25, fy=.25, interpolation=cv2.INTER_AREA) for g in (before, after)]
+    guess = np.array([[1, 0, 0], [0, 1, 0]], np.float32)
+    guess[:, 2] = _whole_shift(before, after) / 4
+    best = None
+    for start in (guess, np.eye(2, 3, dtype=np.float32)):
+        try:
+            like, M = cv2.findTransformECC(small[0], small[1], start.copy(), cv2.MOTION_EUCLIDEAN,
+                                           (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 60, 1e-4), None, 7)
+        except cv2.error:               # it did not settle
+            continue
+        if best is None or like > best[0]:
+            best = like, M
+        if like > .9:
+            break
+    if best is None or best[0] < .75:
+        return None
+    M = np.vstack([best[1], [0, 0, 1]]).astype(float)
+    M[:2, 2] = 4 * M[:2, 2] + 1.5 * (1 - M[:2, :2].sum(1))      # pixel centres of the small picture
+    return M
+
+
+def _follow_whip(before, after, xy, moved_to, good):
+    """Follow a fast or blurred frame, dropping points that do not move with the rest."""
+    tries = [(moved_to, good), _flow(before, after, xy, 31, 1.5)]
+    if tries[1][1].mean() < .6:
+        tries.append(_flow(before, after, xy, 31, 1.5, _whole_shift(before, after)))
+    best = None
+    for to, ok in tries:
+        ok = ok.copy()
+        if ok.sum() >= 12:
+            far = np.median(np.linalg.norm(to[ok] - xy[ok], axis=1))
+            _, on = cv2.findHomography(xy[ok], to[ok], cv2.RANSAC, max(4., .08 * far), maxIters=500)
+            # Blurred frames match a lot of things by chance. Those disagree with each other.
+            ok[ok] = on.ravel() > 0 if on is not None and on.mean() > .5 else False
+        if best is None or ok.sum() > best[1].sum():
+            best = to, ok
+    return best
 
 
 def follow_points(path, *, short_side=540, progress=None):
@@ -99,11 +162,11 @@ def follow_points(path, *, short_side=540, progress=None):
         """Runs on the reader's threads, so that following seldom waits for it."""
         small = cv2.resize(bgr, _work_size(bgr.shape[1], bgr.shape[0], short_side), interpolation=cv2.INTER_AREA)
         picture = cv2.imencode('.jpg', small, [cv2.IMWRITE_JPEG_QUALITY, 95])[1]
-        return picture, cv2.createCLAHE(2., (8, 8)).apply(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY))
+        return picture, _even(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY))
 
     reader = _Reader(path, prepare)
     fps = reader.fps
-    ids_all, xy_all, keys, pictures = [], [], [], []
+    ids_all, xy_all, keys, pictures, speed = [], [], [], [], []
     prev = None
     ids = np.empty(0, np.int64)
     xy = np.empty((0, 2), np.float32)
@@ -113,14 +176,14 @@ def follow_points(path, *, short_side=540, progress=None):
         for i, (picture, gray) in enumerate(reader):
             size = gray.shape[1], gray.shape[0]
             pictures.append(picture)
+            step = 0.
             if prev is not None and len(xy):
                 moved_to, good = _flow(prev, gray, xy, 21, .7)
                 if good.mean() < .7:
-                    # Fast or blurred frame: look with a wider window and accept
-                    # slightly looser matches rather than losing the thread.
-                    moved_to, good = _flow(prev, gray, xy, 31, 1.5)
+                    moved_to, good = _follow_whip(prev, gray, xy, moved_to, good)
                 if good.mean() < .08:
                     good[:] = False     # a cut, or the lens was covered: nothing carries over
+                step = float(np.median(np.linalg.norm(moved_to[good] - xy[good], axis=1))) if good.any() else np.inf
                 ids, xy = ids[good], moved_to[good]
             _, now, then = np.intersect1d(ids, key_ids, assume_unique=True, return_indices=True)
             seen = np.linalg.norm(xy[now] - key_xy[then], axis=1)
@@ -138,6 +201,7 @@ def follow_points(path, *, short_side=540, progress=None):
                     next_id += len(fresh)
                 keys.append(i)
                 key_ids, key_xy = ids, xy
+            speed.append(step)
             ids_all.append(ids)
             xy_all.append(xy)
             prev = gray
@@ -149,7 +213,7 @@ def follow_points(path, *, short_side=540, progress=None):
         raise MappingError('The video is too short. Use at least one second of footage.')
     if keys[-1] != len(ids_all) - 1:
         keys.append(len(ids_all) - 1)
-    return Tracks(size, fps, ids_all, xy_all, keys, pictures)
+    return Tracks(size, fps, ids_all, xy_all, keys, pictures, speed)
 
 
 # ------------------------------------------------------- 2. solve camera positions
@@ -161,10 +225,182 @@ class Scene:
     k1: float
     poses: np.ndarray                   # per frame world-to-camera 3x4; NaN when unknown
     points: dict[int, np.ndarray]       # track id -> 3D position
-    steady: bool = True                 # False when parts of the path are missing or leap
+    steady: bool = True                 # False when the path has holes or leaps
+    spots: dict[int, np.ndarray] = field(default_factory=dict)   # frame -> more 3D points seen there
 
 
-def _recognise(tracks, max_views=28):
+def _look(gray, count=1500):
+    """Distinctive spots in a picture, the clearest first, and what they look like."""
+    points, d = cv2.SIFT_create(count, contrastThreshold=.02).detectAndCompute(gray, None)
+    if d is None or len(points) < 20:
+        return None
+    d = np.sqrt(d / np.maximum(d.sum(1, keepdims=True), 1e-9)).astype(np.float32)
+    order = np.argsort([-p.response for p in points])
+    return np.array([p.pt for p in points], np.float32)[order], d[order]
+
+
+def _pairs(a, b):
+    """Rows of a and b that look alike and like nothing else."""
+    sim = a @ b.T
+    if sim.shape[1] < 2:
+        return np.empty((0, 2), int)
+    rows, back = np.arange(len(a)), sim.argmax(0)
+    first = sim.argmax(1)
+    hi = sim[rows, first]
+    sim[rows, first] = -1
+    lo = sim.max(1)
+    ok = (np.maximum(0, 2 - 2 * hi) < .8 ** 2 * np.maximum(1e-9, 2 - 2 * lo)) & (back[first] == rows)
+    return np.stack([np.flatnonzero(ok), first[ok]], 1)
+
+
+def _one_movement(a, b, tries):
+    """Mark the matches that a single camera movement explains, or None."""
+    try:
+        return cv2.findFundamentalMat(a, b, cv2.USAC_MAGSAC, 1.5, .999, tries)[1]
+    except cv2.error:                   # raised for some sets that fit no movement at all
+        return None
+
+
+def _look_wide(gray, count=500):
+    """Like _look, but also for how the picture would appear from other sides."""
+    h, w = gray.shape
+    spots, looks = [], []
+    for tilt in (1, 1.5, 2.2):
+        for turn in ((0,) if tilt == 1 else (0, 45, 90, 135)):
+            M = np.diag([1 / tilt, 1]) @ cv2.getRotationMatrix2D((w / 2, h / 2), turn, 1)
+            size = np.ceil(np.abs(M[:, :2]) @ [w, h])
+            M[:, 2] = size / 2 - M[:, :2] @ [w / 2, h / 2]
+            size = tuple(size.astype(int).tolist())
+            inside = cv2.erode(cv2.warpAffine(np.full_like(gray, 255), M, size), np.ones((15, 15), np.uint8),
+                               borderType=cv2.BORDER_CONSTANT, borderValue=0)
+            found, d = cv2.SIFT_create(count, contrastThreshold=.015).detectAndCompute(
+                cv2.warpAffine(gray, M, size, flags=cv2.INTER_AREA), inside)
+            if d is None:
+                continue
+            at = np.array([p.pt for p in found])
+            spots.append((at - M[:, 2]) @ np.linalg.inv(M[:, :2]).T)
+            looks.append(np.sqrt(d / np.maximum(d.sum(1, keepdims=True), 1e-9)))
+    if not spots:
+        return None
+    return np.concatenate(spots).astype(np.float32), np.concatenate(looks).astype(np.float32)
+
+
+def _link_wide(a, b):
+    """Match two results of _look_wide and keep what one camera movement explains."""
+    (pa, da), (pb, db) = a, b
+    out = []
+    for start in range(0, len(da), 2000):
+        sim = da[start:start + 2000] @ db.T
+        rows = np.arange(len(sim))
+        top = np.argpartition(-sim, 8, 1)[:, :8]
+        near = np.take_along_axis(sim, top, 1)
+        first = top[rows, near.argmax(1)]
+        hi = near.max(1)
+        # The same spot was found several times, so compare with the best other spot.
+        other = np.linalg.norm(pb[top] - pb[first][:, None], axis=2) > 6
+        lo = np.where(other, near, 0).max(1)
+        ok = (np.maximum(0, 2 - 2 * hi) < .64 * (2 - 2 * lo)) & (hi > .8)
+        out.append(np.stack([np.flatnonzero(ok) + start, first[ok], hi[ok] * 1e6], 1))
+    m = np.concatenate(out)
+    # Best first, and every spot counts once. Otherwise a row of identical
+    # holes that all resemble one spot passes for a camera movement.
+    m = m[np.argsort(-m[:, 2])][:, :2].astype(int)
+    for spots, side in ((pb, 1), (pa, 0)):
+        _, once = np.unique(np.round(spots[m[:, side]] / 4), axis=0, return_index=True)
+        m = m[np.sort(once)]
+    if len(m) < 30:
+        return None
+    on = _one_movement(pa[m[:, 0]], pb[m[:, 1]], 3000)
+    return m[on.ravel() > 0] if on is not None and on.sum() >= 30 and on.mean() > .15 else None
+
+
+def _bridge(tracks, seen, links, calm, sharp, frame):
+    """Join stretches of footage that ordinary matching leaves apart.
+
+    After a quick turn away the camera may return to a different side of the
+    object. Matching then has to allow for the changed angle. That is slow, so
+    only a few clear views of the stretches that need it are compared.
+    """
+    keys = np.array(tracks.keys)
+    held = [0] + [len(np.intersect1d(tracks.ids[a], tracks.ids[b])) for a, b in zip(keys, keys[1:])]
+    part = np.cumsum([calm[i] and (n < 20 or not calm[i - 1]) for i, n in enumerate(held)]) - 1
+    part[~calm] = -1
+    size = {p: int((part == p).sum()) for p in set(part.tolist()) - {-1}}
+    start = int(part[np.abs(keys - frame).argmin()])
+    strong = {}
+    for (a, b), m in links.items():
+        if part[a] != part[b]:
+            pair = tuple(sorted((int(part[a]), int(part[b]))))
+            strong[pair] = max(strong.get(pair, 0), len(m))
+
+    def joined():
+        home, grew = {start}, True
+        while grew:
+            more = {q for pair, n in strong.items() if n >= 60 and home & set(pair) for q in pair}
+            grew = not more <= home
+            home |= more
+        return home
+
+    def views(p):
+        own = np.flatnonzero(part == p)
+        return [int(g[sharp[g].argmax()]) for g in np.array_split(own, min(2, len(own)))]
+
+    wide = {}
+    with ThreadPoolExecutor(_workers()) as pool:
+        def compare(pairs):
+            need = sorted({v for pair in pairs for v in pair} - set(wide))
+            wide.update(zip(need, pool.map(lambda v: _look_wide(tracks.gray(int(keys[v]))), need)))
+            pairs = [(a, b) for a, b in pairs if wide[a] and wide[b]]
+            return {pair: m for pair, m in zip(pairs, pool.map(lambda q: _link_wide(wide[q[0]], wide[q[1]]), pairs))
+                    if m is not None}
+
+        added, tried = {}, set()
+        for _ in range(12):
+            home = joined()
+            away = [(min(abs(p - h) for h in home), p) for p, n in size.items()
+                    if p not in home and p not in tried and n >= 2]
+            if not away:
+                break
+            p = min(away)[1]
+            tried.add(p)
+            # Compare with the nearest stretch in time, and with the selected one.
+            for h in dict.fromkeys((min(home, key=lambda q: abs(q - p)), start)):
+                found = compare([(a, b) if a < b else (b, a) for a in views(p) for b in views(h)])
+                if found and max(map(len, found.values())) >= 40:
+                    # Points need two views of the same stretch to get a depth.
+                    own = [(a, b) for q in (p, h) for i, a in enumerate(views(q)) for b in views(q)[i + 1:]]
+                    added |= found | compare([pair for pair in own if pair not in added])
+                    strong[tuple(sorted((p, h)))] = 60
+                    break
+    for a in {v for pair in added for v in pair}:
+        old = seen.get(a, (np.empty((0, 2), np.float32), np.empty((0, 128), np.float32)))
+        wide[a] = len(old[0]), wide[a]
+        seen[a] = np.concatenate([old[0], wide[a][1][0]]), np.concatenate([old[1], wide[a][1][1]])
+    for (a, b), m in added.items():
+        m = m + [wide[a][0], wide[b][0]]
+        links[a, b] = np.concatenate([links[a, b], m]) if (a, b) in links else m
+
+
+def _sharpness(tracks):
+    with ThreadPoolExecutor(_workers()) as pool:
+        return np.array(list(pool.map(lambda k: cv2.Laplacian(tracks.gray(k), cv2.CV_32F).var(), tracks.keys)))
+
+
+def _calm(tracks, sharp, frame):
+    """Which keyframes are clear enough to solve the scene from.
+
+    A quick turn away from the object says nothing about its shape, and its blur
+    invites wrong matches. Those frames are placed afterwards.
+    """
+    keys = np.array(tracks.keys)
+    quick = np.array([max(tracks.speed[max(0, k - 1):k + 2], default=0.) for k in keys]) if tracks.speed else np.zeros(len(keys))
+    usual = np.array([np.median(sharp[np.abs(keys - k) <= 2 * tracks.fps]) for k in keys])
+    calm = (quick < QUICK * np.hypot(*tracks.size)) & (sharp > .2 * usual)
+    calm[np.abs(keys - frame).argmin()] = True
+    return calm
+
+
+def _recognise(tracks, max_views=28, calm=None, sharp=None):
     """Find views of the same place at different times.
 
     Followed points end when the object leaves the picture. Matching what the
@@ -173,46 +409,31 @@ def _recognise(tracks, max_views=28):
     """
     keys = tracks.keys
     held = [0] + [len(np.intersect1d(tracks.ids[a], tracks.ids[b])) for a, b in zip(keys, keys[1:])]
-    starts = [i for i, n in enumerate(held) if n < 20]
+    sharp = _sharpness(tracks) if sharp is None else sharp
+    calm = np.ones(len(keys), bool) if calm is None else calm
+    # A stretch ends where points were lost and where the camera turned quickly.
+    starts = [i for i, n in enumerate(held) if calm[i] and (n < 20 or not calm[i - 1])]
     pick = set()
     for a, b in zip(starts, starts[1:] + [len(keys)]):
+        while not calm[b - 1]:
+            b -= 1
         share = max(6, round(max_views * (b - a) / len(keys)))
-        pick |= set(np.unique(np.linspace(a, b - 1, min(share, b - a)).round().astype(int)).tolist())
+        # The sharpest view of each stretch: a blurred one matches nothing.
+        pick |= {int(part[sharp[part].argmax()]) for part in np.array_split(np.arange(a, b), min(share, b - a))}
     pick = sorted(pick)
-
-    def look(i):
-        points, d = cv2.SIFT_create(1500, contrastThreshold=.02).detectAndCompute(tracks.gray(keys[i]), None)
-        if d is None or len(points) < 20:
-            return None
-        d = np.sqrt(d / np.maximum(d.sum(1, keepdims=True), 1e-9)).astype(np.float32)
-        order = np.argsort([-p.response for p in points])
-        return np.array([p.pt for p in points], np.float32)[order], d[order]
-
-    def ratio(a, b):
-        sim = a @ b.T
-        if sim.shape[1] < 2:
-            return np.empty((0, 2), int)
-        rows, back = np.arange(len(a)), sim.argmax(0)
-        first = sim.argmax(1)
-        hi = sim[rows, first]
-        sim[rows, first] = -1
-        lo = sim.max(1)
-        ok = ((np.maximum(0, 2 - 2 * hi) < .8 ** 2 * np.maximum(1e-9, 2 - 2 * lo)) &
-              (back[first] == rows))
-        return np.stack([np.flatnonzero(ok), first[ok]], 1)
 
     def link(pair):
         (pa, da), (pb, db) = seen[pair[0]], seen[pair[1]]
-        if len(ratio(da[:400], db[:400])) < 10:
+        if len(_pairs(da[:400], db[:400])) < 10:
             return None
-        m = ratio(da, db)
+        m = _pairs(da, db)
         if len(m) < 20:
             return None
-        _, on = cv2.findFundamentalMat(pa[m[:, 0]], pb[m[:, 1]], cv2.USAC_MAGSAC, 1.5, .999, 2000)
+        on = _one_movement(pa[m[:, 0]], pb[m[:, 1]], 2000)
         return m[on.ravel() > 0] if on is not None and on.sum() >= 20 and on.mean() > .35 else None
 
     with ThreadPoolExecutor(_workers()) as pool:
-        seen = {i: found for i, found in zip(pick, pool.map(look, pick)) if found}
+        seen = {i: found for i, found in zip(pick, pool.map(lambda i: _look(tracks.gray(keys[i])), pick)) if found}
         pairs = [(i, j) for x, i in enumerate(pick) for j in pick[x + 1:] if i in seen and j in seen]
         links = {pair: m for pair, m in zip(pairs, pool.map(link, pairs)) if m is not None}
     return seen, links
@@ -228,12 +449,17 @@ def solve_cameras(tracks, frame=0, *, focal=None):
                           params=[focal or 1.1 * max(w, h), w / 2, h / 2, 0.])
     cam.has_prior_focal_length = focal is not None
     lookup = {}
-    seen, links = _recognise(tracks)
+    sharp = _sharpness(tracks)
+    calm = _calm(tracks, sharp, frame)
+    seen, links = _recognise(tracks, calm=calm, sharp=sharp)
+    _bridge(tracks, seen, links, calm, sharp, frame)
     pairs = {}
     for a, fa in enumerate(tracks.keys):
         for step in PAIR_STEPS:
             if a + step >= len(tracks.keys):
                 break
+            if not (calm[a] and calm[a + step]):
+                continue
             _, ia, ib = np.intersect1d(tracks.ids[fa], tracks.ids[tracks.keys[a + step]],
                                        assume_unique=True, return_indices=True)
             if len(ia) >= 20:
@@ -248,7 +474,7 @@ def solve_cameras(tracks, frame=0, *, focal=None):
         if ga != gb:
             group = [ga if g == gb else g for g in group]
     home = group[int(np.abs(np.array(tracks.keys) - frame).argmin())]
-    used = [a for a, g in enumerate(group) if g == home]
+    used = [a for a, g in enumerate(group) if g == home and calm[a]]
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / 'scene.db'
         db = pycolmap.Database.open(path)
@@ -275,8 +501,11 @@ def solve_cameras(tracks, frame=0, *, focal=None):
         pycolmap.geometric_verification(path)
         # The solver starts from a random pair of frames and sometimes a bad start
         # leaves a gap or a jump. Check each result and try again if needed.
-        best = (-1., None)
+        best = (-1., None, None)
+        split = False
         for tried, method in enumerate(('grow', 'grow', 'all at once')):
+            if tried == 1 and split:
+                continue                # several loose pieces: growing again gives the same ones
             out = Path(tmp) / f'out{tried}'
             out.mkdir()
             if method == 'grow':
@@ -300,6 +529,7 @@ def solve_cameras(tracks, frame=0, *, focal=None):
                 continue
             # Only a solution that includes the selected view can place the design.
             chosen = lookup[tracks.keys[min(used, key=lambda a: abs(tracks.keys[a] - frame))]]
+            split = sum(m.num_reg_images() >= 8 for m in models.values()) > 1
             models = [m for m in models.values() if chosen in m.reg_image_ids()]
             if not models:
                 continue
@@ -307,23 +537,142 @@ def solve_cameras(tracks, frame=0, *, focal=None):
             scene = _finish(tracks, model, cam.camera_id, lookup)
             solved = np.isfinite(scene.poses[[tracks.keys[a] for a in used]]).all((1, 2)).mean()
             score = solved - .5 * _jumps(scene.poses)
+            again = abs(score - best[0]) < .03 and not split
             if score > best[0]:
-                best = score, scene
-            if score > .97:
+                best = score, scene, model
+            # The same answer twice means that the rest cannot be reached from here,
+            # such as a wall that was only seen while turning on the spot.
+            if score > .97 or again:
                 break
-    if best[1] is None:
-        raise MappingError('Could not work out the camera movement. Walk around the object '
-                           'instead of only turning on the spot, and keep some background in view.')
-    best[1].steady = best[0] > .97
-    return best[1]
+        if best[1] is None:
+            raise MappingError('Could not work out the camera movement. Walk around the object '
+                               'instead of only turning on the spot, and keep some background in view.')
+        scene = _fill_in(tracks, best[1], best[2], lookup, seen)
+    # Footage of something else while the camera is turned away cannot be placed, and
+    # that is fine. Calm views right beside placed ones are a gap in the path itself.
+    quick = np.array(tracks.speed) > QUICK * np.hypot(*tracks.size)
+    known = np.isfinite(scene.poses).all((1, 2))
+    beside = np.convolve(known, np.ones(3), 'same') > 0
+    gaps = [f for i, f in enumerate(tracks.keys) if calm[i] and beside[f] and not known[f]]
+    scene.steady = bool(not _jumps(scene.poses, quick) and known.mean() > .3 and len(gaps) <= .1 * known[tracks.keys].sum())
+    return scene
 
 
-def _jumps(poses):
-    """True when the solved camera leaps, which a hand-held camera cannot do."""
+def _jumps(poses, quick=None):
+    """True when the solved camera leaps, which a hand-held camera cannot do.
+
+    quick marks frames too blurred to say, whose depth is only a rough guess.
+    """
     ok = np.isfinite(poses).all((1, 2))
+    if quick is not None:
+        ok &= ~quick
     centre = -np.einsum('nji,nj->ni', poses[:, :, :3], poses[:, :, 3])
     step = np.linalg.norm(np.diff(centre, axis=0), axis=1)[ok[1:] & ok[:-1]]
     return len(step) > 10 and step.max() > 4 * np.percentile(step, 90)
+
+
+def _slack(tracks, f):
+    """How far off, in pixels, a followed point may be. Blur makes quick frames less exact."""
+    speed = tracks.speed[f] if tracks.speed and np.isfinite(tracks.speed[f]) else 0.
+    return 2.5 + min(4., .06 * max(0., speed - 10))
+
+
+def _fill_in(tracks, scene, model, lookup, seen):
+    """Place frames that the followed points did not reach, such as the blurred
+    first moments after the object comes back into the picture."""
+    poses, K, dist = scene.poses, scene.K, np.array([scene.k1, 0, 0, 0.])
+    looks, frames = {}, {v: k for k, v in lookup.items()}
+    known_at = {}                       # frame -> 3D points recognised there, and where
+    order = {f: a for a, f in enumerate(tracks.keys)}
+    for iid in model.reg_image_ids():
+        f = frames[iid]
+        own = len(tracks.ids[f])
+        for j, p in enumerate(model.images[iid].points2D):
+            if j >= own and p.has_point3D():
+                looks.setdefault(p.point3D_id, []).append(seen[order[f]][1][j - own])
+                known_at.setdefault(f, []).append((model.points3D[p.point3D_id].xyz, p.xy - .5))
+    known_at = {f: tuple(np.array(v) for v in zip(*both)) for f, both in known_at.items()}
+    scene.spots = {f: X for f, (X, _) in known_at.items()}
+
+    def settle(X, px, slack, least, share, near=None):
+        kw = dict(flags=cv2.SOLVEPNP_EPNP) if near is None else dict(
+            flags=cv2.SOLVEPNP_ITERATIVE, useExtrinsicGuess=True, rvec=cv2.Rodrigues(near[:, :3])[0], tvec=near[:, 3:].copy())
+        ok, r, t, on = cv2.solvePnPRansac(X, px, K, dist, reprojectionError=slack, iterationsCount=500, confidence=.999, **kw)
+        if not ok or on is None or len(on) < max(least, share * len(X)):
+            return None
+        on = on.ravel()
+        r, t = cv2.solvePnPRefineLM(X[on], px[on], K, dist, r, t)
+        return np.hstack([cv2.Rodrigues(r)[0], t]), on
+
+    def recognise(f):
+        found = _look(tracks.gray(f), 1000)
+        m = _pairs(found[1], look) if found else ()
+        if len(m) < 15:
+            return None
+        X, px = spots[m[:, 1]], found[0][m[:, 0]].astype(float)
+        got = settle(X, px, 3., 15, .4)
+        return got and (got[0], X[got[1]], px[got[1]])
+
+    def reach(gap):
+        """Follow points from a placed frame into the gap beside it, one frame at a time."""
+        out, (f, step, count) = {}, gap
+        ids = tracks.ids[f]
+        hit = np.array([i in scene.points for i in ids.tolist()], bool)
+        X, xy = np.array([scene.points[i] for i in ids[hit].tolist()]).reshape(-1, 3), tracks.xy[f][hit]
+        if len(X) < 60 and f in known_at:
+            X = np.concatenate([X, known_at[f][0]])
+            xy = np.concatenate([xy, known_at[f][1]]).astype(np.float32)
+        if len(X) < 15:
+            return out
+        pose, before = poses[f], _even(tracks.gray(f))
+        for _ in range(count):
+            f += step
+            after = _even(tracks.gray(f))
+            to, ok = _follow_whip(before, after, xy, *_flow(before, after, xy, 21, 1.))
+            got = settle(X[ok], to[ok].astype(float), 6., 15, .6, pose) if ok.sum() >= 15 else None
+            if got is not None:
+                pose = got[0]
+                X, xy = X[ok][got[1]], to[ok][got[1]]
+            else:
+                M = _glide(before, after)
+                if M is None:
+                    break
+                # The camera mostly turns here, so move the points along and place it from them.
+                got = settle(X, (xy @ M[:2, :2].T + M[:2, 2]).astype(float), 8., 15, .6, pose)
+                if got is None:
+                    break
+                pose = got[0]
+                xy = cv2.projectPoints(X, cv2.Rodrigues(pose[:, :3])[0], pose[:, 3], K, dist)[0][:, 0].astype(np.float32)
+                inside = ((xy > 4) & (xy < np.array(tracks.size) - 5)).all(1)
+                if inside.sum() < 15:
+                    break
+                X, xy = X[inside], xy[inside]
+            out[f] = pose
+            before = after
+        return out
+
+    known = np.isfinite(poses).all((1, 2))
+    lost = np.flatnonzero(~known)
+    with ThreadPoolExecutor(_workers()) as pool:
+        if len(lost) and len(looks) > 50:
+            spots = np.array([model.points3D[k].xyz for k in looks])
+            look = np.array([np.mean(v, 0) for v in looks.values()])
+            look /= np.linalg.norm(look, axis=1)[:, None]
+            for f, got in zip(lost, list(pool.map(recognise, lost))):
+                if got is not None:
+                    poses[f], known_at[f] = got[0], got[1:]
+        known = np.isfinite(poses).all((1, 2))
+        edges = np.flatnonzero(np.diff(np.r_[1, known.astype(int), 1]))
+        gaps = []
+        for a, b in edges.reshape(-1, 2):
+            gaps += [(b, -1, min(12, b - a))] if b < len(poses) else []
+            gaps += [(a - 1, 1, min(12, b - a))] if a > 0 else []
+        far = np.full(len(poses), len(poses))
+        for (at, _, _), out in zip(gaps, list(pool.map(reach, gaps))):
+            for f, pose in out.items():
+                if not known[f] and abs(f - at) < far[f]:       # from the nearer side
+                    poses[f], far[f] = pose, abs(f - at)
+    return scene
 
 
 def _finish(tracks, best, camera_id, lookup):
@@ -353,7 +702,7 @@ def _finish(tracks, best, camera_id, lookup):
             return None
         X = np.array([points[t] for t in ids[hit].tolist()])
         near = poses[solved[np.abs(solved - f).argmin()]]
-        ok, r, t, inl = cv2.solvePnPRansac(X, xy[hit].astype(float), K, dist, reprojectionError=2.5,
+        ok, r, t, inl = cv2.solvePnPRansac(X, xy[hit].astype(float), K, dist, reprojectionError=_slack(tracks, f),
                                            iterationsCount=200, flags=cv2.SOLVEPNP_ITERATIVE, useExtrinsicGuess=True,
                                            rvec=cv2.Rodrigues(near[:, :3])[0], tvec=near[:, 3:].copy())
         if not ok or inl is None or len(inl) < 12:
@@ -446,6 +795,8 @@ def points_in_view(scene, tracks, frame, box):
         around |= set(np.flatnonzero(to @ to[frame] > np.cos(np.radians(12))).tolist())
     near = {i for f in around for i in tracks.ids[f].tolist()}
     X = np.array([p for i, p in scene.points.items() if i in near]).reshape(-1, 3)
+    more = [scene.spots[f] for f in around if f in scene.spots]
+    X = np.unique(np.concatenate([X, *more]), axis=0) if more else X
     X = X[(X @ R.T + t)[:, 2] > 0]
     px = cv2.projectPoints(X, cv2.Rodrigues(R)[0], t, scene.K, np.array([scene.k1, 0, 0, 0.]))[0][:, 0]
     inside = (px[:, 0] > x0) & (px[:, 0] < x1) & (px[:, 1] > y0) & (px[:, 1] < y1)
@@ -1033,7 +1384,7 @@ class SurfaceLock:
             px = q[:, :2] / np.maximum(q[:, 2:], 1e-9) * [self.scene.K[0, 0], self.scene.K[1, 1]] + self.scene.K[:2, 2]
             seen = ((to @ s.axes[2] / np.linalg.norm(to, axis=1) > .5) & (q[:, 2] > 0) &
                     (px > 0).all(1) & (px < 2 * self.scene.K[:2, 2]).all(1))
-            if seen.sum() >= 5 and locked[a:b][seen].mean() < .15:
+            if seen.sum() >= 5 and locked[a:b][seen].mean() < .06:
                 poses[a:b] = np.nan
         return poses
 
