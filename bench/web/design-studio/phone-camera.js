@@ -852,6 +852,7 @@
   document.addEventListener('visibilitychange',()=>{if(document.hidden){releaseAnalyze();cancel();status('Camera stopped while hidden.');}});
   root.addEventListener('pagehide',()=>{cancel();releaseKeyboard();releaseKeyboard=()=>{};});
   root.addEventListener('pageshow',event=>{if(event.persisted){releaseKeyboard();releaseKeyboard=G.bindKeyboardInset(root,document.documentElement);}});
+  document.addEventListener('touchstart',()=>{},{passive:true}); // iOS shows :active styles only with a touch listener
   root.addEventListener('resize',ui);
   if(G.shouldShowHomeScreenHint(root))$('home-screen-help').hidden=false;
 

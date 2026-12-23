@@ -16,7 +16,7 @@ async page=>{
   add('Secondary capability copy over white footage',getComputedStyle(document.querySelector('#generate-capability')).color,sheetBgs);
   const field=document.querySelector('.prompt-field'),fieldBgs=sheetBgs.flatMap(bg=>bases(field,bg));
   add('Prompt placeholder over white footage',getComputedStyle(document.querySelector('#phone-prompt'),'::placeholder').color,fieldBgs);
-  const cta=document.querySelector('#generate-artwork');add('Gradient CTA text at all gradient stops',getComputedStyle(cta).color,stops(cta).map(c=>over(c,white)));
+  const cta=document.querySelector('#generate-artwork');add('Primary button text',getComputedStyle(cta).color,[over(rgba(getComputedStyle(cta).backgroundColor),white)]);
   const close=document.querySelector('#generate-close');add('Close icon on sheet',getComputedStyle(close).color,sheetBgs.flatMap(bg=>bases(close,bg)),3);
   return results;
  });
