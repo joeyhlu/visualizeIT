@@ -26,18 +26,21 @@ STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
           "/studio.css": ("studio.css", "text/css; charset=utf-8"),
           "/studio.js": ("studio.js", "text/javascript; charset=utf-8"),
           "/design-engine.js": ("design-engine.js", "text/javascript; charset=utf-8")}
-STATIC.update({"/camera": ("phone.html", "text/html; charset=utf-8"),
-               "/phone.html": ("phone.html", "text/html; charset=utf-8"),
-               "/phone.css": ("phone.css", "text/css; charset=utf-8"),
-               **{f"/{name}.js": (f"{name}.js", "text/javascript; charset=utf-8")
-                  for name in ("phone-camera", "phone-segment-worker", "phone-selection", "phone-tracker", "phone-pipeline")}})
 REPO = Path(__file__).resolve().parents[1]
-STATIC.update({
+# Everything the phone camera page loads, apart from /phone-runtime/.
+PHONE_STATIC = {
+    "/camera": ("phone.html", "text/html; charset=utf-8"),
+    "/phone.html": ("phone.html", "text/html; charset=utf-8"),
+    "/phone.css": ("phone.css", "text/css; charset=utf-8"),
     "/phone.webmanifest": ("phone.webmanifest", "application/manifest+json"),
     "/phone-icon.svg": ("phone-icon.svg", "image/svg+xml"),
     "/phone-icon.png": ("phone-icon.png", "image/png"),
-    "/phone-glass-helpers.js": ("phone-glass-helpers.js", "text/javascript; charset=utf-8"),
-})
+    **{path: STATIC[path] for path in ("/studio.css", "/design-engine.js")},
+    **{f"/{name}.js": (f"{name}.js", "text/javascript; charset=utf-8")
+       for name in ("phone-camera", "phone-segment-worker", "phone-selection", "phone-pipeline", "phone-glass-helpers",
+                    "phone-surface", "phone-overlay", "phone-tracker", "phone-track-worker", "phone-track-client")},
+}
+STATIC.update(PHONE_STATIC)
 
 
 class WorkbenchBridge:
@@ -158,13 +161,20 @@ class Handler(BaseHTTPRequestHandler):
     def setup(self):
         super().setup()
         self.connection.settimeout(5)
+        self._extend(10)
+
+    def _extend(self, seconds):
+        """Allow this connection `seconds` more before it is closed."""
+        previous = getattr(self, "deadline", None)
+        if previous is not None:
+            previous.cancel()
         connection = self.connection
         def expire():
             try:
                 connection.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-        self.deadline = threading.Timer(10, expire)
+        self.deadline = threading.Timer(seconds, expire)
         self.deadline.daemon = True
         self.deadline.start()
 
@@ -181,17 +191,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._handle
         raise AttributeError(name)
 
-    def _send(self, body, content_type="application/json; charset=utf-8", status=200):
+    def _send(self, body, content_type="application/json; charset=utf-8", status=200, *, cache="no-store", scripts=""):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Permissions-Policy", "camera=(self), microphone=(), geolocation=()")
-        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; media-src 'self' blob:; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        self.send_header("Content-Security-Policy", f"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'{scripts}; worker-src 'self'; media-src 'self' blob:; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
         self.end_headers()
         self.wfile.write(body)
 
@@ -232,19 +242,36 @@ class Handler(BaseHTTPRequestHandler):
             raise StudioError("invalid_body", "Request body is incomplete.")
         return loads_strict(data)
 
+    def _static(self, path):
+        target = _no_links(self.server.static_root / STATIC[path][0])
+        if not target.is_file() or target.stat().st_size > 1024 * 1024:
+            raise StudioError("not_found", "Studio file is unavailable.", 404)
+        return target.read_bytes()
+
+    def _page(self, data):
+        return data
+
+    def _phone_file(self, path):
+        """One file of the phone camera page."""
+        if path in PHONE_STATIC:
+            data, kind = self._static(path), PHONE_STATIC[path][1]
+            # OpenCV builds its bindings with new Function. Only the worker that runs it may do that.
+            scripts = " 'unsafe-eval'" if path == "/phone-track-worker.js" else ""
+            return self._send(self._page(data) if kind.startswith("text/html") else data, kind, scripts=scripts)
+        data, kind = self.server.phone_runtime.get(path)
+        # Several megabytes over Wi-Fi: allow more than the usual ten seconds, and let the phone keep them.
+        self._extend(180)
+        self.connection.settimeout(180)
+        self._send(data, kind, cache="private, max-age=604800")
+
     def _dispatch(self):
         self._guard()
         path, store = self.path, self.server.store
         if self.command == "GET":
-            if path.startswith('/phone-runtime/'):
-                data, kind = self.server.phone_runtime.get(path)
-                return self._send(data, kind)
+            if path.startswith('/phone-runtime/') or path in PHONE_STATIC:
+                return self._phone_file(path)
             if path in STATIC:
-                name, kind = STATIC[path]
-                target = _no_links(self.server.static_root / name)
-                if not target.is_file() or target.stat().st_size > 1024 * 1024:
-                    raise StudioError("not_found", "Studio file is unavailable.", 404)
-                return self._send(target.read_bytes(), kind)
+                return self._send(self._static(path), STATIC[path][1])
             if path == "/api/studio/status":
                 return self._json({"schema": "visualizeit_studio_status_v1",
                                    "limits": {"max_designs": MAX_DESIGNS, "max_storage_bytes": MAX_STORAGE_BYTES,
@@ -317,6 +344,13 @@ def _validate_host(host):
     raise ValueError("Bind only 127.0.0.1 or an explicit RFC1918 private IPv4 LAN address")
 
 
+def tls_context(cert, key):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(str(cert), str(key))
+    return context
+
+
 def create_server(host="127.0.0.1", port=8891, *, store=None, storage_root=None, static_root=None,
                   token=None, upstream_port=8765, tls_cert=None, tls_key=None):
     _validate_host(host)
@@ -327,11 +361,7 @@ def create_server(host="127.0.0.1", port=8891, *, store=None, storage_root=None,
         raise ValueError("port must be within 0..65535")
     if bool(tls_cert) != bool(tls_key):
         raise ValueError('Provide both --tls-cert and --tls-key for HTTPS')
-    tls = None
-    if tls_cert:
-        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        tls.minimum_version = ssl.TLSVersion.TLSv1_2
-        tls.load_cert_chain(str(tls_cert), str(tls_key))
+    tls = tls_context(tls_cert, tls_key) if tls_cert else None
     bridge = WorkbenchBridge(upstream_port)
     store = store if store is not None else StudioStore(storage_root or REPO / ".cache" / "design-studio")
     server = StudioServer((host, port), Handler)
