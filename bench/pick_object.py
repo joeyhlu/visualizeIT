@@ -18,6 +18,7 @@ import cv2
 import numpy as np
 
 from bench.object_shape import finer, heights, measure_depth
+from bench.outline_shape import look_around, middle_of, turned_shape
 from bench.video_map import (MappingError, Surface, _fit_cylinder, _rays, _standing_axis, _trace, _unit, ROOM,
                              points_in_view, surface_normals, surface_points)
 
@@ -317,10 +318,21 @@ def align(scene, tracks, frame, bgr, click, shape='auto', mask=None):
     click = np.asarray(click, float)
     if mask is None:
         mask = object_mask(bgr, click) if shape == 'cylinder' else _whole_side(scene, tracks, frame, bgr, click)
-    side = whole = _measure(scene, tracks, frame, mask, click)
+    problem = side = None
+    try:
+        side = whole = _measure(scene, tracks, frame, mask, click)
+    except MappingError as e:
+        problem = e
+    if shape != 'planar':
+        surface = _all_around(scene, tracks, frame, mask, side, click)
+        if surface is not None:
+            return surface
+    if problem:
+        raise problem
+    outline = mask
     if side.step and _boxiness(mask) > .05:
         mask, side = _connected(scene, frame, mask, side, click)
-    surface = _shape(scene, tracks, frame, bgr, click, shape, mask, side)
+    surface = _shape(scene, tracks, frame, bgr, click, shape, mask, side, (outline, whole))
     if surface.shape == 'planar':
         surface = _settle(scene, tracks, frame, surface, mask)
     surface = replace(surface, room=_room(scene, frame, mask, whole, surface, click))
@@ -328,7 +340,101 @@ def align(scene, tracks, frame, bgr, click, shape='auto', mask=None):
         tapped = _at_tap(scene, frame, surface, mask, click)
         if tapped is not surface:
             surface = replace(tapped, room=_room(scene, frame, mask, whole, tapped, click))
+        C, d = _rays(scene, frame, [click])
+        hit = C + d[0] * (((surface.origin - C) @ surface.axes[2]) / (d[0] @ surface.axes[2]))
+        surface = replace(surface, tap=tuple(surface.axes[:2] @ (hit - surface.origin)))
     return surface
+
+
+def _all_around(scene, tracks, frame, mask, side, click):
+    """The side of a bottle or cup, measured from its outline in many pictures. None when it is not round."""
+    if _boxiness(mask) < .035:
+        return None
+    pose = scene.poses[frame]
+    y, x = np.nonzero(mask)
+    C, d = _rays(scene, frame, [[x.mean(), y.mean()], [x.min(), y.mean()], [x.max(), y.mean()],
+                                [x.mean(), y.min()], [x.mean(), y.max()], click])
+    if side is not None:
+        far = np.median(np.linalg.norm(side.X - C, axis=1))
+    else:                               # nothing measured on it, so start from what is around it
+        X = np.array(list(scene.points.values())).reshape(-1, 3)
+        q = X @ pose[:, :3].T + pose[:, 3]
+        X, q = X[q[:, 2] > 0], q[q[:, 2] > 0]
+        off = np.linalg.norm(q[:, :2] / q[:, 2:] - (pose[:, :3] @ d[0])[:2] / (pose[2, :3] @ d[0]), axis=1)
+        far = np.median(np.linalg.norm(X[np.argsort(off)[:60]] - C, axis=1))
+    point = C + d[0] * far
+    for again in range(2):              # a wrong first distance shows once the pictures are compared
+        views = look_around(scene, tracks, frame, mask, point, object_mask)
+        middle = middle_of(scene, views)
+        if middle is None:
+            return None
+        moved, point = np.linalg.norm(middle - point) / far, C + d[0] * ((middle - C) @ d[0])
+        if moved < .12:
+            break
+    if np.median([_boxiness(m) for _, m in views]) < .05:
+        return None
+    down, right = _unit(d[4] - d[3]), _unit(d[2] - d[1])
+    depth = np.linalg.norm(middle - C)
+    standing = _standing_axis(scene, middle, down, right, d[0], depth)
+    found = turned_shape(scene, views, down, standing)
+    if found is None or found.turn < 25:
+        return None
+    axis = found.axis * (1 if found.axis @ down > 0 else -1)
+    if axis @ down < .5:                # lying on its side: the width is then across the picture
+        right = _unit(np.cross(axis, -d[0]))
+    heights = found.heights * (axis @ found.axis)
+    # Where the tapped ray meets the shape.
+    t = (middle - C) @ d[5]
+    order = np.argsort(heights)
+    for _ in range(12):
+        P = C + d[5] * t
+        h = (P - found.origin) @ axis
+        m, q = (v - (v @ axis) * axis for v in (d[5], C - found.origin))
+        r = np.interp(h, heights[order], found.radii[order])
+        t = (-(m @ q) - np.sqrt(max(0., (m @ q) ** 2 - (m @ m) * (q @ q - r * r)))) / (m @ m)
+    h = (C + d[5] * t - found.origin) @ axis
+    wall = found.wall(h * (axis @ found.axis))
+    rough = found.roundness(h * (axis @ found.axis))
+    if wall is None or rough > .05:
+        return None
+    low, high = sorted(np.array(wall) * (axis @ found.axis))
+    tall = high - low
+    at = float(np.clip(h, low + .2 * tall, high - .2 * tall))
+    front = _unit(C + d[5] * t - found.origin - h * axis)
+    face = C - found.origin
+    face = _unit(face - (face @ axis) * axis)
+    # Turn toward the tap, but stop short of the rim, where there is nothing to see yet.
+    a = np.arctan2(np.cross(face, front) @ axis, face @ front)
+    a = float(np.clip(a, -.9, .9))
+    n = np.cos(a) * face + np.sin(a) * np.cross(axis, face)
+    u = np.cross(axis, n)
+    if u @ right < 0:
+        u = -u
+    reach = tall
+    grid = np.linspace(-reach, reach, 65)
+    profile = np.interp(at + grid, *found.smooth(low, high, axis @ found.axis)).astype(np.float32)
+    radius = float(np.interp(0, grid, profile))
+    s = Surface('cylinder', found.origin + at * axis, np.stack([u, axis, n]), radius,
+                (2 * radius, float(2 * min(high - at, at - low))), int(found.count.sum()), profile=profile,
+                reach=float(reach))
+    agree = False
+    if side is not None:
+        near = _around(side, click, mask) & (side.trust > .3)
+        agree = near.sum() > 60 and np.median(_distance(s, side.X[near])) < .05 * radius
+        if not agree and found.turn < 50:
+            # From nearly one direction a flat thing can pass for a round one. Measured points can tell.
+            try:
+                mid, normal, _ = _clicked_plane(side.X[near], side.xy[near], C, d[5], click, np.sqrt(mask.sum()), .016 * depth)
+                agree = np.median(np.abs((side.X[near] - mid) @ normal)) > .5 * np.median(_distance(s, side.X[near]))
+            except (MappingError, ValueError, IndexError):
+                agree = True
+            if not agree:
+                return None
+    if not agree and (rough > .028 or abs(at - h) > .35 * radius):
+        return None
+    g = (np.arange(49) - 24) / 49 * ROOM
+    uv = np.stack([a.ravel() for a in np.meshgrid(g, g)], 1) * s.size
+    return replace(s, room=_filled(_on_mask(scene, frame, mask, surface_points(s, uv)).reshape(49, 49)))
 
 
 def _at_tap(scene, frame, surface, mask, click):
@@ -337,16 +443,20 @@ def _at_tap(scene, frame, surface, mask, click):
     Then the outline holds more than the tapped thing, such as both shoes of a pair
     or a whole open laptop, and its middle says nothing about where the design belongs.
     """
-    q = corners(scene, frame, surface)
-    area = cv2.fillConvexPoly(np.zeros(mask.shape, np.uint8), np.rint(q).astype(np.int32), 1) > 0
-    if (area & mask).sum() > .62 * (area | mask).sum():
-        return surface
     C, d = _rays(scene, frame, [click])
     n = surface.axes[2]
     hit = C + d[0] * (((surface.origin - C) @ n) / (d[0] @ n))
     size, at = np.array(surface.size), surface.axes[:2] @ (hit - surface.origin)
     if (np.abs(at) > .6 * size).any():
         raise MappingError(ELSEWHERE)
+    # The tapped spot must be on this side, not on something in front of it.
+    k = np.clip(np.rint(at / size / ROOM * 49 + 24).astype(int), 4, 44)
+    if surface.room[k[1] - 4:k[1] + 5, k[0] - 4:k[0] + 5].mean() < .1 < surface.room.mean():
+        raise MappingError(ELSEWHERE)
+    q = corners(scene, frame, surface)
+    area = cv2.fillConvexPoly(np.zeros(mask.shape, np.uint8), np.rint(q).astype(np.int32), 1) > 0
+    if (area & mask).sum() > .62 * (area | mask).sum():
+        return surface
     out = np.abs(np.arange(49) - 24) / 49 * ROOM > .505
     if surface.room[out[:, None] | out].mean() < .3:        # it ends where the object does: a real side
         return surface
@@ -396,21 +506,21 @@ def _rim(scene, frame, mask, side, s):
     return rim if above.sum() > 20 and behind[above].mean() > .4 else -np.inf
 
 
-def _shape(scene, tracks, frame, bgr, click, shape, mask, side):
+def _shape(scene, tracks, frame, bgr, click, shape, mask, side, whole=None):
     """The surface of one shape, or of the shape that fits best."""
     if shape == 'auto':
         found, problem = {}, None
         for kind in ('planar', 'cylinder'):
             try:
-                found[kind] = _shape(scene, tracks, frame, bgr, click, kind, mask, side)
+                found[kind] = _shape(scene, tracks, frame, bgr, click, kind, mask, side, whole)
             except MappingError as e:
                 problem = problem or e
         # A sliver too thin for any design means the shape was wrong.
         least = .12 * np.sqrt(mask.sum()) / scene.K[0, 0]
         C, d = _rays(scene, frame, [click])
         least *= _near(side, C, d[0], click, mask)
-        whole = {k: s for k, s in found.items() if min(s.size) > least}
-        return _choose(scene, frame, mask, side, click, whole or found, problem, not whole)
+        fit = {k: s for k, s in found.items() if min(s.size) > least}
+        return _choose(scene, frame, mask, side, click, fit or found, problem, not fit)
     if shape == 'cylinder':
         return _round_side(scene, frame, mask, side, click)
     C, d = _rays(scene, frame, [click])
@@ -438,6 +548,11 @@ def _shape(scene, tracks, frame, bgr, click, shape, mask, side):
             problem = e
     else:
         raise problem
+    if whole and side.step:
+        other = _which_side(scene, tracks, frame, whole[0], whole[1], click, (mid, n), slack * depth)
+        if other[1] is not n:           # what was cut off before may belong to this side
+            (mid, n), (mask, side) = other, whole
+            support = int((np.abs((side.X - mid) @ n) < slack * depth).sum())
     if side.step:
         mask = _same_side(mask, side, np.abs((side.X - mid) @ n) > max(2.5 * slack, .02) * depth, click)
 
@@ -490,105 +605,173 @@ def _shape(scene, tracks, frame, bgr, click, shape, mask, side):
                    (float((r - l) * scale), float((b - t) * scale)), support)
 
 
+class _Edges:
+    """Compares the edges in part of the selected picture with other views, for any flat side it could be."""
+
+    def __init__(self, scene, tracks, frame, area, plane):
+        """area: which pixels. plane: a point on the likely side, and its outward direction."""
+        K, pose = scene.K, scene.poses[frame]
+        self.scene, self.f, self.c = scene, np.diag(K)[:2], K[:2, 2]
+        self.R, self.t = pose[:, :3], pose[:, 3]
+        self.views, f, c = [], self.f, self.c
+        if not tracks.pictures:
+            return
+        dist = np.array([scene.k1, 0, 0, 0.])
+        y, x = np.nonzero(cv2.undistort(area.astype(np.uint8), K, dist))
+        step = max(1, int(np.sqrt(len(x) / 2500)))
+        keep = (x % step == 0) & (y % step == 0)
+        self.x, self.y = x, y = x[keep], y[keep]
+        if len(x) < 300:
+            return
+        self.rays = np.c_[(np.c_[x, y] - c) / f, np.ones(len(x))]
+        self.middle = np.array([x.mean(), y.mean()])
+        self.half = np.maximum([np.ptp(x) / 2, np.ptp(y) / 2], 1)
+        # One over the depth of a plane is linear in the picture: middle, right, down.
+        self.linear = np.c_[np.ones(len(x)), (np.c_[x, y] - self.middle) / self.half]
+        own = self.numbers(*plane)
+
+        # Calm views from as many directions as possible, up to 40 degrees away.
+        centre = self.R.T @ (np.append((self.middle - c) / f, 1) / own[0] - self.t)
+        speed, size = np.array(tracks.speed), np.array(tracks.size)
+        towards = lambda P: _unit(-P[:, :3].T @ P[:, 3] - centre)
+        ahead, seen, ways = towards(pose), [], []
+        for i, P in enumerate(scene.poses):
+            if i == frame or not np.isfinite(P).all() or (len(speed) and speed[i] > 2 * np.median(speed) + 1):
+                continue
+            at = P[:, :3] @ centre + P[:, 3]
+            px = at[:2] / at[2] * f + c
+            way = towards(P)
+            if at[2] > 0 and (px > 0).all() and (px < size).all() and way @ ahead > np.cos(np.radians(40)):
+                seen.append(i)
+                ways.append(way)
+        if len(seen) < 4:
+            return
+        ways = np.array(ways)
+        like, views = ways @ ahead, []
+        while len(views) < min(9, len(seen)):
+            views.append(int(np.argmin(like)))
+            like = np.maximum(like, ways @ ways[views[-1]])
+            like[views] = np.inf
+        self.views = [seen[i] for i in views]
+        self.pictures = [cv2.undistort(tracks.gray(i), K, dist).astype(np.float32) for i in [frame, *self.views]]
+
+    def numbers(self, point, normal):
+        """A plane as one over its depth: in the middle, and its change to the right and down."""
+        n = self.R @ normal
+        a = n / (n @ (self.R @ point + self.t))
+        return np.array([a @ np.append((self.middle - self.c) / self.f, 1), *(a[:2] * self.half / self.f)])
+
+    def soften(self, soft):
+        """Use edges of this softness from now on."""
+        def edges(gray):
+            gray = cv2.GaussianBlur(gray, (0, 0), soft)
+            return np.minimum(cv2.magnitude(cv2.Sobel(gray, cv2.CV_32F, 1, 0), cv2.Sobel(gray, cv2.CV_32F, 0, 1)) / 8,
+                              12 / soft)
+        first, *self.others = map(edges, self.pictures)
+        self.mine = first[self.y, self.x]
+
+    def agree(self, plane):
+        """How well the edges match when the area is this plane, up to 1."""
+        nearness = self.linear @ plane
+        if nearness.min() < .25 * plane[0]:
+            return -1.
+        X = (self.rays / nearness[:, None] - self.t) @ self.R
+        scores = []
+        for i, picture in zip(self.views, self.others):
+            q = X @ self.scene.poses[i][:, :3].T + self.scene.poses[i][:, 3]
+            scores.append(0.)
+            if q[:, 2].min() <= 0:
+                continue
+            px = (q[:, :2] / q[:, 2:] * self.f + self.c).astype(np.float32)
+            theirs = cv2.remap(picture, px[None, :, 0], px[None, :, 1], cv2.INTER_LINEAR, borderValue=-1)[0]
+            on = theirs >= 0
+            if on.mean() > .6:
+                one, two = self.mine[on] - self.mine[on].mean(), theirs[on] - theirs[on].mean()
+                scores[-1] = float(one @ two / np.sqrt((one @ one) * (two @ two) + 1e-9))
+        return float(np.mean(np.sort(scores)[len(scores) // 3:]))     # some views may be blocked
+
+
+def _which_side(scene, tracks, frame, mask, side, click, plane, tol):
+    """The flat side whose edges line up in other views, of all that could pass through the tap.
+
+    On dark glass the points belong to a reflection, or to the keyboard below. The rim
+    around it still moves the way the real side does.
+    """
+    mid, n = plane
+    C, d = _rays(scene, frame, [click])
+    d = d[0]
+    reach = np.sqrt(mask.sum())
+    yy, xx = np.ogrid[:mask.shape[0], :mask.shape[1]]
+    wide = int(.06 * reach) | 1
+    area = ((xx - click[0]) ** 2 + (yy - click[1]) ** 2 < (.5 * reach) ** 2) & (
+        cv2.dilate(mask.astype(np.uint8), np.ones((wide, wide), np.uint8)) > 0)
+    far = lambda mid, n: ((mid - C) @ n) / (d @ n)
+    edges = _Edges(scene, tracks, frame, area, (C + d * far(mid, n), n))
+    if not edges.views:
+        return plane
+    # Look for flat sides one after another, each among the points the others left over.
+    X = np.concatenate([side.X[_some(side, 1500)], side.marks[0]])
+    rng, found = np.random.default_rng(0), []
+    for _ in range(6):
+        if len(X) < 12:
+            break
+        tri = X[rng.integers(0, len(X), (500, 3))]
+        m = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        size = np.linalg.norm(m, axis=1)
+        m, a = m[size > 1e-12] / size[size > 1e-12, None], tri[size > 1e-12, 0]
+        off = np.abs(m @ X.T - (m * a).sum(1)[:, None]) < tol
+        on = off[off.sum(1).argmax()]
+        if on.sum() < 12:
+            break
+        middle = X[on].mean(0)
+        normal = np.linalg.svd(X[on] - middle, full_matrices=False)[2][2]
+        normal *= -1 if normal @ d > 0 else 1
+        X = X[~on]
+        if normal @ d < -.15 and .5 < far(middle, normal) / far(mid, n) < 1.33:
+            found.append((middle, normal))
+    edges.soften(4)
+    own = edges.agree(edges.numbers(mid, n))
+    scores = [edges.agree(edges.numbers(*p)) for p in found]
+    if scores and max(scores) > max(own + .12, .5):
+        return found[int(np.argmax(scores))]
+    return plane
+
+
 def _settle(scene, tracks, frame, surface, mask):
     """Shift and tilt a flat side until its edges line up in other views.
 
     Reflections in glass and polish give 3D points behind the real surface. The
     border of a screen or a cover does not lie, so it has the last word.
     """
-    if not tracks.pictures:
-        return surface
-    K, pose = scene.K, scene.poses[frame]
-    f, c = np.diag(K)[:2], K[:2, 2]
-    R, t = pose[:, :3], pose[:, 3]
-    dist = np.array([scene.k1, 0, 0, 0.])
     # The clicked side in the picture, slightly widened to include its border.
     q = corners(scene, frame, surface)
     area = cv2.fillConvexPoly(np.zeros(mask.shape, np.uint8), np.rint(q.mean(0) + 1.1 * (q - q.mean(0))).astype(int), 1)
     area &= mask.astype(np.uint8)
     wide = int(.05 * np.sqrt(area.sum())) | 1
-    y, x = np.nonzero(cv2.undistort(cv2.dilate(area, np.ones((wide, wide), np.uint8)), K, dist))
-    step = max(1, int(np.sqrt(len(x) / 2500)))
-    keep = (x % step == 0) & (y % step == 0)
-    x, y = x[keep], y[keep]
-    if len(x) < 300:
+    edges = _Edges(scene, tracks, frame, cv2.dilate(area, np.ones((wide, wide), np.uint8)),
+                   (surface.middle, surface.axes[2]))
+    if not edges.views:
         return surface
-    rays = np.c_[(np.c_[x, y] - c) / f, np.ones(len(x))]
-    middle, half = np.array([x.mean(), y.mean()]), np.maximum([np.ptp(x) / 2, np.ptp(y) / 2], 1)
-    # One over the depth of a plane is linear in the picture: middle, right, down.
-    linear = np.c_[np.ones(len(x)), (np.c_[x, y] - middle) / half]
-    n = R @ surface.axes[2]
-    a = n / (n @ (R @ surface.middle + t))
-    own = np.array([a @ np.append((middle - c) / f, 1), *(a[:2] * half / f)])
-
-    # Calm views from as many directions as possible, up to 40 degrees away.
-    centre = R.T @ (np.append((middle - c) / f, 1) / own[0] - t)
-    speed, size = np.array(tracks.speed), np.array(tracks.size)
-    towards = lambda P: _unit(-P[:, :3].T @ P[:, 3] - centre)
-    ahead, seen, ways = towards(pose), [], []
-    for i, P in enumerate(scene.poses):
-        if i == frame or not np.isfinite(P).all() or (len(speed) and speed[i] > 2 * np.median(speed) + 1):
-            continue
-        at = P[:, :3] @ centre + P[:, 3]
-        px = at[:2] / at[2] * f + c
-        way = towards(P)
-        if at[2] > 0 and (px > 0).all() and (px < size).all() and way @ ahead > np.cos(np.radians(40)):
-            seen.append(i)
-            ways.append(way)
-    if len(seen) < 4:
-        return surface
-    ways = np.array(ways)
-    like, views = ways @ ahead, []
-    while len(views) < min(9, len(seen)):
-        views.append(int(np.argmin(like)))
-        like = np.maximum(like, ways @ ways[views[-1]])
-        like[views] = np.inf
-    views = [seen[i] for i in views]
-    pictures = [cv2.undistort(tracks.gray(i), K, dist).astype(np.float32) for i in [frame, *views]]
-
-    def edges(gray, soft):
-        gray = cv2.GaussianBlur(gray, (0, 0), soft)
-        return np.minimum(cv2.magnitude(cv2.Sobel(gray, cv2.CV_32F, 1, 0), cv2.Sobel(gray, cv2.CV_32F, 0, 1)) / 8, 12 / soft)
-
-    def agree(plane, mine, others):
-        nearness = linear @ plane
-        if nearness.min() < .25 * plane[0]:
-            return -1.
-        X = (rays / nearness[:, None] - t) @ R
-        scores = []
-        for i, picture in zip(views, others):
-            q = X @ scene.poses[i][:, :3].T + scene.poses[i][:, 3]
-            scores.append(0.)
-            if q[:, 2].min() <= 0:
-                continue
-            px = (q[:, :2] / q[:, 2:] * f + c).astype(np.float32)
-            theirs = cv2.remap(picture, px[None, :, 0], px[None, :, 1], cv2.INTER_LINEAR, borderValue=-1)[0]
-            on = theirs >= 0
-            if on.mean() > .6:
-                one, two = mine[on] - mine[on].mean(), theirs[on] - theirs[on].mean()
-                scores[-1] = float(one @ two / np.sqrt((one @ one) * (two @ two) + 1e-9))
-        return float(np.mean(np.sort(scores)[len(scores) // 3:]))     # some views may be blocked
-
-    plane = own
+    plane = own = edges.numbers(surface.middle, surface.axes[2])
     for soft, start in ((5, .03), (2.5, .012), (1.4, .004)):
-        first, *others = [edges(p, soft) for p in pictures]
-        mine = first[y, x]
-        best, step = agree(plane, mine, others), start
+        edges.soften(soft)
+        best, step = edges.agree(plane), start
         while step > start / 6:
             better = False
             for way in ((1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 0), (1, -1, 0), (1, 0, 1), (1, 0, -1)):
                 for sign in (step, -step):
                     other = plane + sign * own[0] * np.array(way, float)
-                    score = agree(other, mine, others)
+                    score = edges.agree(other)
                     if score > best + 1e-5:
                         plane, best, better = other, score, True
             if not better:
                 step /= 2
-    if best < .6 or best < agree(own, mine, others) + .01:
+    if best < .6 or best < edges.agree(own) + .01:
         return surface
-    a = np.append(plane[1:] * f / half, 0)
-    a[2] = plane[0] - a[:2] @ ((middle - c) / f)
-    normal = _unit(R.T @ a) * np.sign(a @ n)
+    R, t = edges.R, edges.t
+    a = np.append(plane[1:] * edges.f / edges.half, 0)
+    a[2] = plane[0] - a[:2] @ ((edges.middle - edges.c) / edges.f)
+    normal = _unit(R.T @ a) * np.sign(a @ R @ surface.axes[2])
     if normal @ surface.axes[2] < np.cos(np.radians(10)):       # a slip onto something else, not a correction
         return surface
     # Keep the side where it is in the selected picture.
@@ -827,7 +1010,8 @@ def _whole_side(scene, tracks, frame, bgr, click):
 def _distance(s, X):
     q = X - s.origin
     if s.shape == 'cylinder':
-        return np.abs(np.linalg.norm(q - np.outer(q @ s.axes[1], s.axes[1]), axis=1) - s.radius)
+        along = q @ s.axes[1]
+        return np.abs(np.linalg.norm(q - np.outer(along, s.axes[1]), axis=1) - s.width(along)[0])
     high = q @ s.axes[2]
     return np.abs(high if s.shape == 'planar' else high - s.height(q @ s.axes[0], q @ s.axes[1]))
 

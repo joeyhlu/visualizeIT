@@ -753,6 +753,7 @@ class Surface:
     For a cylinder, origin lies on the axis, v follows the axis and n points to
     the middle of the selected side. A free surface is a plane with a relief: a
     square grid of heights along n that covers -reach to reach in u and v.
+    Cups taper and bottles bulge, so a cylinder can have a profile of radii.
     """
     shape: str
     origin: np.ndarray
@@ -763,6 +764,8 @@ class Surface:
     relief: np.ndarray | None = None
     reach: float = 0.
     room: np.ndarray | None = None      # square True/False grid over ROOM x size: where the object really is
+    tap: tuple | None = None            # where the object was tapped, in u and v
+    profile: np.ndarray | None = None   # radius of a round side at even steps of v from -reach to reach; None is straight
 
     @property
     def middle(self):
@@ -777,6 +780,16 @@ class Surface:
             x, y = (np.pad(a, (0, pad)).reshape(-1, 256) for a in (x, y))
             return self._read(x, y).ravel()[:x.size - pad]
         return self._read(x, y)
+
+    def width(self, v):
+        """Radius of a cylinder at v, and how fast it changes there."""
+        if self.profile is None:
+            return np.full(np.shape(v), self.radius, np.float32), np.zeros(np.shape(v), np.float32)
+        x = np.clip((np.asarray(v, np.float32) / self.reach + 1) / 2 * (len(self.profile) - 1), 0, len(self.profile) - 1.001)
+        k = x.astype(int)
+        step = self.profile[k + 1] - self.profile[k]
+        return ((self.profile[k] + (x - k) * step).astype(np.float32),
+                (step * (len(self.profile) - 1) / (2 * self.reach)).astype(np.float32))
 
     def _read(self, x, y):
         return cv2.remap(self.relief, x, y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
@@ -1030,8 +1043,20 @@ def fit_room(surface, w, h, rot):
         at = np.clip(at, 0, n - 1)
         return (ok & surface.room[at[..., 1], at[..., 0]]).mean(1)
 
+    def towards_tap(shift, share):
+        """A side much longer than the design has room for it where it was tapped."""
+        if surface.tap is None:
+            return shift, share
+        off = (surface.tap - shift) @ rot
+        reach = .3 * share * np.array([w, h])   # as long as the tap is well inside the design, the middle is best
+        move = rot @ (off - np.clip(off, -reach, reach))
+        for k in (1., .8, .6, .4, .2):
+            if inside((shift + k * move)[None] / size, share)[0] > .985:
+                return shift + k * move, share
+        return shift, share
+
     if inside(np.zeros((1, 2)), 1.)[0] > .985:
-        return stay
+        return towards_tap(*stay)
     best = None
     for share in np.arange(1., .29, -.04):
         far = np.linalg.norm(moves, axis=1)
@@ -1041,7 +1066,7 @@ def fit_room(surface, w, h, rot):
             score = share - .8 * far[k]     # rather a little smaller than far from the tap
             if best is None or score > best[0]:
                 best = score, moves[k] * size, float(share)
-    return best[1:] if best else stay
+    return towards_tap(*(best[1:] if best else stay))
 
 
 def surface_points(surface, uv):
@@ -1053,7 +1078,8 @@ def surface_points(surface, uv):
     if surface.shape == 'free':
         return surface.origin + uv[:, :1] * u + uv[:, 1:] * v + surface.height(uv[:, 0], uv[:, 1])[:, None] * n
     a = uv[:, :1] / surface.radius
-    return surface.origin + surface.radius * (np.sin(a) * u + np.cos(a) * n) + uv[:, 1:] * v
+    return (surface.origin + surface.width(uv[:, 1:])[0] * (np.sin(a) * u + np.cos(a) * n)
+            + uv[:, 1:] * v)
 
 
 def surface_normals(surface, uv):
@@ -1067,7 +1093,8 @@ def surface_normals(surface, uv):
         out = n - du[:, None] * u - dv[:, None] * v
         return out / np.linalg.norm(out, axis=1)[:, None]
     a = uv[:, :1] / surface.radius
-    return np.sin(a) * u + np.cos(a) * n
+    slope = surface.width(uv[:, 1:])[1]
+    return (np.sin(a) * u + np.cos(a) * n - slope * v) / np.sqrt(1 + slope ** 2)
 
 
 def _trace(s, c, rx, ry, rz):
@@ -1077,11 +1104,19 @@ def _trace(s, c, rx, ry, rz):
     """
     c0, c1, c2 = map(float, c)
     if s.shape == 'cylinder':
-        A = rx * rx + rz * rz
-        B = rx * c0 + rz * c2
-        D = B * B - A * (c0 * c0 + c2 * c2 - s.radius ** 2)
-        root = np.sqrt(np.maximum(D, 0))
-        m = (-B - root) / A
+        across, ahead, away = rx * rx + rz * rz, rx * c0 + rz * c2, c0 * c0 + c2 * c2
+        y = np.zeros_like(rx)
+        for _ in range(1 if s.profile is None else 5):      # each turn replaces the wall by the cone that touches it
+            r, k = s.width(y)
+            r = r + k * (c1 - y)                            # the cone's radius at the camera's height
+            A = np.maximum(across - k * k * ry * ry, np.float32(1e-9))
+            B = ahead - k * ry * r
+            D = B * B - A * (away - r * r)
+            root = np.sqrt(np.maximum(D, 0))
+            m = (-B - root) / A
+            y = c1 + m * ry
+            if s.profile is not None:
+                y = np.clip(y, -s.reach, s.reach)
         # Fade the last few pixels at the rim to avoid a hard flickering edge.
         return (np.arctan2(c0 + m * rx, c2 + m * rz) * np.float32(s.radius), c1 + m * ry, (D > 0) & (m > 0),
                 np.clip(root / (np.sqrt(A) * s.radius) / .12, 0, 1))
