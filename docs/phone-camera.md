@@ -146,7 +146,7 @@ that followed print only. Every score is a first try on clips not used before.
 Judged by eye in strips, the design held properly on 35 of those 48 and 26 of
 those 32. The first row was measured before the changes for other lenses and
 exposure, and the 41 iPhone clips used while building scored the same after them
-(77%, then 78%). With pictures at 10 a second and a map three times slower, 19
+(77%, then 80%). With pictures at 10 a second and a map three times slower, 19
 iPhone clips scored 68% against 43% before. The uCO3D files do not say which
 phone filmed them.
 
