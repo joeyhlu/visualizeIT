@@ -501,7 +501,7 @@ def solve_cameras(tracks, frame=0, *, focal=None):
         pycolmap.geometric_verification(path)
         # The solver starts from a random pair of frames and sometimes a bad start
         # leaves a gap or a jump. Check each result and try again if needed.
-        best = (-1., None, None)
+        best = (-1., None, None, None)
         split = False
         for tried, method in enumerate(('grow', 'grow', 'all at once')):
             if tried == 1 and split:
@@ -534,12 +534,13 @@ def solve_cameras(tracks, frame=0, *, focal=None):
             if not models:
                 continue
             model = max(models, key=lambda m: m.num_reg_images())
-            scene = _finish(tracks, model, cam.camera_id, lookup)
+            joined = _attached(model, chosen)
+            scene = _finish(tracks, model, cam.camera_id, lookup, joined)
             solved = np.isfinite(scene.poses[[tracks.keys[a] for a in used]]).all((1, 2)).mean()
             score = solved - .5 * _jumps(scene.poses)
             again = abs(score - best[0]) < .03 and not split
             if score > best[0]:
-                best = score, scene, model
+                best = score, scene, model, joined
             # The same answer twice means that the rest cannot be reached from here,
             # such as a wall that was only seen while turning on the spot.
             if score > .97 or again:
@@ -547,7 +548,7 @@ def solve_cameras(tracks, frame=0, *, focal=None):
         if best[1] is None:
             raise MappingError('Could not work out the camera movement. Walk around the object '
                                'instead of only turning on the spot, and keep some background in view.')
-        scene = _fill_in(tracks, best[1], best[2], lookup, seen)
+        scene = _fill_in(tracks, *best[1:], lookup, seen)
     # Footage of something else while the camera is turned away cannot be placed, and
     # that is fine. Calm views right beside placed ones are a gap in the path itself.
     quick = np.array(tracks.speed) > QUICK * np.hypot(*tracks.size)
@@ -577,14 +578,14 @@ def _slack(tracks, f):
     return 2.5 + min(4., .06 * max(0., speed - 10))
 
 
-def _fill_in(tracks, scene, model, lookup, seen):
+def _fill_in(tracks, scene, model, joined, lookup, seen):
     """Place frames that the followed points did not reach, such as the blurred
     first moments after the object comes back into the picture."""
     poses, K, dist = scene.poses, scene.K, np.array([scene.k1, 0, 0, 0.])
     looks, frames = {}, {v: k for k, v in lookup.items()}
     known_at = {}                       # frame -> 3D points recognised there, and where
     order = {f: a for a, f in enumerate(tracks.keys)}
-    for iid in model.reg_image_ids():
+    for iid in joined:
         f = frames[iid]
         own = len(tracks.ids[f])
         for j, p in enumerate(model.images[iid].points2D):
@@ -675,12 +676,28 @@ def _fill_in(tracks, scene, model, lookup, seen):
     return scene
 
 
-def _finish(tracks, best, camera_id, lookup):
+def _attached(model, chosen):
+    """The views that share 3D points with the chosen one, directly or through others.
+
+    The solver can also return an island: views of something else, seen while the
+    camera was turned away, whose place next to the object is arbitrary.
+    """
+    sees = {i: {p.point3D_id for p in model.images[i].points2D if p.has_point3D()} for i in model.reg_image_ids()}
+    joined, edge = {chosen}, [chosen]
+    while edge:
+        own = sees[edge.pop()]
+        near = [i for i, other in sees.items() if i not in joined and len(own & other) >= 15]
+        joined.update(near)
+        edge += near
+    return joined
+
+
+def _finish(tracks, best, camera_id, lookup, joined):
     """Read the solved keyframes, then place every frame in between."""
     cam = best.cameras[camera_id]
     inv = {v: k for k, v in lookup.items()}
     points, poses = {}, np.full((len(tracks.ids), 3, 4), np.nan)
-    for iid in best.reg_image_ids():
+    for iid in joined:
         image, f = best.images[iid], inv[iid]
         poses[f] = image.cam_from_world().matrix()
         for j, p in enumerate(image.points2D):
@@ -1410,6 +1427,188 @@ class SurfaceLock:
         return out, has
 
 
+class BlurMatch:
+    """Places the design in frames that are too blurred to follow points in.
+
+    The nearest calm view of the object is turned and smeared the way the camera
+    was turning, then slid over the blurred frame until the two agree. In so quick
+    a turn the camera hardly travels, so only its rotation is corrected.
+    """
+    SMALL = .5
+    LONGEST = 10                        # blurred frames in a row, counted from a calm one
+    ROLLS = (-5, -2.5, 0, 2.5, 5)       # degrees
+    OPEN = (.25, .5, .8)                # how much of a frame's time the shutter may be open
+
+    def __init__(self, tracks, scene, surface):
+        self.tracks, self.scene, self.surface = tracks, scene, surface
+        self.size = np.array(tracks.size)
+        self.dist = np.array([scene.k1, 0, 0, 0.])
+        w, h = surface.size
+        side = min(.6 * w, .8 * surface.radius) if surface.shape == 'cylinder' else .6 * w
+        u, v = np.meshgrid(np.linspace(-side, side, 7), np.linspace(-.6 * h, .6 * h, 7))
+        self.grid = surface_points(surface, np.stack([u.ravel(), v.ravel()], 1))
+        self.open = []                  # shutter times that fitted best so far
+
+    def solve(self, poses):
+        """Returns the poses with the blurred frames filled in and corrected."""
+        known = np.isfinite(poses).all((1, 2))
+        quick = ~(np.array(self.tracks.speed) <= QUICK * np.hypot(*self.size))
+        calm = known & ~quick
+        runs = []
+        for a, b in np.flatnonzero(np.diff(np.r_[0, (~calm).astype(int), 0])).reshape(-1, 2):
+            runs += [(a - 1, 1, min(b - a, self.LONGEST))] if a > 0 else []
+            runs += [(b, -1, min(b - a, self.LONGEST))] if b < len(poses) else []
+        runs = [r for r in runs if self._in_view(poses[r[0]])]
+        out, best = poses.copy(), np.zeros(len(poses))
+        with ThreadPoolExecutor(_workers()) as pool:
+            for found in pool.map(lambda r: self._run(poses, known, *r), runs):
+                for i, (like, pose) in found.items():
+                    if like > best[i]:
+                        out[i], best[i] = pose, like
+        return out
+
+    def _run(self, poses, known, start, step, count):
+        """Go from a calm frame into the blurred ones beside it."""
+        found = {}
+        before = start - step
+        view = poses[start], self._gray(start)
+        last = poses[start]
+        turn = last[:, :3] @ poses[before][:, :3].T if 0 <= before < len(poses) and known[before] else np.eye(3)
+        for i in range(start + step, start + step * (count + 1), step):
+            picture = self._gray(i)
+            guesses = ([(poses[i], 60)] if known[i] else []) + [(turn @ last, 150)]
+            best = None
+            for guess, reach in guesses:
+                got = self._place(picture, view, guess, last, reach)
+                if got and known[i] and np.linalg.norm(self._middle(got[1]) - self._middle(poses[i])) > 120:
+                    continue            # something else that looks alike
+                if got and (best is None or got[0] > best[0]):
+                    best = got
+                if best and best[0] > .85:
+                    break
+            if best and best[0] > .75:
+                found[i] = best
+                pose = best[1]
+            elif known[i]:
+                pose = poses[i]
+            else:
+                break
+            turn, last = pose[:, :3] @ last[:, :3].T, pose
+        return found
+
+    def _place(self, picture, view, guess, last, reach):
+        """First find the object nearby, then settle how far the camera is tilted."""
+        times = self.OPEN if len(self.open) < 8 else (float(np.median(self.open)),)
+        near = self._slide(picture, view, guess, guess[:, :3] @ last[:, :3].T, reach, (0,), times)
+        if near is None:
+            return None
+        like, pose, opened = near
+        self.open.append(opened)
+        fine = self._slide(picture, view, pose, pose[:, :3] @ last[:, :3].T, 14, self.ROLLS, (opened,))
+        return fine[:2] if fine and fine[0] >= like - .01 else near[:2]
+
+    def _slide(self, picture, view, guess, turn, reach, rolls, times):
+        """The best agreement (0 to 1), the pose that gives it, and the shutter time."""
+        seen, sharp = view
+        S, limit = self.SMALL, np.array(picture.shape[::-1])
+        K = np.diag([S, S, 1]) @ self.scene.K
+        back = np.linalg.inv(K)
+        spin = cv2.Rodrigues(turn)[0]
+        there = self._project(seen) * S
+        pad = int(reach * S) + 4
+        best = None
+        for roll in rolls:
+            pose = self._rolled(guess, roll) if roll else guess
+            here = self._project(pose) * S
+            if not np.isfinite(here).all() or np.abs(here).max() > 4000:
+                continue
+            M, _ = cv2.findHomography(there, here)
+            lo = np.maximum(here.min(0) - 6, -limit).astype(int)
+            w, h = np.minimum(here.max(0) + 6, 2 * limit).astype(int) - lo
+            if M is None or min(w, h) < 24 or max(w, h) > 900:
+                continue
+            # The part of the frame to search, padded where the object sticks out of it.
+            x0, y0 = lo - pad
+            a, b = np.maximum([x0, y0], 0), np.minimum([x0 + w + 2 * pad, y0 + h + 2 * pad], limit)
+            if (b - a).min() < 20:
+                continue
+            area, inside = np.zeros((2, h + 2 * pad, w + 2 * pad), np.float32)
+            at = slice(a[1] - y0, b[1] - y0), slice(a[0] - x0, b[0] - x0)
+            area[at], inside[at] = picture[a[1]:b[1], a[0]:b[0]], 1
+            middle = np.append(here.mean(0), 1)
+            moved = K @ turn @ back @ middle
+            far = np.linalg.norm(moved[:2] / moved[2] - middle[:2])
+            for opened in times:
+                steps = int(np.clip(far * opened / 2, 1, 16))
+                look, count = np.zeros((2, h, w), np.float32)
+                for k in np.linspace(-.5, .5, steps) if steps > 1 else [0.]:
+                    to = np.array([[1, 0, -lo[0]], [0, 1, -lo[1]], [0, 0, 1.]]) @ K @ \
+                        cv2.Rodrigues(spin * k * opened)[0] @ back @ M
+                    look += cv2.warpPerspective(sharp, to, (int(w), int(h)))
+                    count += cv2.warpPerspective(np.ones_like(sharp), to, (int(w), int(h)))
+                got = self._agree(area, inside, look / steps, (count > .99 * steps).astype(np.float32))
+                if got and (best is None or got[0] > best[0]):
+                    best = got[0], pose, opened, (got[1] - pad) / S
+        if best is None:
+            return None
+        like, pose, opened, shift = best
+        return like, self._turned(pose, shift), opened
+
+    @staticmethod
+    def _agree(area, inside, look, mask):
+        """Correlation of two pictures that may each be partly unknown: its peak, and where."""
+        if mask.sum() < 400:
+            return None
+        look = look - (look * mask).sum() / mask.sum()
+        slide = lambda a, b: cv2.matchTemplate(a, b, cv2.TM_CCORR)      # noqa: E731
+        n = np.maximum(slide(inside, mask), 1)
+        a, b = slide(area, mask), slide(inside, look * mask)
+        both = slide(area, look * mask) - a * b / n
+        like = both / np.sqrt(np.maximum(slide(area * area, mask) - a * a / n, 1) *
+                              np.maximum(slide(inside, look * look * mask) - b * b / n, 1))
+        like[n < .35 * mask.sum()] = -1
+        y, x = np.unravel_index(like.argmax(), like.shape)
+        if not (0 < x < like.shape[1] - 1 and 0 < y < like.shape[0] - 1):
+            return None
+
+        def finer(l, c, r):
+            bend = l - 2 * c + r
+            return float(np.clip(.5 * (l - r) / bend, -.5, .5)) if bend < -1e-9 else 0.
+
+        top = like[y, x]
+        return float(top), np.array([x + finer(like[y, x - 1], top, like[y, x + 1]),
+                                     y + finer(like[y - 1, x], top, like[y + 1, x])])
+
+    def _gray(self, i):
+        return cv2.resize(self.tracks.gray(i), None, fx=self.SMALL, fy=self.SMALL, interpolation=cv2.INTER_AREA)
+
+    def _project(self, pose):
+        return cv2.projectPoints(self.grid, cv2.Rodrigues(pose[:, :3])[0], pose[:, 3], self.scene.K, self.dist)[0][:, 0]
+
+    def _middle(self, pose):
+        return self._project(pose).mean(0)
+
+    def _in_view(self, pose):
+        to = -pose[:, :3].T @ pose[:, 3] - self.surface.middle
+        middle = self._middle(pose)
+        return bool(to @ self.surface.axes[2] > .3 * np.linalg.norm(to) and (middle > 0).all() and (middle < self.size).all())
+
+    def _ray(self, px):
+        ray = np.append((px - self.scene.K[:2, 2]) / np.diag(self.scene.K)[:2], 1)
+        return ray / np.linalg.norm(ray)
+
+    def _rolled(self, pose, degrees):
+        return cv2.Rodrigues(self._ray(self._middle(pose)) * np.radians(degrees))[0] @ pose
+
+    def _turned(self, pose, shift):
+        """Turn the camera so that the object moves by this many pixels."""
+        middle = self._middle(pose)
+        a, b = self._ray(middle), self._ray(middle + shift)
+        axis = np.cross(a, b)
+        size = np.linalg.norm(axis)
+        return cv2.Rodrigues(axis / size * np.arcsin(size))[0] @ pose if size > 1e-9 else pose
+
+
 def _chain(outer, inner):
     """The 2x3 matrix that applies inner first, then outer."""
     return np.c_[outer[:, :2] @ inner[:, :2], outer[:, :2] @ inner[:, 2] + outer[:, 2]]
@@ -1494,7 +1693,7 @@ def map_video(source, design_rgba, box, output, *, click=None, snap=False, shape
         surface = fit_surface(scene, tracks, frame, box * np.tile(tracks.size, 2), shape)
     lock = SurfaceLock(scene, surface, frame)
     held, locked = lock.solve(tracks.gray, scene.poses)
-    poses = lock.trusted(scene.poses, locked)
+    poses = BlurMatch(tracks, scene, surface).solve(lock.trusted(scene.poses, locked))
     lap('surface_s')
     say('drawing the design')
     def shrink(bgr):
