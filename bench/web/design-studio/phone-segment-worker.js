@@ -1,7 +1,9 @@
-/* Outlines the tapped object on this device. No camera frame leaves this worker. */
+/* Outlines the tapped object on this device. No camera frame leaves it.
+ * Runs in a worker, or in the page where workers have no WebGL (iPhones before iOS 17). */
 'use strict';
+function phoneSegmenter(port,canvas){
 let segmenter=null,activeEpoch=null;
-self.onmessage=async({data})=>{
+port.onmessage=async({data})=>{
   const {id,type,epoch}=data;
   try{
     if(type==='initialize'){
@@ -11,8 +13,8 @@ self.onmessage=async({data})=>{
       const model=new Uint8Array(await response.arrayBuffer());
       const runtime=await import(new URL('phone-runtime/vision_bundle.mjs',self.location.href).href);
       const files=await runtime.FilesetResolver.forVisionTasks(new URL('phone-runtime/wasm',self.location.href).href);
-      segmenter=await runtime.InteractiveSegmenterLegacy.createFromOptions(files,{baseOptions:{modelAssetBuffer:model,delegate:'CPU'},outputConfidenceMasks:true,outputCategoryMask:false});
-      self.postMessage({id,type:'ready',epoch});
+      segmenter=await runtime.InteractiveSegmenterLegacy.createFromOptions(files,{baseOptions:{modelAssetBuffer:model,delegate:'CPU'},outputConfidenceMasks:true,outputCategoryMask:false,...(canvas&&{canvas})});
+      port.postMessage({id,type:'ready',epoch});
     }else if(type==='process'){
       try{
         if(!segmenter||epoch!==activeEpoch)throw Error('Selection session is no longer active.');
@@ -22,12 +24,14 @@ self.onmessage=async({data})=>{
           if(found&&found.width===width&&found.height===height)mask=clicked(found.getAsFloat32Array(),width,height,point);
         });
         if(!mask)throw Error('No object was selected. Tap another point on the object.');
-        self.postMessage({id,type:'mask',epoch,tag:data.tag,mask:mask.buffer},[mask.buffer]);
+        port.postMessage({id,type:'mask',epoch,tag:data.tag,mask:mask.buffer},[mask.buffer]);
       }finally{data.image?.close();}
-    }else if(type==='reset'){activeEpoch=epoch;self.postMessage({id,type:'reset',epoch});}
-    else if(type==='close'){segmenter?.close();segmenter=null;activeEpoch=null;self.close();}
-  }catch(error){self.postMessage({id,type:'error',epoch,tag:data.tag,error:String(error.message||error)});}
+    }else if(type==='reset'){activeEpoch=epoch;port.postMessage({id,type:'reset',epoch});}
+    else if(type==='close'){segmenter?.close();segmenter=null;activeEpoch=null;port.close();}
+  }catch(error){port.postMessage({id,type:'error',epoch,tag:data.tag,error:String(error.message||error)});}
 };
+}
+if(typeof document==='undefined')phoneSegmenter(self);
 /** The connected part of the outline under the tap, with holes left by print filled in. Null when there is none. */
 function clicked(values,width,height,point){
   const n=width*height,label=new Uint8Array(n),stack=new Int32Array(n),px=Math.min(width-1,Math.round(point.x*width)),py=Math.min(height-1,Math.round(point.y*height));

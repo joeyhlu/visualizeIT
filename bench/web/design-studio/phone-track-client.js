@@ -32,4 +32,18 @@
     reset(){this.epoch=-1;if(this.worker)this.send('reset').catch(()=>{});}
   }
   root.PhoneTrackerClient=PhoneTrackerClient;
+
+  /** The object finder draws with WebGL, which workers of older iPhones do not have. There it runs in the page. */
+  let workersDraw=null,script=null;
+  root.phoneSegmentWorker=()=>{
+    if(workersDraw===null)try{workersDraw=!!new OffscreenCanvas(1,1).getContext('webgl2');}catch(error){workersDraw=false;}
+    if(workersDraw)return new Worker('phone-segment-worker.js');
+    const inner={postMessage:data=>{if(!ended)outer.onmessage?.({data});},close(){ended=true;}};let ended=false;
+    const outer={postMessage(data){load.then(()=>{if(!ended||data.type==='close')inner.onmessage({data});}).catch(error=>outer.onerror?.(error));},
+      // Frees the model, which a real worker's end would do.
+      terminate(){if(!ended){ended=true;load.then(()=>inner.onmessage({data:{type:'close'}})).catch(()=>{});}}};
+    script||=new Promise((resolve,reject)=>{const tag=document.createElement('script');tag.src='phone-segment-worker.js';tag.onload=resolve;tag.onerror=()=>{script=null;reject(Error('The object finder could not be loaded.'));};document.head.append(tag);});
+    const load=script.then(()=>root.phoneSegmenter(inner,document.createElement('canvas')));
+    return outer;
+  };
 })(typeof globalThis!=='undefined'?globalThis:this);

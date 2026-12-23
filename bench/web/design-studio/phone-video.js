@@ -14,13 +14,29 @@
   let library=null;
   const media=()=>library||=import(new URL('phone-runtime/mediabunny.min.mjs',document.baseURI).href);
   class Cancelled extends Error {}
+  const unplayable=codec=>Error(codec==='hevc'?'This browser cannot open HEVC (H.265) videos. Open the page in Chrome, or set your camera to H.264 and film again.':'This phone cannot play this kind of video. Try one from its own camera.');
+
+  /** Trimmed videos keep earlier frames with times below zero, and some decoders stop at those. Theirs are moved up and back. */
+  const Decoder=root.VideoDecoder;let early=0;
+  if(Decoder)root.VideoDecoder=class extends Decoder {
+    constructor({output,error}){
+      const shift=early;
+      super({error,output:shift?frame=>{const {timestamp,duration}=frame,moved=new VideoFrame(frame,{timestamp:timestamp-shift,duration:duration??undefined});frame.close();output(moved);}:output});
+      this.shift=shift;
+    }
+    decode(chunk){
+      if(!this.shift)return super.decode(chunk);
+      const data=new Uint8Array(chunk.byteLength);chunk.copyTo(data);
+      super.decode(new EncodedVideoChunk({type:chunk.type,timestamp:chunk.timestamp+this.shift,duration:chunk.duration??undefined,data}));
+    }
+  };
 
   /** Outlines the tapped object in phone-segment-worker.js. */
   class Segmenter {
     constructor(){this.serial=0;this.waiting=new Map();}
     open(){
       if(this.opened)return this.opened;
-      const worker=this.worker=new Worker('phone-segment-worker.js');
+      const worker=this.worker=root.phoneSegmentWorker();
       const fail=()=>{for(const w of this.waiting.values())w.reject(Error('The object finder could not run. Reload the page.'));this.waiting.clear();worker.terminate();this.opened=null;};
       worker.onerror=fail;
       worker.onmessage=({data})=>{const w=this.waiting.get(data.id);if(!w)return;this.waiting.delete(data.id);data.type==='error'?w.reject(Error(data.error)):w.resolve(data);};
@@ -53,18 +69,22 @@
 
   // ---------------------------------------------------------------- the clip
   async function open(file,progress){
-    if(!root.VideoDecoder||!root.VideoEncoder)throw Error('This browser cannot edit videos. On an iPhone, update to iOS 16.4 or later.');
+    if(!root.VideoDecoder||!root.VideoEncoder)throw Error(/Android/.test(navigator.userAgent)?'This browser cannot edit videos. Open the page in Chrome or Samsung Internet.':'This browser cannot edit videos. On an iPhone, update to iOS 16.4 or later.');
     stop();clip?.finder?.close();clip?.input.dispose?.();clip=null;progress('Opening the video');
     const M=await media(),input=new M.Input({source:new M.BlobSource(file),formats:M.ALL_FORMATS});
     let video;try{video=await input.getPrimaryVideoTrack();}catch(error){throw Error('This file could not be opened as a video.');}
-    if(!video||!await video.canDecode())throw Error('This phone cannot play this kind of video. Try one from its own camera.');
+    if(!video)throw Error('This file could not be opened as a video.');
+    const codec=await video.getCodec();early=0;if(!await video.canDecode())throw unplayable(codec);
     // Times of all frames, read without decoding them.
-    const times=[];for await(const packet of new M.EncodedPacketSink(video).packets(undefined,undefined,{metadataOnly:true}))if(packet.timestamp>=0)times.push(packet.timestamp);
+    const times=[];let least=0;for await(const packet of new M.EncodedPacketSink(video).packets(undefined,undefined,{metadataOnly:true})){least=Math.min(least,packet.timestamp);if(packet.timestamp>=0)times.push(packet.timestamp);}
+    early=Math.ceil(-least*1e6);
     if(times.length<2)throw Error('This video has no moving picture.');
     times.sort((a,b)=>a-b);const seconds=(times.at(-1)-times[0])*times.length/(times.length-1);
     if(seconds>MAX_SECONDS+1)throw Error(`This video is ${Math.round(seconds)} seconds long. Choose one of up to ${MAX_SECONDS} seconds.`);
     const width=await video.getDisplayWidth(),height=await video.getDisplayHeight();
     clip={M,input,video,audio:await input.getPrimaryAudioTrack(),sink:new M.VideoSampleSink(video),times,index:new Map(times.map((t,i)=>[Math.round(t*1e5),i])),width,height};
+    // Some phones say yes to a video and then fail on it.
+    try{await still(0,64);}catch(error){clip=null;throw unplayable(codec);}
     segmenter.open().catch(()=>{});tracker.open().catch(()=>{});
     Object.assign(job,{state:'ready',step:'',done:0,frames:times.length,seconds,error:null,warning:null});spot=null;
     return {...job};
@@ -109,7 +129,9 @@
     mine.cut=mask;mine.mask=stencil(mask,picture.width,picture.height);mine.point={x,y};
     mine.places=new Map();mine.outline=taken.outline;record(mine,frame,{...taken,valid:true});job.solved=false;
     mine.path=survey(mine).catch(()=>null);
-    mine.followed=follow(mine).then(()=>anchor(mine)).then(()=>{if(mine.plain&&!mine.anchored)throw Error(PLAIN);}).then(()=>refine(mine)).then(()=>{mine.done=1;job.solved=true;}).catch(error=>{mine.failed=error;for(const w of mine.waiting.splice(0))w.reject(error);if(mine===spot)job.solved=true;throw error;});mine.followed.catch(()=>{});
+    // Reading the clip twice at once is quicker, but large frames could fill the memory of a phone.
+    const tight=clip.width*clip.height>3e6||navigator.deviceMemory<4;
+    mine.followed=(tight?mine.path.then(()=>{check(mine);return follow(mine);}):follow(mine)).then(()=>anchor(mine)).then(()=>{if(mine.plain&&!mine.anchored)throw Error(PLAIN);}).then(()=>refine(mine)).then(()=>{mine.done=1;job.solved=true;}).catch(error=>{mine.failed=error;for(const w of mine.waiting.splice(0))w.reject(error);if(mine===spot)job.solved=true;throw error;});mine.followed.catch(()=>{});
     return {outline:border(mask,picture.width,picture.height)};
   }
   function stencil(mask,width,height){
@@ -161,7 +183,7 @@
     if(!outline.quad||last.kind==='cylinder'){
       round=await around(depth,known);
       // Print seen through clear glass lies behind it, and then the outlines were taken beside the object.
-      if(known&&near&&outline.round&&(!round||round.off>1.5)){const again=await around(near,false);mine.again=again&&[again.off,again.k,again.used,again.turn,near/depth];if(again&&again.used>=7&&again.off<.8)round=again;}
+      if(known&&near&&outline.round&&(!round||round.off>.8)){const again=await around(near,false);mine.again=again&&[again.off,again.k,again.used,again.turn,near/depth];if(again&&again.used>=7&&again.off<.8)round=again;}
     }
     {
       const points=[],weights=[],b=outline.box,span=.3*Math.min(b[2]-b[0],b[3]-b[1]),close=p=>Math.exp(-((p[0]-point.x*w)**2+(p[1]-point.y*h)**2)/(2*span*span));
@@ -239,7 +261,7 @@ return Math.sqrt(Math.abs(ux*vy-uy*vx));
   }
   /** Follow from frame `from`, whose position is known, to frame `to` in either direction. */
   async function run(mine,from,to,step){
-    let pending=null;const settle=async()=>{if(!pending)return;const [n,answer]=pending;pending=null;record(mine,n,await answer);check(mine);step?.();};
+    let pending=null;const seen=new Set(),settle=async()=>{if(!pending)return;const [n,answer]=pending;pending=null;seen.add(n);record(mine,n,await answer);check(mine);step?.();};
     if(to>from)for await(const [n,sample] of frames(from+1,to)){const g=grey((c,w,h)=>sample.draw(c,0,0,w,h));await settle();check(mine);pending=[n,tracker.update(g)];}
     else for(let end=from-1;end>=to;end-=CHUNK){
       // Video can only be decoded forwards, so go back in short pieces.
@@ -247,6 +269,8 @@ return Math.sqrt(Math.abs(ux*vy-uy*vx));
       for(const [n,g] of piece.reverse()){await settle();check(mine);pending=[n,tracker.update(g)];}
     }
     await settle();
+    // Frames that the phone could not decode have no position.
+    for(let n=Math.min(from,to);n<=Math.max(from,to);n++)if(n!==from&&!seen.has(n))record(mine,n,{model:mine.model});
   }
   async function resume(mine,n,learn=false){
     const s=mine.states[n];let g;

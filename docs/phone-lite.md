@@ -72,6 +72,54 @@ Known limits:
 A 30 second clip with sound took about 1 minute 50 seconds on a cloud CPU, of which 80 seconds
 pass while the person chooses a design. It is not lit like the computer version.
 
+## Phones and browsers
+
+| Phone | Camera page | Recorded video |
+|---|---|---|
+| iPhone, iOS 17 or later, any browser | Works | Works |
+| iPhone, iOS 16.4 to 16.6 | Works; finding the object briefly holds the page | Same |
+| iPhone, iOS before 16.4 | Not tested | Says to update |
+| Android with Chrome, Edge, Opera or Samsung Internet | Works | Works; HEVC needs a phone that can decode it |
+| Android with Firefox | Not tested | Says to use Chrome or Samsung Internet |
+
+"Works" comes from browser engines on a computer, not from phones: Chromium 1243 for
+Android, and WebKitGTK 2.52 (Safari's engine) for iPhones. Version limits come from
+[caniuse](https://caniuse.com/webcodecs) and the
+[Safari 17 notes](https://developer.apple.com/documentation/safari-release-notes/safari-17-release-notes).
+
+What was done for phones that lack something:
+
+- Workers got WebGL in iOS 17. Before that the object finder runs in the page
+  (`phoneSegmentWorker` in `phone-track-client.js`).
+- Trimmed videos keep hidden frames with times below zero, which some decoders stop
+  at. `phone-video.js` moves those times up for the decoder and back afterwards.
+- The first frame is decoded while opening, so a video that the phone only claims to
+  support is refused at once, with advice.
+- Videos above 3 megapixels, and phones with less than 4 GB, read the clip twice in turn
+  instead of at the same time. That is slower but needs less memory.
+
+One scene was converted to what phones record, since only the clips' own H.264 files
+were at hand. Every video that opened kept its direction, length and design.
+
+| Video | WebKit | Chromium |
+|---|---|---|
+| H.264: 1080p, 720p, 60 per second, uneven frame times, trimmed, fragmented | Works | Works |
+| HEVC: 8-bit, 4K, HDR (HLG as on iPhones, HDR10 as on Samsung) | Works | Refused: this build has no HEVC. Real phones usually have it |
+| VP9 | Works | Works |
+| AV1, 10-bit | Refused | Works |
+| MPEG-4 part 2, from phones before about 2010 | Refused | Refused |
+
+Ten different objects (two books, a box, three bottles, three cups and a shoe) were also run
+in WebKit, five of them converted to HDR HEVC. All ten kept their design, one only
+after step 4 above was made to look again more readily.
+
+HDR colours looked faded in WebKitGTK. Apple's own version had
+[the same fault](https://bugs.webkit.org/show_bug.cgi?id=240972), fixed in 2022, but this
+still needs a look on a real iPhone.
+
+Screens from 320 to 852 points wide were checked upright and sideways, plus an open
+foldable and a tablet.
+
 ## AI drawing
 
 `phone-ai-local.js` replaces the computer: the person pastes their own OpenAI key on
@@ -82,8 +130,8 @@ On GitHub Pages every project of one owner shares an address.
 
 ## Left to do
 
-1. Try it on real iPhone and Android phones: camera permission, speed, heat, video
-   formats (iPhones record HEVC, which the test browser cannot open).
+1. Try it on real iPhone and Android phones: camera permission, speed, heat and
+   HDR colours.
 2. One real AI drawing with a real key.
 3. Hosting, after the owner's go-ahead.
 4. A smaller OpenCV build with only the functions `phone-tracker.js` uses.
