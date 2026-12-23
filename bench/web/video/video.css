@@ -16,6 +16,7 @@ button,.main,.own{font:inherit;color:inherit;cursor:pointer;touch-action:manipul
 .plain{background:var(--control)}
 .main:active:not(:disabled),.plain:active{box-shadow:0 0 0 1px rgba(255,255,255,.4),0 0 22px 4px rgba(196,150,255,.55);transition:none}
 .quiet{min-height:44px;padding:0 12px;margin-right:-12px;border:0;background:none;font-size:15px;color:var(--label)}
+a.quiet{display:flex;align-items:center;margin:0 0 0 -12px;text-decoration:none}
 .pair{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 input[type=file]{position:absolute;width:1px;height:1px;opacity:0}
 :focus-visible,label:focus-within:has(input[type=file]:focus-visible){outline:2px solid #fff;outline-offset:2px}

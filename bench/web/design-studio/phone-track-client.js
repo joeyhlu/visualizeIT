@@ -27,6 +27,8 @@
     start({gray,width,height,timestamp},epoch){this.epoch=epoch;this.stamp=timestamp;return this.send('start',{gray,width,height},[gray.buffer]);}
     update({gray,width,height,timestamp}){this.stamp=timestamp;this.busy=true;return this.send('update',{gray,width,height},[gray.buffer]);}
     setMask({mask,width,height,point}){const copy=mask.slice();return this.send('mask',{mask:copy,width,height,point},[copy.buffer]);}
+    resume({gray,width,height,state,learn}){return this.send('resume',{gray,width,height,state,learn},[gray.buffer]);}
+    reshape({gray,mask}){return this.send('reshape',{gray,mask},[gray.buffer,mask.buffer]);}
     reset(){this.epoch=-1;if(this.worker)this.send('reset').catch(()=>{});}
   }
   root.PhoneTrackerClient=PhoneTrackerClient;

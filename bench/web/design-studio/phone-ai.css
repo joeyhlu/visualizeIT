@@ -20,4 +20,8 @@
 .glass-camera .ai-change input{min-width:0;min-height:var(--tap);padding:0 12px;border-radius:var(--corner);border:1px solid transparent;background:var(--well);color:#fff;font-size:16px}
 .glass-camera .ai-change button{min-height:var(--tap);padding:0 12px;border-radius:var(--corner);background:var(--well);color:#fff;font-size:14px;font-weight:600}
 @media (max-width:360px){.glass-camera .ai-choice button{font-size:12px}}
+/* The phone-only build keeps the person's own key. */
+.ai-key{display:grid;gap:4px;margin-top:12px}
+.ai-key p{margin:0;font-size:12px;color:var(--muted)}
+.glass-camera .ai-key>button{justify-self:start;min-height:var(--tap);padding:0 12px;border-radius:var(--corner);background:var(--well);color:#fff;font-size:13px}
 .ai-hidden{display:none!important}

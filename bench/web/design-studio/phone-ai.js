@@ -1,16 +1,18 @@
 /* AI drawing for the phone page. The computer that shows the QR code talks to OpenAI and keeps the
-   key; this page sends it the description and gets pictures back. Without that computer, for example
-   on a plain web host, nothing here appears and the built-in patterns stay as they are. */
+   key; this page sends it the description and gets pictures back. In the phone-only build,
+   phone-ai-local.js answers instead. With neither,
+   nothing here appears and the built-in patterns stay as they are. */
 (function(root){
   'use strict';
-  const camera=root.PhoneCamera,key=camera?.serverKey?.();
-  if(!key)return;
+  const camera=root.PhoneCamera,key=camera?.serverKey?.(),local=root.PhoneAI;   // PhoneAI: the phone-only build asks OpenAI itself
+  if(!key&&!local)return;
   const $=id=>document.getElementById(id),form=$('phone-prompt-form'),submit=$('generate-artwork'),label=submit.querySelector('span');
   const KINDS=[['sticker','Shirt'],['sticker','Sticker'],['label','Bottle'],['cover','Book'],['pattern','Pattern']];
   const POLL_MS=1500,GIVE_UP_MS=6*60*1000;
   let on=false,drawing=false,kind=KINDS[0],count=2,chosen=null;
 
   async function call(path,body){
+    if(local)return local.call(path,body);
     let response;
     try{
       response=await fetch('ai/'+path,{method:body?'POST':'GET',cache:'no-store',headers:{Authorization:`Bearer ${key}`,...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});
@@ -39,6 +41,7 @@
   const change=make('div','ai-change ai-hidden','',results),changeText=make('input','','',change),changeButton=make('button','','Redraw',change);
   changeText.maxLength=500;changeText.placeholder='Change it: make it navy';changeText.setAttribute('aria-label','What to change in the chosen design');
   results.classList.add('ai-hidden');
+  if(local)extra.append(local.keyRow());
 
   function sync(){
     submit.disabled=on&&drawing;changeButton.disabled=drawing;label.textContent=on?(drawing?'Drawing…':'Draw it'):'Generate image';
@@ -111,6 +114,6 @@
   call('status').then(r=>r.json()).then(({ready,designs})=>{
     if(!ready)return;
     form.querySelector('.prompt-field').before(modes);$('ideas-title').before(extra);submit.after(results);
-    show(designs,'Your latest designs');setMode(true);
+    show(designs,'Your latest designs');setMode(!local||local.hasKey());
   }).catch(()=>{});       // no computer to ask: leave the page as it was
 })(globalThis);

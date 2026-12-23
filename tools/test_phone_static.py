@@ -144,12 +144,24 @@ class PhoneStaticTests(unittest.TestCase):
         self.assertNotEqual(first, (site / 'phone-offline.js').read_text(), 'A changed file needs a new saved copy')
         page = (site / 'index.html').read_text('utf-8')
         self.assertIn('phone-only hosted', page)
-        for link in re.findall(r'(?:src|href)="([^"#]+)"', page):
+        self.assertLess(page.index('phone-ai-local.js'), page.index('"phone-ai.js"'), 'It must be there first')
+        video = (site / 'video.html').read_text('utf-8')
+        self.assertIn('phone-video.js', video)
+        for link in re.findall(r'(?:src|href)="([^"#]+)"', page + video):
             if link != './' and not link.startswith('data:'):
                 self.assertFalse(link.startswith('/'), link)
                 self.assertTrue((site / link).is_file(), link)
         for name in json.loads(re.search(r'FILES=(\[.*?\]);', first)[1])[1:]:
             self.assertTrue((site / name).is_file(), name)
+
+    def test_phone_and_computer_ask_for_the_same_drawing(self):
+        from bench import design_ai
+        script = (web.REPO / 'bench/web/design-studio/phone-ai-local.js').read_text('utf-8')
+        for text in (design_ai.MODEL, design_ai.API, design_ai._FLAT):
+            self.assertIn(text, script)
+        for name, kind in design_ai.KINDS.items():
+            background = 'transparent' if kind.cut_out else 'opaque'
+            self.assertIn(f"{name}:['{kind.size}','{background}','{kind.guidance}']", script)
 
     def test_tls_requires_both_files(self):
         with self.assertRaisesRegex(ValueError, 'both'):

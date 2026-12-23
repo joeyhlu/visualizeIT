@@ -2,6 +2,7 @@
 
     python scripts/run_phone.py            phone and computer on the same Wi-Fi
     python scripts/run_phone.py --tunnel   any network, through a temporary Cloudflare link
+    python scripts/run_phone.py --phone-only   try the version that needs no computer
 
 Prints an address and a QR code to scan. Only the page's own files are served;
 camera pictures stay on the phone.
@@ -10,6 +11,8 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timedelta, timezone
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 from pathlib import Path
 import re
@@ -18,6 +21,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -110,6 +114,21 @@ def create_server(address, port, *, tls=None, hosts=(), videos=None):
     return server
 
 
+class PlainFiles(SimpleHTTPRequestHandler):
+    """Hands out the built phone-only page, as a web host would. It answers nothing else."""
+    extensions_map = {**SimpleHTTPRequestHandler.extensions_map, '.mjs': 'text/javascript', '.wasm': 'application/wasm'}
+
+    def log_message(self, *args):
+        pass
+
+
+def create_plain_server(address, port, folder, *, tls=None):
+    server = ThreadingHTTPServer((address, port), partial(PlainFiles, directory=str(folder)))
+    if tls:
+        server.socket = tls_context(*tls).wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+    return server
+
+
 def recorded_videos():
     """Makes the /video page, or None when this computer lacks what it needs. The camera page works without it."""
     try:
@@ -155,19 +174,30 @@ def main(argv=None):
     parser.add_argument('--address', help="this computer's address on the Wi-Fi, if the one found is wrong")
     parser.add_argument('--tunnel', action='store_true',
                         help='share through a temporary public Cloudflare link (needs cloudflared)')
+    parser.add_argument('--phone-only', action='store_true',
+                        help='serve the version that does all its work on the phone; this computer only hands out the files')
     args = parser.parse_args(argv)
     try:
         phone_runtime.prepare(lambda text: print(text, flush=True))
     except (OSError, ValueError) as error:
         parser.exit(1, f'The phone camera files could not be prepared: {error}\n')
 
-    process, videos = None, recorded_videos()
+    process, videos, site = None, None, None
+    if args.phone_only:
+        from tools.build_phone_site import build
+        site = tempfile.TemporaryDirectory(prefix='phone-site-')
+        build(Path(site.name))
+        start = partial(create_plain_server, folder=site.name)
+    else:
+        videos = recorded_videos()
+        start = partial(create_server, videos=videos)
     try:
         if args.tunnel:
-            server = create_server('127.0.0.1', args.port, videos=videos)
+            server = start('127.0.0.1', args.port)
             process, host = tunnel(server.server_port)
-            server.allowed_hosts.add(host)
-            url = f'https://{host}/#key={server.token}'
+            if not site:
+                server.allowed_hosts.add(host)
+            url = f'https://{host}/' + ('' if site else f'#key={server.token}')
             note = '  Anyone with this link can open the page while this window is running. Camera pictures stay on their phone.'
         else:
             address = args.address or lan_address()
@@ -175,8 +205,8 @@ def main(argv=None):
                 files = certificate(address)
             except ImportError:
                 parser.exit(1, 'One more package is needed: python -m pip install cryptography segno\n')
-            server = create_server(address, args.port, tls=files, videos=videos)
-            url = f'https://{address}:{server.server_port}/#key={server.token}'
+            server = start(address, args.port, tls=files)
+            url = f'https://{address}:{server.server_port}/' + ('' if site else f'#key={server.token}')
             note = ('  The phone must be on the same Wi-Fi as this computer.\n'
                     '  It will warn that the connection is not private, because this computer made its own certificate.\n'
                     '    iPhone:   Show Details, then "visit this website".\n'
@@ -191,10 +221,12 @@ def main(argv=None):
         pass
     finally:
         server.server_close()
-        if server.videos:
+        if not site and server.videos:
             server.videos.close()
         if process:
             process.terminate()
+        if site:
+            site.cleanup()
 
 
 if __name__ == '__main__':

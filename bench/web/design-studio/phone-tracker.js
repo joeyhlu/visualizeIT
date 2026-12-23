@@ -30,7 +30,7 @@
       for(const view of this.views)this.free(view);
       this.frame?.delete();this.first?.delete();
       Object.assign(this,{views:[],frame:null,first:null,surface:null,state:null,chain:null,held:0,lost:false,age:0,search:0,
-        evidence:[],looks:0,next:0,settled:false,sided:false,forced:null,reason:'not-started',matches:0,share:0,gain:1,region:null,choices:null});
+        evidence:[],looks:0,next:0,settled:false,sided:false,model:0,forced:null,reason:'not-started',matches:0,share:0,gain:1,region:null,choices:null});
     }
     free(view){view.gray.delete();view.descriptors.delete();}
     close(){this.reset();for(const o of [this.none,this.orb,this.matcher])o.delete();}
@@ -76,6 +76,21 @@
         return this.result();
       }
       this.lost=true;this.reason='searching';this.find();
+      return this.result();
+    }
+
+    /** Describe one flat side as another frame shows it. Tracking is not touched. */
+    reshape({gray,mask}){
+      const cv=this.cv,region=this.mat(mask),picture=this.mat(gray),kernel=cv.getStructuringElement(cv.MORPH_ELLIPSE,new cv.Size(9,9));
+      for(const how of [cv.MORPH_CLOSE,cv.MORPH_OPEN])cv.morphologyEx(region,region,how,kernel);
+      const m=cv.moments(region,true),outline=describe(cv,region,m.m00?[m.m10/m.m00,m.m01/m.m00]:null,true);
+      if(outline&&!outline.quad)outline.across=squareTo(cv,picture,outline,new Uint8Array(region.data));
+      for(const o of [region,picture,kernel])o.delete();return outline;
+    }
+    /** Go on from a frame whose position is known, keeping what has been learned. Without a state it is the tapped frame. */
+    resume({gray,state,learn=false}){
+      this.frame.delete();this.frame=this.mat(gray);this.state=state||this.surface.start;this.lost=false;this.held=0;this.reason='tracking';this.chain=null;
+      if(learn&&!this.settled)this.chain=this.views[0].points.map(p=>({from:p.px,at:p.px}));else this.settled=true;
       return this.result();
     }
 
@@ -191,7 +206,7 @@
         first.points=points;first.marks=first.keys.map(p=>on(...p)?p:null);
         this.region=this.whole.slice();
         for(let y=0;y<this.height;y+=4)for(let x=0;x<this.width;x+=4)if(!on(x+2,y+2))for(let j=y;j<Math.min(y+4,this.height);j++)this.region.fill(0,j*this.width+x,j*this.width+Math.min(x+4,this.width));
-        this.state=side.state;this.sided=true;
+        this.state=side.state;this.sided=true;this.model++;
         // The second look has moved far enough to trust; later ones only add points that slid.
         if(this.looks>1){this.settled=true;this.chain=null;}
       }
@@ -234,7 +249,7 @@
       for(const view of this.views.splice(1))this.free(view);
       this.surface=surface;this.views[0].state=surface.start;this.lift(this.views[0]);
       if(this.views[0].points.length<MIN_MATCHES){this.surface=before;this.views[0].state=before.start;this.lift(this.views[0]);this.settled=true;return false;}
-      this.state=fit.state;return true;
+      this.state=fit.state;this.model++;return true;
     }
     learnView(best){
       if(this.matches<30||best.share<.35||this.views.length>=VIEWS&&this.age%5)return;
@@ -388,7 +403,7 @@
     fail(reason){this.lost=true;this.reason=reason;return this.result();}
     result(){
       const valid=!!this.surface&&!!this.state&&!this.lost;
-      return {valid,reason:this.reason,state:valid?this.state:null,surface:this.surface?this.surface.spec:null,outline:this.outline||null,gain:this.gain,
+      return {valid,reason:this.reason,model:this.model,state:valid?this.state:null,surface:this.surface?this.surface.spec:null,outline:this.outline||null,gain:this.gain,
         diagnostics:{matches:this.matches,share:this.share,views:this.views.length,shape:this.surface?.kind??null,settled:this.settled,held:this.held}};
     }
   }
@@ -412,7 +427,7 @@
   }
 
   /** Box, corners and proportions of the outline. */
-  function describe(cv,region,point){
+  function describe(cv,region,point,loose=false){
     const list=new cv.MatVector(),tree=new cv.Mat();cv.findContours(region,list,tree,cv.RETR_EXTERNAL,cv.CHAIN_APPROX_SIMPLE);tree.delete();
     let best=null,most=0;for(let i=0;i<list.size();i++){const c=list.get(i),a=cv.contourArea(c);if(a>most){best?.delete();best=c;most=a;}else c.delete();}
     list.delete();if(!best)return null;
@@ -426,6 +441,10 @@
         if(!cut&&cv.contourArea(poly)>.88*hullArea&&most>.93*hullArea)quad=order(q);
       }
       poly.delete();
+    }
+    if(!quad&&loose){
+      const q=fourSides(Array.from({length:hull.rows},(_,i)=>[hull.data32S[i*2],hull.data32S[i*2+1]]));
+      if(q&&most>.85*q.area&&!q.corners.some(([x,y])=>x<3||y<3||x>w-4||y>h-4))quad=order(q.corners);
     }
     best.delete();hull.delete();
     const cx=m.m10/m.m00,cy=m.m01/m.m00,at=point&&region.data[Math.round(point[1])*w+Math.round(point[0])]?point:[cx,cy];
@@ -442,6 +461,22 @@
     const round=!quad&&even&&open&&r.height>.9*(l+g);
     // Straight sides that narrow to a neck.
     return {box:[r.x,r.y,r.x+r.width,r.y+r.height],quad,point:at,axis,left,right,open,round,bottle:round&&most<.945*hullArea};
+  }
+  /** The four-sided shape around a convex outline, found by dropping the side that adds the least area until four are left. */
+  function fourSides(p){
+    const area=q=>Math.abs(q.reduce((s,a,i)=>{const b=q[(i+1)%q.length];return s+a[0]*b[1]-a[1]*b[0];},0))/2;p=p.slice();
+    while(p.length>4){
+      const n=p.length;let least=Infinity,at=0,corner=null;
+      for(let i=0;i<n;i++){
+        // Side b-c goes when a-b and d-c meet beyond it.
+        const [a,b,c,d]=[0,1,2,3].map(k=>p[(i+k)%n]),ux=b[0]-a[0],uy=b[1]-a[1],vx=c[0]-d[0],vy=c[1]-d[1],det=ux*vy-uy*vx;if(Math.abs(det)<1e-6)continue;
+        const t=((c[0]-b[0])*vy-(c[1]-b[1])*vx)/det,s=((c[0]-b[0])*uy-(c[1]-b[1])*ux)/det;if(t<0||s<0)continue;
+        const x=[b[0]+t*ux,b[1]+t*uy],more=area([b,x,c]);if(more<least){least=more;at=i;corner=x;}
+      }
+      if(!corner)return null;
+      const drop=[(at+1)%n,(at+2)%n];p[drop[0]]=corner;p.splice(drop[1],1);
+    }
+    return p.length===4?{corners:p,area:area(p)}:null;
   }
   /** Four corners as top-left, top-right, bottom-right, bottom-left. */
   function order(q){

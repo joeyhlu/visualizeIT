@@ -2,8 +2,9 @@
 
     python -m tools.phone_runtime --prepare
 
-Three pinned pieces: MediaPipe (runs the outline model), the outline model that
-Studio also uses, and OpenCV.js (tracking). No package scripts are executed, and
+Four pinned pieces: MediaPipe (runs the outline model), the outline model that
+Studio also uses, OpenCV.js (tracking), and Mediabunny (reads and writes videos
+in the phone-only build). No package scripts are executed, and
 no camera data is handled here.
 """
 from __future__ import annotations
@@ -29,6 +30,7 @@ MODEL_URL = ('https://storage.googleapis.com/mediapipe-models/interactive_segmen
              'magic_touch.tflite')
 MEDIAPIPE = 'https://registry.npmjs.org/@mediapipe/tasks-vision/-/tasks-vision-1.1.1.tgz'
 OPENCV = 'https://registry.npmjs.org/@techstark/opencv-js/-/opencv-js-4.12.0-release.1.tgz'
+MEDIABUNNY = 'https://registry.npmjs.org/mediabunny/-/mediabunny-1.66.8.tgz'
 ARCHIVES = {                            # URL: (npm sha512, {served name: member})
     MEDIAPIPE: ('jwntgT5tzDrKOkqg6xNDNpRcTUnGvmylZE5DFnzPXossiWOIDdZX+C81LI75hlXhsG58YZW+lGzcmjH1qrQE/Q==',
                 {name: name for name in (
@@ -36,6 +38,8 @@ ARCHIVES = {                            # URL: (npm sha512, {served name: member
                     'wasm/vision_wasm_nosimd_internal.js', 'wasm/vision_wasm_nosimd_internal.wasm')}),
     OPENCV: ('LtTaph9v/HqLPXEg3m1xs2h7QJh10pUpuDT0nj8g77lelWnTwwQrehtd+fXElLOdrkqc4Fea6Z/sJBvEJLYPfw==',
              {'opencv.js': 'dist/opencv.js'}),
+    MEDIABUNNY: ('/1FZuI/nWLOxvDSNTyTh5dYaVenQvAzfBm3c+jkVCiaPeuR1rSoEKS5plM8l8cJxp2TLD3BhNNtYVp4lHkh4Og==',
+                 {'mediabunny.min.mjs': 'dist/bundles/mediabunny.min.mjs'}),
 }
 ASSETS = {                              # served name: (bytes, sha256)
     'vision_bundle.mjs': (156139, 'a84921e02321e582484c1f8126d344b5f33b791fa09c640a52e20ee8632068f1'),
@@ -44,6 +48,7 @@ ASSETS = {                              # served name: (bytes, sha256)
     'wasm/vision_wasm_nosimd_internal.js': (333931, '942654dbdcebce08ea039af23d18e58bebf23c8607d74023d2df7071c8a7b638'),
     'wasm/vision_wasm_nosimd_internal.wasm': (12627509, 'c9b1b69bb87baf9e529254d8559dcbcf4c5a9c0eda84f56a12f17d675335ec9c'),
     'opencv.js': (10872779, 'bd0c3e6448043de04f6a64a12cb7b759f78c3ab8f7c35c9f2e0f71c88bb17103'),
+    'mediabunny.min.mjs': (767157, 'e3792bdb58f6ea8de3d74a30b380057661a7621447a54df21090a0b3c8da8d8b'),
     'touch.tflite': (6227884, 'e24338a717c1b7ad8d159666677ef400babb7f33b8ad60c4d96db4ecf694cd25'),
 }
 

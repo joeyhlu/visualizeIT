@@ -17,7 +17,26 @@ from tools import phone_runtime
 from tools.serve_design_studio import PHONE_STATIC, REPO
 
 SOURCE = REPO / 'bench' / 'web' / 'design-studio'
+VIDEO = REPO / 'bench' / 'web' / 'video'
 MARKER = 'phone-offline.js'
+
+
+def replaced(page, changes):
+    for before, after in changes:
+        if page.count(before) != 1:
+            raise ValueError(f'A page no longer has exactly one {before.decode()}; update tools/build_phone_site.py')
+        page = page.replace(before, after)
+    return page
+
+
+def video_page():
+    """The upload page with phone-video.js in place of the computer."""
+    scripts = b''.join(b'<script src="%s" defer></script>\n' % name for name in
+                       (b'phone-surface.js', b'phone-overlay.js', b'phone-track-client.js', b'phone-video.js', b'video.js'))
+    return replaced((VIDEO / 'index.html').read_bytes(), [
+        (b'"/video/video.css"', b'"video.css"'),
+        (b'<script src="/video/video.js" defer></script>\n', scripts),
+        (b'<header><strong>VisualizeIT</strong>', b'<header><a class="quiet" href="./">Camera</a>')])
 
 
 def build(output):
@@ -31,10 +50,15 @@ def build(output):
     # A file host has no /camera route, so the page is the folder's index.
     del files['camera']
     page = files.pop('phone.html')
-    before = b'<body class="glass-camera"'
-    if before not in page:
-        raise ValueError('phone.html has a new body tag; update tools/build_phone_site.py')
-    files['index.html'] = page.replace(before, b'<body class="glass-camera phone-only hosted"')
+    back = b'<a id="back-to-studio"'
+    files['index.html'] = replaced(page, [
+        (b'<body class="glass-camera"', b'<body class="glass-camera phone-only hosted"'),
+        (back, b'<a id="video-link" class="menu-link" href="video.html">Use a recorded video</a>' + back)])
+    script = b'<script src="phone-ai.js"'
+    files['index.html'] = replaced(files['index.html'], [(script, b'<script src="phone-ai-local.js" defer></script>' + script)])
+    files['phone-ai-local.js'] = (SOURCE / 'phone-ai-local.js').read_bytes()
+    files.update({'video.html': video_page(), 'phone-video.js': (SOURCE / 'phone-video.js').read_bytes()},
+                 **{name: (VIDEO / name).read_bytes() for name in ('video.css', 'video.js')})
     manifest = json.loads(files['phone.webmanifest'])
     manifest.update(id='./', start_url='./')
     files['phone.webmanifest'] = json.dumps(manifest, indent=2).encode()

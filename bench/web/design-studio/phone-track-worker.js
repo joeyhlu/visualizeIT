@@ -7,6 +7,8 @@ function handle({id,type,...data}){
     if(type==='start')tracker.start(data);
     else if(type==='mask')tracker.setMask(data);
     else if(type==='update')tracker.update(data);
+    else if(type==='resume')tracker.resume(data);
+    else if(type==='reshape')return reply(id,'result',{epoch:data.epoch,result:{side:tracker.reshape(data)}});
     else if(type==='reset')tracker.reset();
     reply(id,'result',{epoch:data.epoch,result:tracker.result()});
   }catch(error){

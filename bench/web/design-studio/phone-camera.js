@@ -857,6 +857,7 @@
   if(G.shouldShowHomeScreenHint(root))$('home-screen-help').hidden=false;
 
   // Built by tools/build_phone_site.py: keep the files on the phone.
+  if($('video-link'))$('video-link').onclick=()=>{try{sessionStorage.setItem('visualizeit_video_design',artwork.toDataURL('image/png'));}catch(error){/* too large: the video page has its own sample */}};
   if(body.classList.contains('hosted'))navigator.serviceWorker?.register('phone-offline.js').catch(()=>{});
 
   // Only an explicitly transferred artwork recipe crosses pages. Camera pixels,

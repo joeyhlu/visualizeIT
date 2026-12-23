@@ -1,5 +1,7 @@
 'use strict';
-// Upload, tap, wait, save. The computer that serves this page does the work.
+// Upload, tap, wait, save. The computer that serves this page does the work, or the phone itself
+// when phone-video.js is on the page (the phone-only build).
+const local = window.PhoneVideo;
 const $ = id => document.getElementById(id);
 // The phone's camera page keeps the key from the QR code under the same name.
 const key = new URLSearchParams(location.hash.slice(1)).get('key') || localStorage.getItem('visualizeit_server_key') || '';
@@ -27,6 +29,7 @@ const problem = text => { $('problem').hidden = !text; $('problem').textContent 
 const bar = (id, share) => { $(id).style.transform = `scaleX(${share})`; };
 
 async function call(path, body, picture) {
+  if (local) return local.call(path, body);
   let answer;
   try {
     answer = await fetch('/api/video' + path, body && {
@@ -49,6 +52,12 @@ $('video').addEventListener('change', event => {
   problem('');
   show('send');
   bar('sent', 0);
+  if (local) {
+    $('sending').textContent = 'Opening';
+    $('cancelSend').hidden = true;
+    local.open(file, text => { $('sentNote').textContent = text; }).then(open, error => { show('pick'); problem(error.message); });
+    return;
+  }
   $('sentNote').textContent = 'Starting';
   const request = upload = new XMLHttpRequest();
   request.open('POST', '/api/video');
@@ -104,8 +113,9 @@ async function getReady() {
 async function frame() {
   const turn = ++loading, n = +$('moment').value;
   const image = new Image();
-  image.src = `/api/video/${job.id}/frame?n=${n}`;
-  try { await image.decode(); } catch {
+  try {
+    image.src = local ? await local.frame(n) : `/api/video/${job.id}/frame?n=${n}`;
+    await image.decode(); } catch {
     if (turn === loading) problem('This moment could not be loaded. Move the slider a little.');
     return;
   }
@@ -142,6 +152,7 @@ $('view').addEventListener('click', async event => {
   }
   $('finding').hidden = true;
   ready(); draw(); renew();
+  if (local && spot) { job.solved = false; getReady(); }
 });
 
 function ready() {
@@ -150,7 +161,7 @@ function ready() {
   $('start').textContent = ok ? 'Make the video' : spot && !spot.outline ? 'Finding the object' : 'Tap the object first';
   $('placeTitle').textContent = preview ? 'Adjust the design' : 'Tap the object';
   $('state').textContent = !job ? '' : job.unsolvable || (!job.solved ? `Exact preview: ${Math.round(job.done * 100)}%`
-    : busy && !preview ? 'Placing the design' : preview ? 'Shading is added in the video' : '');
+    : busy && !preview ? 'Placing the design' : preview && !local ? 'Shading is added in the video' : '');
 }
 
 function draw() {
@@ -171,7 +182,7 @@ function draw() {
 // Ask for the real placement, one request at a time, always ending with the newest settings.
 let busy = false, stale = false;
 async function renew() {
-  if (!spot || !spot.outline || !job || !job.solved || (design === 'own' && !own)) return;
+  if (!spot || !spot.outline || !job || !(job.solved || local) || (design === 'own' && !own)) return;
   if (busy) { stale = true; return; }
   busy = true;
   const turn = asked;
@@ -282,16 +293,17 @@ async function follow() {
 }
 $('stop').onclick = () => { $('stop').disabled = true; call(`/${job.id}/stop`, {}).catch(() => {}); };
 
+const resultUrl = () => local ? local.result() : `/api/video/${job.id}/result?v=${job.version}`;
 function finish() {
   problem('');
-  $('result').src = `/api/video/${job.id}/result?v=${job.version}`;
+  $('result').src = resultUrl();
   $('warning').hidden = !job.warning;
   $('warning').textContent = job.warning || '';
   show('finish');
   $('result').play().catch(() => {});
 }
 $('save').onclick = async () => {
-  const url = `/api/video/${job.id}/result?v=${job.version}`;
+  const url = resultUrl();
   // On phones the share sheet can save straight to Photos.
   if (matchMedia('(pointer:coarse)').matches && navigator.canShare) {
     $('save').disabled = true; $('save').textContent = 'Getting the video';
@@ -303,7 +315,7 @@ $('save').onclick = async () => {
     } finally { $('save').disabled = false; $('save').textContent = 'Save video'; }
   }
   const link = document.createElement('a');
-  link.href = url + '&download'; link.download = 'visualizeit.mp4'; link.click();
+  link.href = local ? url : url + '&download'; link.download = 'visualizeit.mp4'; link.click();
 };
 $('again').onclick = () => { show('place'); ready(); draw(); getReady(); };
 $('restart').onclick = () => { asked++; loading++; if (job) call(`/${job.id}/stop`, {}).catch(() => {}); job = spot = picture = preview = null; problem(''); $('result').removeAttribute('src'); show('pick'); };
@@ -311,4 +323,9 @@ $('restart').onclick = () => { asked++; loading++; if (job) call(`/${job.id}/sto
 call('').then(about => {
   $('limits').textContent = `Up to ${about.max_seconds} seconds.`;
   document.querySelector('[data-design=studio]').hidden = !about.studio_design;
+  if (local) {
+    $('wait').textContent = 'Keep this page open. Nothing leaves your phone.';
+    document.querySelector('[data-design=studio]').textContent = 'Camera';
+    if (about.studio_design) choose('studio');
+  }
 }).catch(error => problem(error.message));
