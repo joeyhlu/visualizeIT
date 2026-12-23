@@ -278,53 +278,64 @@
     /** Bundle adjustment: move all cameras, points and the focal length together until they agree best. */
     adjust(rounds,focal=true){
       const cams=[];this.keys.forEach((k,i)=>{if(k.camera)cams.push(i);});if(cams.length<2)return;
-      const slot=new Map(cams.map((k,i)=>[k,i])),m=cams.length*6+1,F=m-1,first=0,points=this.tracks.filter(t=>t.X);
-      for(const t of points)t.obs=[...t.seen].filter(([k])=>slot.has(k)).map(([k,p])=>[slot.get(k),p[0],p[1]]);
-      const total=(cs,Xs,f)=>{let s=0;points.forEach((t,i)=>{for(const [c,x,y] of t.obs){const q=see(cs[c],Xs[i]);if(q[2]<1e-3){s+=4;continue;}const a=f*q[0]/q[2]+this.cx-x,b=f*q[1]/q[2]+this.cy-y,e=a*a+b*b;s+=e/(1+e/4);}});return s+PRIOR(f,this.long,points.length);};
-      let cs=cams.map(k=>this.keys[k].camera),Xs=points.map(t=>t.X),f=this.f,now=total(cs,Xs,f),lambda=1e-4;
+      // Runs beside the camera on phones, so everything sits in flat arrays that are used again each round.
+      const slot=new Map(cams.map((k,i)=>[k,i])),C=cams.length,m=C*6+1,F=m-1,points=this.tracks.filter(t=>t.X),N=points.length,at=new Int32Array(N+1),who=[],px=[],py=[],{cx,cy}=this;
+      points.forEach((t,i)=>{for(const [k,p] of t.seen){const c=slot.get(k);if(c!==undefined){who.push(c);px.push(p[0]);py.push(p[1]);}}at[i+1]=who.length;});
+      const O=who.length,L=new Float64Array(O*18),l=new Float64Array(O*3),V=new Float64Array(N*9),h=new Float64Array(N*3),Q=new Float64Array(N*9),fine=new Uint8Array(N),ok=new Uint8Array(O),S=new Float64Array(m*m),g=new Float64Array(m),M=new Float64Array(m*m),b=new Float64Array(m),u=new Float64Array(6),v=new Float64Array(6),A=new Float64Array(3),B=new Float64Array(3),y=new Float64Array(18),lf=new Float64Array(3);
+      let cs=Float64Array.from(cams.flatMap(k=>this.keys[k].camera)),Xs=Float64Array.from(points.flatMap(t=>t.X)),nX=new Float64Array(N*3),f=this.f,lambda=1e-4;
+      const total=(cs,Xs,f)=>{
+        let s=0;for(let i=0;i<N;i++){const X=Xs[i*3],Y=Xs[i*3+1],Z=Xs[i*3+2];for(let j=at[i];j<at[i+1];j++){
+          const c=who[j]*12,z=cs[c+6]*X+cs[c+7]*Y+cs[c+8]*Z+cs[c+11];if(z<1e-3){s+=4;continue;}
+          const a=f*(cs[c]*X+cs[c+1]*Y+cs[c+2]*Z+cs[c+9])/z+cx-px[j],b=f*(cs[c+3]*X+cs[c+4]*Y+cs[c+5]*Z+cs[c+10])/z+cy-py[j],e=a*a+b*b;s+=e/(1+e/4);}}
+        return s+PRIOR(f,this.long,N);
+      };
+      let now=total(cs,Xs,f);
       for(let round=0;round<rounds;round++){
-        const S=new Float64Array(m*m),g=new Float64Array(m),parts=[];
-        points.forEach((t,i)=>{
-          const V=new Float64Array(9),h=[0,0,0],W=[];
-          for(const [c,x,y] of t.obs){
-            const R=cs[c],q=see(R,Xs[i]);if(q[2]<1e-3)continue;
-            const ex=x-f*q[0]/q[2]-this.cx,ey=y-f*q[1]/q[2]-this.cy,w=1/(1+(ex*ex+ey*ey)/4)**2,[u,v]=slope(f,...q),iz=1/q[2],o=c*6;
-            const a=[0,1,2].map(k=>f*iz*(R[k]-q[0]*iz*R[6+k])),b=[0,1,2].map(k=>f*iz*(R[3+k]-q[1]*iz*R[6+k])),uf=q[0]*iz,vf=q[1]*iz;
-            for(let r=0;r<6;r++){for(let k=r;k<6;k++)S[(o+r)*m+o+k]+=w*(u[r]*u[k]+v[r]*v[k]);S[(o+r)*m+F]+=w*(u[r]*uf+v[r]*vf);g[o+r]+=w*(u[r]*ex+v[r]*ey);}
-            S[F*m+F]+=w*(uf*uf+vf*vf);g[F]+=w*(uf*ex+vf*ey);
-            for(let r=0;r<3;r++){for(let k=0;k<3;k++)V[r*3+k]+=w*(a[r]*a[k]+b[r]*b[k]);h[r]+=w*(a[r]*ex+b[r]*ey);}
-            const L=new Float64Array(18);for(let r=0;r<6;r++)for(let k=0;k<3;k++)L[r*3+k]=w*(u[r]*a[k]+v[r]*b[k]);W.push([o,L,[0,1,2].map(k=>w*(uf*a[k]+vf*b[k]))]);
-          }
-          parts.push([V,h,W]);
-        });
-        const p0=PRIOR.slope(f,this.long,points.length);S[F*m+F]+=p0[0];g[F]+=p0[1];
+        S.fill(0);g.fill(0);L.fill(0);l.fill(0);V.fill(0);h.fill(0);ok.fill(0);
+        for(let i=0;i<N;i++){const X=Xs[i*3],Y=Xs[i*3+1],Z=Xs[i*3+2],i3=i*3,i9=i*9;for(let j=at[i];j<at[i+1];j++){
+          const c=who[j]*12,z=cs[c+6]*X+cs[c+7]*Y+cs[c+8]*Z+cs[c+11];if(z<1e-3)continue;ok[j]=1;
+          const x=cs[c]*X+cs[c+1]*Y+cs[c+2]*Z+cs[c+9],w1=cs[c+3]*X+cs[c+4]*Y+cs[c+5]*Z+cs[c+10],iz=1/z,uf=x*iz,vf=w1*iz,ex=px[j]-f*uf-cx,ey=py[j]-f*vf-cy,q=1+(ex*ex+ey*ey)/4,w=1/(q*q),o=who[j]*6;
+          u[0]=-f*uf*vf;u[1]=f*(1+uf*uf);u[2]=-f*vf;u[3]=f*iz;u[4]=0;u[5]=-f*uf*iz;v[0]=-f*(1+vf*vf);v[1]=f*uf*vf;v[2]=f*uf;v[3]=0;v[4]=f*iz;v[5]=-f*vf*iz;
+          for(let k=0;k<3;k++){A[k]=f*iz*(cs[c+k]-uf*cs[c+6+k]);B[k]=f*iz*(cs[c+3+k]-vf*cs[c+6+k]);}
+          for(let r=0;r<6;r++){const a=w*u[r],b=w*v[r],row=(o+r)*m+o;for(let k=r;k<6;k++)S[row+k]+=a*u[k]+b*v[k];S[(o+r)*m+F]+=a*uf+b*vf;g[o+r]+=a*ex+b*ey;for(let k=0;k<3;k++)L[j*18+r*3+k]=a*A[k]+b*B[k];}
+          S[F*m+F]+=w*(uf*uf+vf*vf);g[F]+=w*(uf*ex+vf*ey);
+          for(let r=0;r<3;r++){for(let k=0;k<3;k++)V[i9+r*3+k]+=w*(A[r]*A[k]+B[r]*B[k]);h[i3+r]+=w*(A[r]*ex+B[r]*ey);l[j*3+r]=w*(uf*A[r]+vf*B[r]);}
+        }}
+        const p0=PRIOR.slope(f,this.long,N);S[F*m+F]+=p0[0];g[F]+=p0[1];
         let done=true;
         for(let attempt=0;attempt<5;attempt++){
-          const M=S.slice(),b=g.slice(),inv=[];
-          for(let r=0;r<m;r++)M[r*m+r]*=1+lambda;
-          for(const [V,h,W] of parts){
-            const D=V.slice();for(let k=0;k<3;k++)D[k*4]=D[k*4]*(1+lambda)+1e-9;const I=Surface.invert(Array.from(D,v=>v*1e-3));if(!I){inv.push(null);continue;}
-            const Q=I.map(v=>v*1e-3);inv.push(Q);
-            // Bottom row for the focal length, so it is reduced like the cameras.
-            const G=W.map(([o,L])=>[o,6,L]);const lf=new Float64Array(3);for(const w of W)for(let k=0;k<3;k++)lf[k]+=w[2][k];G.push([F,1,lf]);
-            const Y=G.map(([,n,L])=>{const y=new Float64Array(n*3);for(let r=0;r<n;r++)for(let k=0;k<3;k++)y[r*3+k]=L[r*3]*Q[k]+L[r*3+1]*Q[3+k]+L[r*3+2]*Q[6+k];return y;});
-            for(let i=0;i<G.length;i++){
-              const [oi,ni]=G[i],y=Y[i];for(let r=0;r<ni;r++)b[oi+r]-=y[r*3]*h[0]+y[r*3+1]*h[1]+y[r*3+2]*h[2];
-              for(let j=0;j<G.length;j++){const [oj,nj,L]=G[j];if(oj<oi)continue;for(let r=0;r<ni;r++)for(let k=0;k<nj;k++)M[(oi+r)*m+oj+k]-=y[r*3]*L[k*3]+y[r*3+1]*L[k*3+1]+y[r*3+2]*L[k*3+2];}
+          M.set(S);b.set(g);for(let r=0;r<m;r++)M[r*m+r]*=1+lambda;
+          for(let i=0;i<N;i++){
+            const i9=i*9,i3=i*3,a=V[i9]*(1+lambda)+1e-9,e=V[i9+4]*(1+lambda)+1e-9,k9=V[i9+8]*(1+lambda)+1e-9,b1=V[i9+1],c1=V[i9+2],f1=V[i9+5],A0=e*k9-f1*f1,A1=c1*f1-b1*k9,A2=b1*f1-c1*e,det=a*A0+b1*A1+c1*A2;
+            fine[i]=Math.abs(det)>1e-12*a*e*k9?1:0;if(!fine[i])continue;const s=1/det;
+            Q[i9]=A0*s;Q[i9+1]=Q[i9+3]=A1*s;Q[i9+2]=Q[i9+6]=A2*s;Q[i9+4]=(a*k9-c1*c1)*s;Q[i9+5]=Q[i9+7]=(b1*c1-a*f1)*s;Q[i9+8]=(a*e-b1*b1)*s;
+            const h0=h[i3],h1=h[i3+1],h2=h[i3+2];lf.fill(0);for(let j=at[i];j<at[i+1];j++)for(let k=0;k<3;k++)lf[k]+=l[j*3+k];
+            for(let j=at[i];j<at[i+1];j++){
+              if(!ok[j])continue;const oi=who[j]*6,J=j*18;
+              for(let r=0;r<6;r++){const p=L[J+r*3],q=L[J+r*3+1],t=L[J+r*3+2],y0=p*Q[i9]+q*Q[i9+3]+t*Q[i9+6],y1=p*Q[i9+1]+q*Q[i9+4]+t*Q[i9+7],y2=p*Q[i9+2]+q*Q[i9+5]+t*Q[i9+8];y[r*3]=y0;y[r*3+1]=y1;y[r*3+2]=y2;b[oi+r]-=y0*h0+y1*h1+y2*h2;M[(oi+r)*m+F]-=y0*lf[0]+y1*lf[1]+y2*lf[2];}
+              for(let n=at[i];n<at[i+1];n++){
+                const oj=who[n]*6;if(oj<oi||!ok[n])continue;const K=n*18;
+                for(let r=0;r<6;r++){const y0=y[r*3],y1=y[r*3+1],y2=y[r*3+2],row=(oi+r)*m+oj;for(let k=0;k<6;k++)M[row+k]-=y0*L[K+k*3]+y1*L[K+k*3+1]+y2*L[K+k*3+2];}
+              }
             }
+            const y0=lf[0]*Q[i9]+lf[1]*Q[i9+3]+lf[2]*Q[i9+6],y1=lf[0]*Q[i9+1]+lf[1]*Q[i9+4]+lf[2]*Q[i9+7],y2=lf[0]*Q[i9+2]+lf[1]*Q[i9+5]+lf[2]*Q[i9+8];b[F]-=y0*h0+y1*h1+y2*h2;M[F*m+F]-=y0*lf[0]+y1*lf[1]+y2*lf[2];
           }
           // The first camera stays put, and the focal length may be held.
-          for(let r=0;r<6;r++)M[(first+r)*m+first+r]=1e15;if(!focal)M[F*m+F]=1e15;
+          for(let r=0;r<6;r++)M[r*m+r]=1e15;if(!focal)M[F*m+F]=1e15;
           const d=cholesky(M,b,m);if(!d){lambda*=10;continue;}
-          const nf=f+d[F],nc=cs.map((c,i)=>turn(c,d.subarray(i*6,i*6+6)));
-          const nX=Xs.map((X,i)=>{const [,h,W]=parts[i],Q=inv[i];if(!Q)return X;const r=h.slice();for(const [o,L,l] of W)for(let k=0;k<3;k++){r[k]-=l[k]*d[F];for(let q=0;q<6;q++)r[k]-=L[q*3+k]*d[o+q];}return [0,1,2].map(k=>X[k]+Q[k*3]*r[0]+Q[k*3+1]*r[1]+Q[k*3+2]*r[2]);});
+          const nf=f+d[F],nc=new Float64Array(C*12);for(let c=0;c<C;c++)nc.set(turn(cs.subarray(c*12,c*12+12),d.subarray(c*6,c*6+6)),c*12);
+          for(let i=0;i<N;i++){
+            const i3=i*3,i9=i*9;if(!fine[i]){for(let k=0;k<3;k++)nX[i3+k]=Xs[i3+k];continue;}let r0=h[i3],r1=h[i3+1],r2=h[i3+2];
+            for(let j=at[i];j<at[i+1];j++){const J=j*18,o=who[j]*6;r0-=l[j*3]*d[F];r1-=l[j*3+1]*d[F];r2-=l[j*3+2]*d[F];for(let q=0;q<6;q++){const e=d[o+q];r0-=L[J+q*3]*e;r1-=L[J+q*3+1]*e;r2-=L[J+q*3+2]*e;}}
+            for(let k=0;k<3;k++)nX[i3+k]=Xs[i3+k]+Q[i9+k*3]*r0+Q[i9+k*3+1]*r1+Q[i9+k*3+2]*r2;
+          }
           const c=nf>.4*this.long&&nf<2.5*this.long?total(nc,nX,nf):Infinity;
-          if(c<now){done=now-c<1e-4*now;cs=nc;Xs=nX;f=nf;now=c;lambda=Math.max(1e-8,lambda/6);break;}
+          if(c<now){done=now-c<1e-4*now;cs=nc;[Xs,nX]=[nX,Xs];f=nf;now=c;lambda=Math.max(1e-8,lambda/6);break;}
           lambda*=10;
         }
         if(done)break;
       }
-      this.f=f;cams.forEach((k,i)=>{this.keys[k].camera=cs[i];});points.forEach((t,i)=>{t.X=Xs[i];delete t.obs;});
+      this.f=f;cams.forEach((k,i)=>{this.keys[k].camera=Array.from(cs.subarray(i*12,i*12+12));});points.forEach((t,i)=>{t.X=[Xs[i*3],Xs[i*3+1],Xs[i*3+2]];});
     }
     /** Look for every placed point in the key frames that should show it too. This ties the end of a walk to its start. */
     revisit(){
