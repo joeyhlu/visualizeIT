@@ -315,7 +315,7 @@
       const c=[[b[0],b[1]],[b[2],b[1]],[b[2],b[3]],[b[0],b[3]]].map(([x,y])=>[.85*x+.15*(b[0]+b[2])/2,.85*y+.15*(b[1]+b[3])/2]);
       let roundly=0;
       if(round&&seen){const s={kind:'round',data:round,axis:outline.axis};roundly=look.score(camera=>{const at=place(size,s,c0,camera);if(!at?.state)return null;const g=Surface.fromSpec(at.surface),lift=g.lifter(at.start);return (x,y)=>{const uv=lift(x,y),p=uv&&g.project(uv,at.state);return p&&p[2]>.1?p:null;};})-apart(front(round,e,v));}
-      const lead=roundly-flat.score,least=!round?9:even>.925&&round.rough<.04?-.5:even<.8?.05:round.rough<.03&&round.turn>.35?-.35:outline.round?-.1:.05,pick=lead>least?'round':'flat';
+      const was=this.shape?.views>2?this.shape.kind:null,held=was==='round'?-.12:was?.12:0,lead=roundly-flat.score,least=!round?9:even>.925&&round.rough<(was==='round'?.06:.045)?-.5:even<.8?.05:round.rough<.03&&round.turn>.35?-.35:outline.round?-.1:.05,pick=round&&seen&&round.turn>.04&&lead>least+held?'round':'flat';      // to change its mind it needs a better reason
       const middle=pick==='round'?round.P:v.map((q,i)=>e[i]+q*(plane.d-dot(plane.n,e))/dot(plane.n,v));this.flat=plane;
       this.shape={home:o.n,kind:pick,data:pick==='round'?round:plane,corners:c,axis:outline.axis,camera:c0,middle,sure:!!spotted&&!trust&&flat.score>.6,rough:!seen||Math.max(roundly,flat.score)<.4,views:views.length,
         notes:{known,inside:inside.length,share,seen,turn:look.turn,flat:flat.score,fine:flat.fine,round:round&&[round.rough,round.used,round.turn,round.k,roundly],boxy,even,up:!!up,spotted:trust,isround:!!outline.round,quad:!!outline.quad}};
@@ -374,7 +374,7 @@
   /** The surface and its state in one frame, in the terms of phone-surface.js. */
   function place(size,shape,c0,camera){
     const made=shape.kind==='round'?roundStates(size,[c0,camera],0,shape.data,shape.axis):flatStates(size,[c0,camera],0,shape.data,shape.corners);
-    return made&&{surface:made.surface,state:made.states[1],start:made.states[0]};
+    return made&&made.states[0]&&{surface:made.surface,state:made.states[1],start:made.states[0]};
   }
 
   /** What the page talks to. Same calls and answers as phone-tracker.js.
@@ -464,7 +464,7 @@
         return this.answer(room.state,'tracking',room,'room');
       }
       if(r?.valid)return {...r,by:'print'};
-      const board=this.map&&!this.map.shape&&this.follower.camera?this.guess():null;
+      const board=this.map&&(!this.map.shape||this.map.shape.rough)&&this.follower.camera?this.guess():null;
       if(board?.state)return this.answer(board.state,'tracking',board,'guess');
       const m=!this.map?.shape&&this.carry();if(m)return this.answer([...m,0,0,1],'tracking',{surface:{kind:'plane',...this.size}},'nearby');
       if(room?.state)return this.answer(room.state,'tracking',room,'rough');
@@ -473,12 +473,12 @@
     /** Until the shape is measured: a board that faces the person, as far away as the points on the object. */
     guess(){
       const {serial}=this.map,size={...this.size,f:this.map.f};
-      if(this.board?.serial!==serial){
+      if(this.board?.serial!==serial||this.board.map!==this.map&&this.board.few){
         const c=this.follower.keys.find(k=>k.n===this.home)?.camera||(this.stood?.serial===serial?this.stood.camera:null);if(!c)return null;
         const {mask,width}=this.mask,o=this.outline,e=eye(c),k=width/size.width,tall=mask.length/width,all=[],inside=[];
         for(const X of this.map.X.values()){const p=spot(size,c,X);if(!p||p[0]<0||p[1]<0||p[0]>=size.width||p[1]>=size.height)continue;all.push([p,X]);const i=Math.round(p[1]*k),j=Math.round(p[0]*k);if(i<tall&&j<width&&mask[i*width+j]>0)inside.push([p,X]);}
         const {depth}=distance(all,inside,o,X=>gap(X,e));if(!depth)return null;const v=beam(size,c,o.point),n=[c[6],c[7],c[8]],b=o.box;
-        this.board={kind:'flat',serial,camera:c,axis:o.axis,data:{n,d:dot(n,v.map((q,i)=>e[i]+q*depth))},corners:[[b[0],b[1]],[b[2],b[1]],[b[2],b[3]],[b[0],b[3]]].map(([x,y])=>[.85*x+.15*(b[0]+b[2])/2,.85*y+.15*(b[1]+b[3])/2])};
+        this.board={kind:'flat',serial,map:this.map,few:all.length<30,camera:c,axis:o.axis,data:{n,d:dot(n,v.map((q,i)=>e[i]+q*depth))},corners:[[b[0],b[1]],[b[2],b[1]],[b[2],b[3]],[b[0],b[3]]].map(([x,y])=>[.85*x+.15*(b[0]+b[2])/2,.85*y+.15*(b[1]+b[3])/2])};
       }
       return place(size,this.board,this.board.camera,this.follower.camera);
     }
