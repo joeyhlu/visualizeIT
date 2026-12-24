@@ -12,7 +12,7 @@
   'use strict';
   const LOOKS=14;                  // pictures of the spot that are kept, from different sides
   const OTHER=.13;                 // how differently the spot must be seen before it is worth another picture
-  const SPOTS=70;                  // marks compared in each
+  const SPOTS=50;                  // marks compared in each
   const LEAST=6;                   // marks that must agree
   const PAIRS=60,MOST=18;          // pairs of pictures whose marks are remembered, and those used to measure the shape
   const GREY=900;                  // how much grey values differ between two pictures of the same thing, squared and summed over a mark
@@ -78,14 +78,14 @@
     /** Where the marks of `look` are in this picture against where `v` has them: {x,y,dx,dy,s,g}, with s the mark in the
      *  tapped picture and g how surely it was found in each direction. */
     compare(look,image,v,wide){
-      const cv=this.cv,k=image.k,box=this.box(v,image);if(!box||!look.spots.length)return [];const [x0,y0,x1,y1]=box,w=x1-x0,h=y1-y0,C=Math.max(3,Math.round(w/9)+1),R=Math.max(3,Math.round(h/9)+1),mx=new cv.Mat(R,C,cv.CV_32FC1),my=new cv.Mat(R,C,cv.CV_32FC1);
-      // Every ninth pixel is worked out and the rest lie between: the same to a hundredth of a pixel.
+      const cv=this.cv,k=image.k,box=this.box(v,image);if(!box||!look.spots.length)return [];const [x0,y0,x1,y1]=box,w=x1-x0,h=y1-y0,cell=9*Math.max(1,k),C=Math.max(3,Math.round(w/cell)+1),R=Math.max(3,Math.round(h/cell)+1),mx=new cv.Mat(R,C,cv.CV_32FC1),my=new cv.Mat(R,C,cv.CV_32FC1);
+      // Every ninth pixel is worked out and the rest lie between: the same to a few hundredths of a pixel.
       const sx=w/C,sy=h/R;for(let i=0;i<R;i++)for(let j=0;j<C;j++){const p=v.from(...outof(image,x0+(j+.5)*sx-.5,y0+(i+.5)*sy-.5)),o=p&&look.v.to(p[0],p[1]),q=o&&into(look.image,o);mx.data32F[i*C+j]=q?q[0]:-1e4;my.data32F[i*C+j]=q?q[1]:-1e4;}
       const size=new cv.Size(w,h),X=new cv.Mat(),Y=new cv.Mat(),was=new cv.Mat(),now=image.mat.roi(new cv.Rect(x0,y0,w,h));cv.resize(mx,X,size,0,0,cv.INTER_LINEAR);cv.resize(my,Y,size,0,0,cv.INTER_LINEAR);cv.remap(look.image.mat,was,X,Y,cv.INTER_LINEAR,cv.BORDER_CONSTANT,new cv.Scalar(128));
       const list=[];for(const s of look.spots){const o=v.to(s[0],s[1]),p=o&&into(image,o);if(p&&p[0]>x0+9&&p[1]>y0+9&&p[0]<x1-10&&p[1]<y1-10)list.push([p,s,o]);}
       const out=[];if(list.length>=LEAST){
         const a=cv.matFromArray(list.length,1,cv.CV_32FC2,list.flatMap(([p])=>[p[0]-x0,p[1]-y0])),b=copy(cv,a),c=copy(cv,a),ok=new cv.Mat(),ok2=new cv.Mat(),err=new cv.Mat(),win=new cv.Size(17,17),deep=wide?3:1,D=was.data;
-        cv.calcOpticalFlowPyrLK(was,now,a,b,ok,err,win,deep,this.criteria,cv.OPTFLOW_USE_INITIAL_FLOW,1e-4);cv.calcOpticalFlowPyrLK(now,was,b,c,ok2,err,win,deep,this.criteria,0,1e-4);
+        cv.calcOpticalFlowPyrLK(was,now,a,b,ok,err,win,deep,this.criteria,cv.OPTFLOW_USE_INITIAL_FLOW,1e-4);cv.calcOpticalFlowPyrLK(now,was,b,c,ok2,err,win,0,this.criteria,cv.OPTFLOW_USE_INITIAL_FLOW,1e-4);
         list.forEach(([,s,o],i)=>{
           const ax=a.data32F[2*i],ay=a.data32F[2*i+1];if(!ok.data[i]||!ok2.data[i]||Math.hypot(c.data32F[2*i]-ax,c.data32F[2*i+1]-ay)>.7)return;
           let xx=0,xy=0,yy=0;const u=Math.round(ax),q=Math.round(ay);for(let y=q-8;y<=q+8;y++)for(let x=u-8;x<=u+8;x++){const k=y*w+x,gx=(D[k+1]-D[k-1])/2,gy=(D[k+w]-D[k-w])/2;xx+=gx*gx;xy+=gx*gy;yy+=gy*gy;}
@@ -126,7 +126,7 @@
       }
       let v=view(out.surface,out.state,this.fix),got=null,moved=0;const bend=v&&this.bend(v);let centre=v&&v.to(...this.spot);
       if(v&&bend&&centre&&this.looks.length){
-        const order=this.looks.map(l=>({l,d:this.unlike(l.bend,bend)})).sort((a,b)=>a.d-b.d),use=[order[0]];const first=order.find(o=>o.l===this.looks[0]);if(first!==order[0]&&first.d<.6)use.push(first);
+        const order=this.looks.map(l=>({l,d:this.unlike(l.bend,bend)})).sort((a,b)=>a.d-b.d),use=[order[0]];const first=order.find(o=>o.l===this.looks[0]);if(first!==order[0]&&first.d<.6&&(!this.calm||key!==null||this.held<5||(this.turn=!this.turn)))use.push(first);
         for(let pass=0;pass<(this.held?1:2);pass++){
           const rows=use.flatMap(o=>o.d<.9?this.compare(o.l,image,v,!this.held&&!pass):[]);got=this.agree(rows,centre,this.fix);if(!got)break;
           if(key!==null&&(this.held||pass))this.note(rows,got,centre,key);
@@ -146,6 +146,11 @@
       for(const q of rows){const u=(q.x-X)/r,v=(q.y-Y)/r,ex=q.dx-(a[0]+a[2]*u+a[3]*v),ey=q.dy-(a[1]+a[4]*u+a[5]*v),[A,B,C]=q.g;if(A*ex*ex+2*B*ex*ey+C*ey*ey>9||ex*ex+ey*ey>9||q.look.n===n)continue;const from=q.look.v.to(...q.s);if(from)(by.get(q.look.n)||by.set(q.look.n,[]).get(q.look.n)).push({from,to:[q.x+q.dx,q.y+q.dy],g:q.g});}
       for(const [k,marks] of by)if(marks.length>=4){marks.sort((x,y)=>y.g[0]+y.g[2]-x.g[0]-x.g[2]);this.matches.push({a:k,b:n,marks:marks.slice(0,30)});}
       if(this.matches.length>PAIRS)this.matches.splice(1,this.matches.length-PAIRS);this.count=(this.count||0)+1;
+    }
+    /** The part of the next picture that is needed sharp, {x,y,width,height} in pixels of the camera picture, or null. */
+    near(){
+      if(!this.last)return null;const all={mat:{cols:this.width,rows:this.height},x:0,y:0,k:1},b=this.box(this.last,all);if(!b)return null;const m=8,x=Math.max(0,b[0]-m),y=Math.max(0,b[1]-m);
+      return {x,y,width:Math.min(this.width,b[2]+m)-x,height:Math.min(this.height,b[3]+m)-y};
     }
     /** Nothing is shown in this picture. */
     skip(){this.last=null;this.held=0;}

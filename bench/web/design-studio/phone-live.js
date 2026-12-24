@@ -44,7 +44,7 @@
       const image=even(this.cv,gray,this.width,this.height);this.n++;this.gray=gray;
       const before=this.last;
       if(before&&this.live.length){
-        const from=this.live.map(l=>l.at),there=this.flow(before,image,from),back=this.flow(image,before,there.to,from);
+        const from=this.live.map(l=>l.at),there=this.flow(before,image,from),back=this.flow(image,before,there.to,from,1);
         this.live=this.live.filter((l,i)=>{l.was=from[i];l.at=there.to[i];return there.ok[i]&&back.ok[i]&&Math.hypot(back.to[i][0]-from[i][0],back.to[i][1]-from[i][1])<.7;});
       }
       this.last=image;before?.delete();this.locate();
@@ -634,7 +634,7 @@
     constructor(cv,send){this.cv=cv;this.send=send;this.print=new PhoneTracker.Tracker(cv);this.follower=null;this.corrected=0;this.based=null;this.reset();}
     reset(){this.follower?.close();this.follower=null;this.print.reset();this.map=null;this.clear();this.send({type:'reset'});}
     /** Forget the object, not the room. */
-    clear(){this.grip?.close();this.tapped?.mat.delete();for(const q of this.film||[])q.image.mat.delete();Object.assign(this,{grip:null,tapped:null,film:null,stage:null,better:null,bends:false,outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,apart:0,moved:false,gain:1,lean:[0,0],before:null,fit:null,body:null,drum:null,kept:null,where:null,doubt:0,steps:null,mean:null,left:false,tremble:0,trembles:false});}
+    clear(){this.grip?.close();this.tapped?.mat.delete();for(const q of this.film||[])q.image.mat.delete();Object.assign(this,{grip:null,tapped:null,film:null,stage:null,point:null,better:null,bends:false,outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,apart:0,moved:false,gain:1,lean:[0,0],before:null,fit:null,body:null,drum:null,kept:null,where:null,doubt:0,steps:null,mean:null,left:false,tremble:0,trembles:false});}
     close(){this.clear();this.sharper({});this.follower?.close();this.follower=null;this.print.close();}
     /** Drop the object but stay in the room. */
     forget(){if(!this.follower)return this.reset();this.print.reset();this.clear();if(this.map)this.map.shape=null;this.send({type:'forget'});}
@@ -649,7 +649,15 @@
     }
     start(frame){
       const {gray,width,height}=frame;this.room(width,height);this.sharper(frame);this.print.reset();this.clear();if(this.map)this.map.shape=null;this.send({type:'forget'});
-      this.before=gray.slice();this.print.start(frame);this.follower.hold=null;this.step(gray,true);this.tapped=this.fine||this.whole();this.fine=null;this.home=this.follower.hold=this.follower.n;this.film=[];this.stage=new Map(this.follower.live.map(l=>[l.id,l.at]));this.stood=this.follower.camera&&{camera:this.follower.camera,serial:this.map.serial};return this.out=this.answer(null,'awaiting-mask');
+      this.before=gray.slice();this.print.start(frame);this.follower.hold=null;this.step(gray,true);this.tapped=this.fine||this.whole();this.fine=null;this.home=this.follower.hold=this.follower.n;this.film=[];this.point=frame.point?[frame.point.x*width,frame.point.y*height]:null;this.stage=new Map(this.follower.live.map(l=>[l.id,l.at]));this.stood=this.follower.camera&&{camera:this.follower.camera,serial:this.map.serial};return this.out=this.answer(null,'awaiting-mask');
+    }
+    /** Until the outline is there: the surroundings of the tapped point, to be sent sharp. */
+    trail(){
+      const f=this.follower,p=this.point;if(!p)return;const r=.12*Math.max(this.size.width,this.size.height),m=this.drift(new Map(f.live.filter(l=>l.was).map(l=>[l.id,l.was])),[p[0]-r,p[1]-r,p[0]+r,p[1]+r],f.live);if(m)this.point=[m[0]*p[0]+m[1]*p[1]+m[2],m[3]*p[0]+m[4]*p[1]+m[5]];
+    }
+    /** The part of the next picture that is needed sharper than the rest, {x,y,width,height}, or null. */
+    near(){
+      if(this.grip)return this.grip.near();const p=this.point,{width:w,height:h}=this.size||{};if(!p)return null;const r=.27*Math.max(w,h),x=Math.max(0,Math.round(p[0]-r)),y=Math.max(0,Math.round(p[1]-r)),a=Math.min(w,Math.round(p[0]+r))-x,b=Math.min(h,Math.round(p[1]+r))-y;return a>40&&b>40?{x,y,width:a,height:b}:null;
     }
     /** The sharper part of the picture that came with a frame, {gray,width,height,x,y,k}, less its local brightness. */
     sharper({fine}){this.fine?.mat.delete();this.fine=fine?{mat:even(this.cv,fine.gray,fine.width,fine.height,fine.k),x:fine.x,y:fine.y,k:fine.k}:null;}
@@ -677,10 +685,11 @@
     update(frame){
       if(!this.follower||this.home===null||frame.width!==this.size.width||frame.height!==this.size.height)return this.out=this.print.update(frame);
       this.sharper(frame);this.step(frame.gray,!!this.grip?.want);
-      if(!this.outline){this.film?.push({image:this.fine||this.whole(),live:this.follower.live.map(l=>({id:l.id,at:l.at})),key:this.keyed});this.fine=null;if(this.film?.length>24)this.film=this.film.filter((q,i)=>{if(i%2||q.key!==null)return true;q.image.mat.delete();return false;});this.print.update(frame);return this.out=this.answer(null,'awaiting-mask');}
+      if(!this.outline){this.trail();this.film?.push({image:this.fine||this.whole(),live:this.follower.live.map(l=>({id:l.id,at:l.at})),key:this.keyed});this.fine=null;if(this.film?.length>24)this.film=this.film.filter((q,i)=>{if(i%2||q.key!==null)return true;q.image.mat.delete();return false;});this.print.update(frame);return this.out=this.answer(null,'awaiting-mask');}
       // Once the room carries the design, the print is only looked at now and then.
       const sure=this.scene();let r=null;
-      if(!sure&&!(this.print.lost&&this.follower.map&&this.follower.n%3)||!this.print.lost&&this.print.state)r=this.print.update(frame);
+      const gripped=this.grip?.held>5&&!!this.follower.camera&&!!this.out?.valid&&(this.out.by!=='print'||!!sure);        // the look of the object itself says more than its print
+      if(!sure&&!gripped&&!(this.print.lost&&this.follower.map&&this.follower.n%3)||!this.print.lost&&this.print.state&&(!gripped||this.follower.n%4===0))r=this.print.update(frame);
       if(r?.valid&&this.keyed!==null){const tap=this.at(r,this.outline.point);if(tap)this.send({type:'spot',n:this.keyed,tap});}
       const chosen=this.choose(r,sure);if(chosen.valid&&['room','guess','nearby'].includes(chosen.by))this.keep(chosen);const out=this.out=this.fitted(chosen);out.key=this.keyed;
       // Tells the drawing apart from the camera's movement when the place itself was corrected.

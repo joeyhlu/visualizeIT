@@ -82,7 +82,9 @@ function shapes({rimOf,turnedLike}){
 
   // A chair: its whole outline is nearly a rectangle, but the design was put near the top and stays there.
   const size={width:W,height:H,focal:380},n=unit([.5,.2,.84]),spot=[180,170],lay=stay=>S.layOn(n,size,{point:spot,box:[120,140,240,300],stay},box,W);
-  assert(Math.hypot(lay(false).at[0]-spot[0],lay(false).at[1]-spot[1])>30);assert(Math.hypot(lay(true).at[0]-spot[0],lay(true).at[1]-spot[1])<16&&lay(true).size>0,'a design on show does not wander to the middle');
+  assert(Math.hypot(lay(false).at[0]-spot[0],lay(false).at[1]-spot[1])<30,'a design stays near the tap');
+  const centre=S.layOn(n,size,{point:[185,215],box:[120,140,240,300]},box,W);assert(Math.hypot(centre.at[0]-180,centre.at[1]-220)<12,'a tap near the middle puts it in the middle');
+  assert(Math.hypot(lay(true).at[0]-spot[0],lay(true).at[1]-spot[1])<16&&lay(true).size>0,'a design on show does not wander to the middle');
   console.log('Cups, bowls and places on the object passed.');
 }
 

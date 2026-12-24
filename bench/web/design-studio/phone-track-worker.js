@@ -11,7 +11,7 @@ function handle({id,type,...data}){
     else if(type==='outline')tracker.outlined?.(data);
     else if(type==='forget')tracker.forget?tracker.forget():tracker.reset();
     else if(type==='reset')tracker.reset();
-    reply(id,'result',{epoch:data.epoch,result:tracker.result(),ask:type==='outline'?null:tracker.ask?.()||null});
+    reply(id,'result',{epoch:data.epoch,result:tracker.result(),near:tracker.near?.()||null,ask:type==='outline'?null:tracker.ask?.()||null});
   }catch(error){
     // OpenCV throws numbers. One bad frame must not end the session: look again on the next.
     const print=live?live.print:tracker;if(print.surface){print.lost=true;print.reason='searching';}

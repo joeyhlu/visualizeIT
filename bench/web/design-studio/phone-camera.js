@@ -379,11 +379,21 @@
     acceptedFrames++;rejectedFrame=null;setRenderMode('synchronized');
   }
   function readFrame(timestamp){const frame=grab(timestamp);if(!frame)return false;commit(frame);return true;}
-  function trackingFrame(canvas,timestamp){
+  /** The surroundings of the design, twice as sharp as the rest: a slide shows there first. */
+  const SHARP=2,SHARPEST=340;let sharpCanvas=null;
+  function sharpPart(canvas,near,most=SHARPEST){
+    if(!near)return null;const {width,height}=tracking,k=Math.min(SHARP,most/Math.max(near.width,near.height),canvas.width/width);if(k<1.1)return null;
+    const w=Math.round(near.width*k),h=Math.round(near.height*k),c=sharpCanvas||=document.createElement('canvas');if(c.width<w)c.width=w;if(c.height<h)c.height=h;
+    const x=c.getContext('2d',{willReadFrequently:true}),p=canvas.width/width,q=canvas.height/height;x.drawImage(canvas,near.x*p,near.y*q,w/k*p,h/k*q,0,0,w,h);return {gray:greyOf(x.getImageData(0,0,w,h).data),width:w,height:h,x:near.x,y:near.y,k};
+  }
+  function around({x,y}){
+    const {width:w,height:h}=tracking,r=.27*Math.max(w,h),a=Math.max(0,Math.round(x*w-r)),b=Math.max(0,Math.round(y*h-r));return {x:a,y:b,width:Math.min(w,Math.round(x*w+r))-a,height:Math.min(h,Math.round(y*h+r))-b};
+  }
+  function greyOf(rgba){const gray=new Uint8Array(rgba.length/4);for(let i=0,j=0;i<gray.length;i++,j+=4)gray[i]=(rgba[j]*77+rgba[j+1]*150+rgba[j+2]*29)>>8;return gray;}
+  function trackingFrame(canvas,timestamp,near=null,most){
     const start=performance.now(),{width,height}=tracking;trackingContext.drawImage(canvas,0,0,width,height);
-    const rgba=trackingContext.getImageData(0,0,width,height).data,gray=new Uint8Array(width*height);
-    for(let i=0,j=0;i<gray.length;i++,j+=4)gray[i]=(rgba[j]*77+rgba[j+1]*150+rgba[j+2]*29)>>8;
-    timings.readbackMs=ms(performance.now()-start);return {gray,width,height,timestamp};
+    const gray=greyOf(trackingContext.getImageData(0,0,width,height).data),fine=sharpPart(canvas,near,most);
+    timings.readbackMs=ms(performance.now()-start);return {gray,width,height,timestamp,fine};
   }
   /** Keep a small picture of a key frame: the tracker may ask for the object's outline in it. */
   function keep(n,canvas){
@@ -414,7 +424,7 @@
   /** Follow the object into this frame. The frame is shown together with its own answer, so a design never trails its object. */
   function track(frame){
     const epoch=state.epoch;
-    tracker.update(trackingFrame(held,frame.timestamp)).then(result=>{
+    tracker.update(trackingFrame(held,frame.timestamp,tracker.near)).then(result=>{
       if(!result||epoch!==state.epoch||state.phase!=='live')return;
       timings.trackerMs=ms(result.ms);keep(result.key,held);
       if(result.valid&&state.mask){if(sourceTimestamp!==frame.timestamp)commit(frame,'held');}
@@ -546,7 +556,7 @@
     snapshot.width=source.width;snapshot.height=source.height;snapshot.getContext('2d').drawImage(source,0,0);
     trackingResult=null;trackingLost=false;candidateReady=false;busy=true;
     Object.assign(segmentation,{state:'pending',reason:null,startedAt:performance.now(),latencyMs:null,pixels:0});segmentation.requests++;
-    tracker.start(trackingFrame(source,sourceTimestamp),tag.epoch).catch(()=>{});
+    tracker.start(trackingFrame(source,sourceTimestamp,around(point),560),tag.epoch,point).catch(()=>{});
     render();ui();status('Outlining…');
     let image=null;
     try{

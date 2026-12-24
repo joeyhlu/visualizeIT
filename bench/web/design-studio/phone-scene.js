@@ -37,7 +37,7 @@
     add(gray){
       const cv=this.cv,image=new cv.Mat(this.height,this.width,cv.CV_8UC1);image.data.set(gray);
       if(this.last&&this.live.length){
-        const from=this.live.map(l=>l.at),there=this.flow(this.last,image,from),back=this.flow(image,this.last,there.to,from);
+        const from=this.live.map(l=>l.at),there=this.flow(this.last,image,from),back=this.flow(image,this.last,there.to,from,1);
         this.live=this.live.filter((l,i)=>{l.at=there.to[i];return there.ok[i]&&back.ok[i]&&Math.hypot(back.to[i][0]-from[i][0],back.to[i][1]-from[i][1])<.7;});
       }
       const n=this.frames.length,key=this.keys.at(-1);
@@ -70,10 +70,11 @@
       const copy=new cv.Mat();image.copyTo(copy);
       this.keys.push({n,image:copy,count:this.live.length,sharp,spots,descriptors,camera:null});
     }
-    flow(a,b,points,guess=points){
+    /** `deep`: how many times the pictures are halved, so that far jumps are found. Checking a jump starts from the answer and needs little. */
+    flow(a,b,points,guess=points,deep=3){
       if(!points.length)return {to:[],ok:[]};
       const cv=this.cv,p=cv.matFromArray(points.length,1,cv.CV_32FC2,points.flat()),q=cv.matFromArray(points.length,1,cv.CV_32FC2,guess.flat()),status=new cv.Mat(),err=new cv.Mat();
-      cv.calcOpticalFlowPyrLK(a,b,p,q,status,err,this.window,3,this.criteria,cv.OPTFLOW_USE_INITIAL_FLOW,1e-4);
+      cv.calcOpticalFlowPyrLK(a,b,p,q,status,err,this.window,deep,this.criteria,cv.OPTFLOW_USE_INITIAL_FLOW,1e-4);
       const to=[],ok=[];for(let i=0;i<points.length;i++){const x=q.data32F[i*2],y=q.data32F[i*2+1];to.push([x,y]);ok.push(!!status.data[i]&&x>4&&y>4&&x<this.width-5&&y<this.height-5);}
       for(const o of [p,q,status,err])o.delete();return {to,ok};
     }
