@@ -43,13 +43,13 @@
 
   class Grip {
     constructor(cv,{width,height}){
-      Object.assign(this,{cv,width,height,looks:[],matches:[],fix:SAME,last:null,held:0,base:null,calm:false});
+      Object.assign(this,{cv,width,height,looks:[],matches:[],fix:SAME,last:null,held:0,base:null,calm:false,blind:false});
       this.criteria=new cv.TermCriteria(cv.TermCriteria_EPS+cv.TermCriteria_COUNT,20,.01);
     }
     close(){for(const l of this.looks)l.image.mat.delete();this.looks=[];}
     /** `image` is the tapped picture, key frame n, `mask` the outline found in it, `spot` where the design is. */
     start(image,{n,mask,wide,spot,reach}){
-      this.close();Object.assign(this,{mask,wide,spot,reach,fix:SAME,last:null,held:0,base:null,matches:[],calm:false});
+      this.close();Object.assign(this,{mask,wide,spot,reach,fix:SAME,last:null,held:0,base:null,matches:[],calm:false,blind:false,lately:0});
       const same=(x,y)=>[x,y];this.looks.push(this.look(image,{to:same,from:same},n));this.last=this.looks[0].v;
     }
     inside(x,y){
@@ -118,7 +118,8 @@
      *  `flow` is how the picture around the design moved since the frame before, `key` the number of a key frame. */
     hold(image,out,base,flow,key=null){
       const jump=this.base!==null&&this.base!==base;this.base=base;
-      if(jump&&this.last&&flow){
+      if(jump&&!this.lately)this.fix=SAME;
+      else if(jump&&this.last&&flow){
         // Measured again: stay where it was, and let the picture say the rest.
         const v=view(out.surface,out.state,SAME),[x,y]=this.spot,d=.4*this.reach,from=[],to=[];if(v)for(const [a,b] of [[-d,-d],[d,-d],[d,d],[-d,d],[0,0]]){const p=v.to(x+a,y+b),q=this.last.to(x+a,y+b);if(p&&q){from.push(p);to.push(at(flow,q[0],q[1]));}}
         const m=from.length>3&&through(from,to);if(m)this.fix=m;
@@ -129,12 +130,13 @@
         for(let pass=0;pass<(this.held?1:2);pass++){
           const rows=use.flatMap(o=>o.d<.9?this.compare(o.l,image,v,!this.held&&!pass):[]);got=this.agree(rows,centre,this.fix);if(!got)break;
           if(key!==null&&(this.held||pass))this.note(rows,got,centre,key);
+          if(this.blind){got=null;break;}
           const p=at(got.m,...centre);moved+=Math.hypot(p[0]-centre[0],p[1]-centre[1]);this.fix=after(got.m,this.fix);v=view(out.surface,out.state,this.fix);centre=v&&v.to(...this.spot);if(!centre)break;
         }
         const good=got&&got.n>=10&&got.n>.5*got.of&&got.off<.8;this.want=!!good&&key===null&&order[0].d>OTHER;
         if(good&&v&&centre&&key!==null&&order[0].d>OTHER){const l=this.look(image,v,key);if(l&&l.spots.length>=LEAST){this.looks.push(l);if(this.looks.length>LOOKS)this.looks.splice(1,1)[0].image.mat.delete();}else l?.image.mat.delete();}
       }
-      if(got)this.held=Math.min(30,this.held+1);else{this.held=0;this.fix=this.fix.map((q,i)=>SAME[i]+(q-SAME[i])*FAST);v=view(out.surface,out.state,this.fix);}
+      this.lately=got?8:Math.max(0,(this.lately||0)-1);if(got)this.held=Math.min(30,this.held+1);else{this.held=0;this.fix=this.fix.map((q,i)=>SAME[i]+(q-SAME[i])*FAST);v=view(out.surface,out.state,this.fix);}
       this.last=v;this.info={n:got?.n||0,off:got?.off||0,moved,looks:this.looks.length,calm:this.calm,pairs:this.matches.length};
       return {state:out.surface.kind==='plane'?Surface.multiply([...this.fix,0,0,1],out.state):[...out.state.slice(0,12),...this.fix],sure:!!got,moved};
     }
@@ -163,7 +165,7 @@
         let better=false;for(let k=0;k<4&&!better;k++){const d=Surface.solve(M.map((m,j)=>m.map((v,i)=>i===j?v*(1+lambda):v)));if(!d||!d.every(Number.isFinite)){lambda*=8;continue;}const q=t.map((v,i)=>v+Math.max(-.25,Math.min(.25,d[i]))),f=run(q),c=f?cost(f,q):Infinity;if(c<now){better=now-c>1e-3*now;t=q;e=f;now=c;lambda/=5;if(!better)round=99;break;}lambda*=8;}
         if(!better)break;
       }
-      const off=e.filter(Boolean).map(d=>Math.hypot(...d)).sort((a,b)=>a-b);return {t,off:off[off.length>>1],n:off.length,pairs:use.length,before,now};
+      const off=e.filter(Boolean).map(d=>Math.hypot(...d)).sort((a,b)=>a-b);return {t,far:Math.max(...t.map((v,i)=>Math.abs(v)/spread[i])),share:e.filter((d,i)=>d&&Math.hypot(...d)<1.5).length/rows.length,off:off[off.length>>1],n:off.length,pairs:use.length,before,now};
     }
     /** The shape was measured again: say anew where each earlier picture has the spot. */
     settle(seen){

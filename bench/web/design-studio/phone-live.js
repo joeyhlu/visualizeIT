@@ -669,6 +669,8 @@
       this.outline=r.outline;this.outline.sure=round?round.sure:null;this.outline.stands=round&&[round.axis[0]*Math.cos(round.tilt),round.axis[1]*Math.cos(round.tilt),Math.sin(round.tilt)];this.body=likely!==null&&!r.outline.quad?round:null;if(!this.body&&round&&round.sure>.1&&!r.outline.quad&&Surface.bandOf(Surface.cylinderFrom({...this.size,...round}),data.mask,data.width))this.maybe=round;this.anchor={n:this.home,m:[1,0,0,0,1,0]};this.traced=[];this.scale=this.sat=this.leant=null;this.pin=this.spot=null;this.first=this.heft(data);this.mask={mask:data.mask,width:data.width};
       // A design belongs on the side of a cup, not over its opening.
       const cup=this.body||this.maybe,rim=cup?.rim;this.rim=rim||null;
+      // What was tapped is no opening: the seat of a chair can look like one.
+      if(this.rim&&!this.body){const [x,y]=r.outline.point;if((x-rim.at[0])*rim.axis[0]+(y-rim.at[1])*rim.axis[1]<0)this.rim=null;}
       if(this.rim&&!this.body){const [x,y]=rim.at,[a,b]=rim.axis,k=data.width/this.size.width,side=data.mask.slice();for(let i=0;i<side.length;i++)if((i%data.width/k-x)*a+(Math.floor(i/data.width)/k-y)*b<0)side[i]=0;this.mask.side=side;}
       this.send({type:'tap',n:this.home,mask:data.mask,wide:data.width,outline:r.outline});const out=this.fitted(this.choose(r));this.replay(out);return this.out=out;
     }
@@ -682,7 +684,7 @@
       if(r?.valid&&this.keyed!==null){const tap=this.at(r,this.outline.point);if(tap)this.send({type:'spot',n:this.keyed,tap});}
       const chosen=this.choose(r,sure);if(chosen.valid&&['room','guess','nearby'].includes(chosen.by))this.keep(chosen);const out=this.out=this.fitted(chosen);out.key=this.keyed;
       // Tells the drawing apart from the camera's movement when the place itself was corrected.
-      const base=`${out.by}|${this.map?.serial}`;const changed=out.valid&&(this.based?.base!==base||this.based.map!==this.map||this.based.fit!==this.fit),flow=changed||this.grip?this.passed(out):null;if(changed){this.based={base,map:this.map,fit:this.fit};this.corrected++;out.flow=flow;}
+      const base=`${out.by}|${this.map?.serial}`;const changed=out.valid&&(this.based?.base!==base||this.based.map!==this.map||this.based.fit!==this.fit),flow=out.valid&&(changed||this.grip)?this.passed(out):null;if(changed){this.based={base,map:this.map,fit:this.fit};this.corrected++;out.flow=flow;}
       this.tighten(out,flow);out.corrected=this.corrected;if(out.valid){out.gain=this.light(frame.gray,out);out.lean=this.lean;}return out;
     }
     /** Take out what is left of a slide, by the look of the object itself under the design. */
@@ -729,15 +731,16 @@
         const {P,d,r}=s.data,away=P.map((v,i)=>v-e[i]),far=Math.hypot(...away),side=unit(Surface.cross(d,away)),out=unit(away.map((v,i)=>v-dot(away,d)*d[i]));spread=[.1,.12,.15];
         make=([p,q,b])=>{const k=Math.exp(p),R=r*k*Math.exp(b),c=Math.cos(q),t=Math.sin(q),turned=d.map((v,i)=>v*c+(side[(i+1)%3]*d[(i+2)%3]-side[(i+2)%3]*d[(i+1)%3])*t);return {...s,data:{...s.data,P:away.map((v,i)=>e[i]+v*k+out[i]*(R-r*k)),d:turned,r:R}};};
       }
-      let got=g.measure(make,spread,seen);
+      let got=g.measure(make,spread,seen);const o=this.map.shape?.kind==='round'&&!this.map.shape.rough?this.map.shape.notes.round:null,firm=!!o&&o[0]<.03&&o[2]>.5&&this.map.shape.notes.even>.9;      // its outlines leave no doubt that it is round
       if(s.kind==='round'){
         // Something that only looks round, such as the toe of a shoe, is measured far better as a bent side.
-        const {P,d,r}=s.data,v=beam(size,c0,[x,y]),hit=front(s.data,e,v);if(hit&&got&&got.n>=40&&got.now>(this.bends?.5:.8)*got.n){
+        const {P,d,r}=s.data,v=beam(size,c0,[x,y]),hit=front(s.data,e,v);if(hit&&got&&!firm&&got.n>=40&&got.now>(this.bends?.5:.8)*got.n){
           const far=f0(c0,v,gap(hit,e)),foot=dot(hit.map((q,i)=>q-P[i]),d),out=unit(hit.map((q,i)=>q-P[i]-d[i]*foot)),m=[0,1,2].map(i=>c0[i*3]*out[0]+c0[i*3+1]*out[1]+c0[i*3+2]*out[2]),q=[(x-size.width/2)/size.f,(y-size.height/2)/size.f,1],D=dot(m,q),k=g.reach/size.f,wide=[.12,.5*k/.12,.5*k/.12,4*BENT,4*BENT,4*BENT];
           const bent=t=>this.sheet(s,far/(1+t[0]),[m[0]/D*k+t[1],m[1]/D*k+t[2],...t.slice(3)]),other=g.measure(bent,wide,seen);if(other&&other.now<(this.bends?1.2:.7)*got.now){this.bends=true;got=other;make=bent;}else this.bends=false;
         }
       }
-      const made=got?make(got.t):s;g.calm=!!got&&got.off<1.5&&got.pairs>1;this.better={from:s,map:this.map,count:g.count,made,got};g.settle(n=>seen(made,n));return made;
+      // What a shiny side shows is not on it: seen from several places it fits no shape at all, or one far from the outline's.
+      if(got)g.blind=got.share<(g.blind?.85:.7)||got.far>(firm?2.5:5);const made=got&&!g.blind?make(got.t):s;g.calm=!!got&&got.off<1.5&&got.pairs>1;this.better={from:s,map:this.map,count:g.count,made,got};g.settle(n=>seen(made,n));return made;
     }
     /** Whether the print, taken over some frames, has the tapped spot somewhere else than `other`. Trembling print is
      *  still right on average, and a first guess that is far from it is worse. */
@@ -804,7 +807,8 @@
       const made=place({...this.size,f:this.map.f},this.improve(this.settled(s)),s.camera,c);if(!made)return null;
       // Few sides seen: a body that leans quite another way than all else says is not measured yet.
       const lean=this.body?.stood?this.body.tilt:this.leant,odd=s.kind==='round'&&s.views<5&&lean!=null&&made.start&&Math.abs(Math.asin(Math.max(-1,Math.min(1,made.start[7])))-lean)>.3;
-      return {...made,rough:s.rough||odd,hidden:!made.state};
+      // Bowls and cups have no flat side.
+      const flat=s.kind==='flat'&&!!this.body&&!this.grip?.calm;return {...made,rough:s.rough||odd||flat,hidden:!made.state};
     }
     /** The flat side the room found, moved nearer or farther when the print clearly went another way: on a chair
      *  the seat can win over the back that was tapped. */
@@ -821,6 +825,7 @@
       this.watchHand(r,room);this.trace(r);if(this.moved)return r?.valid?{...r,by:'print'}:this.answer(null,'searching');
       // The print leads from the first moment, when the lean was only a guess. With a better one its surface is wrong.
       const bent=this.body?.stood&&r?.valid&&r.surface.kind==='cylinder'&&Math.abs(Math.asin(Math.max(-1,Math.min(1,r.surface.start[7])))-this.body.tilt)>.1;
+      if(this.grip?.blind&&room?.state)r=null;
       if(this.shaky(r)||bent){const other=room?.state&&!room.rough?room:this.map&&this.follower.camera?this.guess():null;if(other?.state&&!this.apartFrom(r,other))r=null;}
       if(room&&!room.rough&&r?.valid&&this.agreed<AGREED&&this.map.shape.views<5&&!this.map.shape.sure){
         // The print is right while it lasts. The room takes over once both say the same,

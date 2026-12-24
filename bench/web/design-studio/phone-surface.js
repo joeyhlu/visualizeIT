@@ -155,7 +155,8 @@
       if(span(ring)>.88*best.m&&area>.46*span(flat)){
         const {c,s,u,v}=best,x=c*u-s*v,y=s*u+c*v,q=add(p,add(scale(right,x),scale(down,y)));
         const R=add(scale(right,c),scale(down,s)),B=add(scale(right,-s),scale(down,c)),at=[f*q[0]/q[2]+width/2,f*q[1]/q[2]+height/2];
-        return {right:R,down:B,at,size:.82*Math.min(best.w,best.h)/q[2]};
+        // Its middle, unless that is far from the tap: then it is only a part that happens to have straight sides from here.
+        if(Math.hypot(at[0]-px,at[1]-py)<.3*f*Math.min(best.w,best.h)/q[2])return {right:R,down:B,at,size:.82*Math.min(best.w,best.h)/q[2]};
       }
     }
     // Any other shape: a square inside the outline where the tap was. It moves only as far as it takes to have room, because
@@ -166,9 +167,9 @@
     for(let i=-reach;i<=reach;i++)for(let j=-reach;j<=reach;j++){
       const u=i*.05*most,v=j*.05*most;if(!on(u,v))continue;let low=0,high=2*most;
       for(let step=0;step<7;step++){const size=(low+high)/2;let n=0;for(let a=-4;a<=4;a++)for(let b=-4;b<=4;b++)n+=on(u+a*size/8,v+b*size/8);if(n>=79)low=size;else high=size;}
-      spots.push({size:low,u,v});
+      const q=add(p,add(scale(right,u),scale(down,v)));spots.push({size:low,u,v,shown:low/q[2],off:Math.hypot(q[0]/q[2]-p[0],q[1]/q[2]-p[1])});
     }
-    const roomy=.6*Math.max(0,...spots.map(q=>q.size));let best=null;for(const q of spots){q.score=Math.min(q.size,roomy)*1.5+.1*q.size-Math.hypot(q.u,q.v);if(!best||q.score>best.score)best=q;}
+    const roomy=.6*Math.max(0,...spots.map(q=>q.shown));let best=null;for(const q of spots){q.score=Math.min(q.shown,roomy)*1.5+.1*q.shown-q.off-4*Math.max(0,q.off-.3*q.shown);if(!best||q.score>best.score)best=q;}
     if(!best||!(best.size>0))return {right,down,at:[px,py]};
     const q=add(p,add(scale(right,best.u),scale(down,best.v)));return {right,down,at:[f*q[0]/q[2]+width/2,f*q[1]/q[2]+height/2],size:.94*best.size/q[2]};
   }
