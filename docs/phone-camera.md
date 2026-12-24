@@ -273,6 +273,10 @@ came from these clips. With it the design is more than 150 pixels off 1.3% of th
 bottles and shoes, against 2.6%; the share within 15 pixels stayed the same (76%). Results
 differ from run to run by a few points.
 
+In the real page, in an emulated iPhone, the book, bottle, shoe and cereal box were typically
+1 to 8 pixels off. A mug was typically 4 to 7 pixels off in four of five runs, and in one it
+went 90 pixels off for about a second.
+
 Not solved: on laptops the design still slides 60 to 140 pixels in the first seconds, until
 the screen has been measured apart from the keyboard. Clear square bottles, the dark
 grip of a camera, and outlines that take in a neighbouring object can still slide.
