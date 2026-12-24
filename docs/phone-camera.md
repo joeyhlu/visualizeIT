@@ -69,9 +69,14 @@ and twist to turn.
 3. `phone-tracker.js` straightens the design to the object's edges and follows
    the object's own print. It leads until the room is known and agrees, and
    whenever the object itself is moved by hand.
-4. `phone-camera.js` shows a camera frame together with the result for that same
+4. `phone-grip.js` takes out what is left of a slide. It keeps the look of the object
+   around the design from the tapped picture (and a few later ones, for other sides),
+   warps it to how it should look now, and measures in the same frame how far the
+   object really is from there. The same marks, seen in key frames from several
+   sides, give the real curve of the side under the design (the surface kind `sheet`).
+5. `phone-camera.js` shows a camera frame together with the result for that same
    frame. Poses are never smoothed, because averaging made the design slide.
-5. When neither the room nor the object can be recognised, the design is hidden.
+6. When neither the room nor the object can be recognised, the design is hidden.
    It comes back in the same place when they are seen again. The tapped side is
    the only side that carries the design.
 
@@ -93,6 +98,9 @@ How the design is made to look right:
   through. The design is otherwise opaque by default.
 - **No holes.** Outlines of boxes and books often miss a piece of the print. When the
   rest is nearly the full simple shape, the bites are filled (`whole`).
+- **Same place on a better shape.** When the shape is measured again, the design keeps
+  its middle, size and turn in the tapped picture (`keep` in `phone-overlay.js`). Only its
+  lean and bend change. Placing it afresh made it jump by up to 100 of 1080 pixels.
 - **No wobble.** The map is corrected about once a second. That correction alone glides
   in over a second or so (`Settle`), and rides along with the picture meanwhile
   (`flow`). The camera's own movement always shows at once. Print that trembles against
@@ -118,8 +126,18 @@ Things to keep when changing this:
   the map must stay free to move away from the usual lens (`belief`).
 - Phones change the exposure all the time. Corners are followed in a picture
   without its local brightness (`even`), or plain scenes are lost in one frame.
+- Measure slides, not stills: compare the middle of the design with the same spot of
+  the object over the whole clip, in the page itself. A depth or tilt that is a little
+  wrong shows as a slow slide and nothing else.
+- Reflections move on their own. `Grip.blind` and `wayward` keep the design from
+  following them; `adrift` is the opposite case, a badly measured room.
+- The mapper is a second or two behind on a phone. It sends each new key frame's
+  place at once (`quick`), before the whole map is worked over, or a quick walk runs
+  off the map.
 - After a loss, a few chance matches must not place the camera (`enough`,
-  `near`), or the design comes back in the wrong place.
+  `near`), or the design comes back in the wrong place. A return is also checked
+  against a second key frame (`confirmed`). Things with little print are found again by
+  how the whole picture looks (`resembles`).
 
 The room must have something to follow. Still weak: cups filmed from almost
 straight above, strongly curved seats, and clear glasses on a plain cloth, where the
@@ -214,6 +232,7 @@ node --test tools/test_phone_selection.js tools/test_design_studio_engine.js
 node tools/test_phone_tracker.js
 node tools/test_phone_live.js
 node tools/test_phone_look.js
+node tools/test_phone_grip.js
 ```
 
 `tools/check_phone_camera_browser.js` preserves the earlier frozen-flow regression
