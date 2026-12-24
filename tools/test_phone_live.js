@@ -68,7 +68,7 @@ function cup({rx=60,ry=24,base=48,tall=120,handle=true}={}){
   }
   return m;
 }
-function shapes({rimOf,turnedLike}){
+function shapes({rimOf,turnedLike,Live}){
   for(const handle of [false,true]){
     const rim=rimOf(cup({handle}),W,[0,1],W);assert(rim?.sure,'a cup is known by its rim, with a handle and without');
     assert(Math.abs(rim.axis[0])<.06,'the handle does not tip the cup');assert(Math.abs(rim.at[1]-184)<10&&Math.abs(rim.at[0]-180)<8,'the near side of the rim is found');
@@ -85,6 +85,12 @@ function shapes({rimOf,turnedLike}){
   assert(Math.hypot(lay(false).at[0]-spot[0],lay(false).at[1]-spot[1])<30,'a design stays near the tap');
   const centre=S.layOn(n,size,{point:[185,215],box:[120,140,240,300]},box,W);assert(Math.hypot(centre.at[0]-180,centre.at[1]-220)<12,'a tap near the middle puts it in the middle');
   assert(Math.hypot(lay(true).at[0]-spot[0],lay(true).at[1]-spot[1])<16&&lay(true).size>0,'a design on show does not wander to the middle');
+
+  // A newly measured shape that would throw the design off the marks it is held by is not believed.
+  const held=Object.create(Live.prototype),I=[1,0,0,0,1,0,0,0,1],flat={kind:'flat',data:{n:[0,0,1],d:5},corners:[[120,140],[240,140],[240,300],[120,300]],camera:[...I,0,0,0]};
+  Object.assign(held,{size:{width:W,height:H},first:{area:120*160},outline:{point:[180,220]},grip:{info:{n:30}},out:{valid:true,grip:true,surface:{kind:'plane',width:W,height:H},state:I}});
+  const denied=(x,n=30)=>{held.follower={camera:[...I,x,0,0]};held.grip.info.n=n;return held.denies({f:400,shape:flat});};        // it would move the design by 80 x
+  assert(!denied(.2),'a small correction is taken');assert(denied(1.5),'a shape that puts the design elsewhere is refused');assert(!denied(1.5,4),'without marks nothing speaks against it');
   console.log('Cups, bowls and places on the object passed.');
 }
 
