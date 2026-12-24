@@ -560,7 +560,7 @@
     // 240 had one. It also shows the lean better than the bottom does.
     const rim=rimOf(mask,wide,v,width),cup=rim?.sure;
     if(cup)return {sure:Math.max(sure,.7),rim,tilt:Math.asin(Math.min(.85,rim.deep)),axis:rim.axis,left:rim.left,right:rim.right,low:to(mid,y),x};
-    return {sure,rim,tilt:Math.asin(Math.min(.85,.35+.42*Math.max(0,sag))),axis:v,left:to(mid-half,y),right:to(mid+half,y),low:to(mid,y),x};
+    return {sure,rim,tilt:Math.asin(Math.min(.76,.35+.42*Math.max(0,sag))),axis:v,left:to(mid-half,y),right:to(mid+half,y),low:to(mid,y),x};
   }
   /** The rim of a cup seen from above, in pixels of a picture `width` wide, or null for things with a neck. The outline
    *  ends in the far side of the rim, half an ellipse. That gives the near side `at`, the `axis` of the cup, how far it
