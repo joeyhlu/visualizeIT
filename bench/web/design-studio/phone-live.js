@@ -634,7 +634,7 @@
     constructor(cv,send){this.cv=cv;this.send=send;this.print=new PhoneTracker.Tracker(cv);this.follower=null;this.corrected=0;this.based=null;this.reset();}
     reset(){this.follower?.close();this.follower=null;this.print.reset();this.map=null;this.clear();this.send({type:'reset'});}
     /** Forget the object, not the room. */
-    clear(){this.grip?.close();this.tapped?.mat.delete();for(const q of this.film||[])q.image.mat.delete();Object.assign(this,{grip:null,tapped:null,film:null,stage:null,point:null,better:null,bends:false,outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,apart:0,moved:false,gain:1,lean:[0,0],before:null,fit:null,body:null,drum:null,kept:null,where:null,doubt:0,steps:null,mean:null,left:false,tremble:0,trembles:false});}
+    clear(){this.grip?.close();this.tapped?.mat.delete();for(const q of this.film||[])q.image.mat.delete();Object.assign(this,{grip:null,tapped:null,film:null,stage:null,point:null,better:null,bends:false,outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,parted:0,apart:0,moved:false,gain:1,lean:[0,0],before:null,fit:null,body:null,drum:null,kept:null,where:null,doubt:0,steps:null,mean:null,left:false,tremble:0,trembles:false});}
     close(){this.clear();this.sharper({});this.follower?.close();this.follower=null;this.print.close();}
     /** Drop the object but stay in the room. */
     forget(){if(!this.follower)return this.reset();this.print.reset();this.clear();if(this.map)this.map.shape=null;this.send({type:'forget'});}
@@ -740,7 +740,7 @@
         const {P,d,r}=s.data,away=P.map((v,i)=>v-e[i]),far=Math.hypot(...away),side=unit(Surface.cross(d,away)),out=unit(away.map((v,i)=>v-dot(away,d)*d[i]));spread=[.1,.12,.15];
         make=([p,q,b])=>{const k=Math.exp(p),R=r*k*Math.exp(b),c=Math.cos(q),t=Math.sin(q),turned=d.map((v,i)=>v*c+(side[(i+1)%3]*d[(i+2)%3]-side[(i+2)%3]*d[(i+1)%3])*t);return {...s,data:{...s.data,P:away.map((v,i)=>e[i]+v*k+out[i]*(R-r*k)),d:turned,r:R}};};
       }
-      let got=g.measure(make,spread,seen);const o=this.map.shape?.kind==='round'&&!this.map.shape.rough?this.map.shape.notes.round:null,firm=!!o&&o[0]<.03&&o[2]>.5&&this.map.shape.notes.even>.9;      // its outlines leave no doubt that it is round
+      let got=g.measure(make,spread,seen);const o=this.map.shape?.kind==='round'&&!this.map.shape.rough?this.map.shape.notes.round:null,rises=s.data.d?Math.asin(Math.max(-1,Math.min(1,Math.abs(c0[6]*s.data.d[0]+c0[7]*s.data.d[1]+c0[8]*s.data.d[2])))):0,stands=!!this.body?.stood&&Math.abs(rises-Math.abs(this.body.tilt))<.15,firm=!!o&&o[0]<.03&&this.map.shape.notes.even>.9&&(o[2]>.5||stands);      // its outlines leave no doubt that it is round
       if(s.kind==='round'){
         // Something that only looks round, such as the toe of a shoe, is measured far better as a bent side.
         const {P,d,r}=s.data,v=beam(size,c0,[x,y]),hit=front(s.data,e,v);if(hit&&got&&!firm&&got.n>=40&&got.now>(this.bends?.5:.8)*got.n){
@@ -749,7 +749,7 @@
         }
       }
       // What a shiny side shows is not on it: seen from several places it fits no shape at all, or one far from the outline's.
-      if(got)g.blind=got.share<(g.blind?.85:.7)||got.far>(firm?2.5:5);const made=got&&!g.blind?make(got.t):s;g.calm=!!got&&got.off<1.5&&got.pairs>1;this.better={from:s,map:this.map,count:g.count,made,got};g.settle(n=>seen(made,n));return made;
+      if(got)g.blind=got.share<(g.blind?.85:.7)||got.far>(firm?g.blind?1.5:2.5:5);const made=got&&!g.blind?make(got.t):s;g.calm=!!got&&got.off<1.5&&got.pairs>1;this.better={from:s,map:this.map,count:g.count,made,got};g.settle(n=>seen(made,n));return made;
     }
     /** Whether the print, taken over some frames, has the tapped spot somewhere else than `other`. Trembling print is
      *  still right on average, and a first guess that is far from it is worse. */
@@ -815,7 +815,7 @@
       const s=this.map?.shape,c=this.follower.camera;if(!s||!c||this.moved)return null;
       const made=place({...this.size,f:this.map.f},this.improve(this.settled(s)),s.camera,c);if(!made)return null;
       // Few sides seen: a body that leans quite another way than all else says is not measured yet.
-      const lean=this.body?.stood?this.body.tilt:this.leant,odd=s.kind==='round'&&s.views<5&&lean!=null&&made.start&&Math.abs(Math.asin(Math.max(-1,Math.min(1,made.start[7])))-lean)>.3;
+      const lean=this.body?.stood?this.body.tilt:this.leant,odd=s.kind==='round'&&s.views<5&&lean!=null&&made.surface.kind==='cylinder'&&Math.abs(Math.asin(Math.max(-1,Math.min(1,made.start[7])))-lean)>.3;
       // Bowls and cups have no flat side.
       const flat=s.kind==='flat'&&!!this.body&&!this.grip?.calm;return {...made,rough:s.rough||odd||flat,hidden:!made.state};
     }
@@ -840,8 +840,9 @@
         // The print is right while it lasts. The room takes over once both say the same,
         // or once the object's shape is known from many sides.
         const a=this.at(r,this.outline.point),b=room.state&&this.at({surface:room.surface,state:room.state},this.outline.point),box=this.outline.box;
-        const near=a&&b&&Math.hypot(a[0]-b[0],a[1]-b[1])<.03*Math.min(box[2]-box[0],box[3]-box[1]);this.agreed=near?this.agreed+1:0;
-        if(this.agreed<AGREED&&!(this.body&&r.surface.kind==='plane'))return {...r,by:'print'};
+        const near=a&&b&&Math.hypot(a[0]-b[0],a[1]-b[1])<.03*Math.min(box[2]-box[0],box[3]-box[1]);this.agreed=near?this.agreed+1:0;this.parted=near?Math.max(0,this.parted-1):Math.min(40,this.parted+1);
+        // What is seen in a shiny side moves on its own: a print that keeps leaving the object is such a reflection.
+        if(this.agreed<AGREED&&this.parted<8&&!(this.body&&r.surface.kind==='plane'))return {...r,by:'print'};
       }
       if(room&&!room.rough){
         // The outline shows best where something round is, the room how far it has turned.

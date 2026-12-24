@@ -380,7 +380,7 @@
   }
   function readFrame(timestamp){const frame=grab(timestamp);if(!frame)return false;commit(frame);return true;}
   /** The surroundings of the design, twice as sharp as the rest: a slide shows there first. */
-  const SHARP=2,SHARPEST=340;let sharpCanvas=null;
+  const SHARP=2,SHARPEST=440;let sharpCanvas=null;
   function sharpPart(canvas,near,most=SHARPEST){
     if(!near)return null;const {width,height}=tracking,k=Math.min(SHARP,most/Math.max(near.width,near.height),canvas.width/width);if(k<1.1)return null;
     const w=Math.round(near.width*k),h=Math.round(near.height*k),c=sharpCanvas||=document.createElement('canvas');if(c.width<w)c.width=w;if(c.height<h)c.height=h;

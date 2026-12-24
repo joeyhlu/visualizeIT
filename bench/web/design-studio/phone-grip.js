@@ -14,6 +14,7 @@
   const OTHER=.13;                 // how differently the spot must be seen before it is worth another picture
   const SPOTS=50;                  // marks compared in each
   const LEAST=6;                   // marks that must agree
+  const ENOUGH=20;                 // marks wanted before the surroundings are left out
   const PAIRS=60,MOST=18;          // pairs of pictures whose marks are remembered, and those used to measure the shape
   const GREY=900;                  // how much grey values differ between two pictures of the same thing, squared and summed over a mark
   const FAST=.94;                  // how quickly a correction fades that nothing on the object bears out, per frame
@@ -50,7 +51,10 @@
     /** `image` is the tapped picture, key frame n, `mask` the outline found in it, `spot` where the design is. */
     start(image,{n,mask,wide,spot,reach}){
       this.close();Object.assign(this,{mask,wide,spot,reach,fix:SAME,last:null,held:0,base:null,matches:[],calm:false,blind:false,lately:0});
-      const same=(x,y)=>[x,y];this.looks.push(this.look(image,{to:same,from:same},n));this.last=this.looks[0].v;
+      const same=(x,y)=>[x,y];let l=null;
+      // Little to see under the design: what is next to it on the object moves with it.
+      for(let k=1;k<2.1;k*=1.4){this.reach=k*reach;const q=this.look(image,{to:same,from:same},n);if(!q)break;l?.image.mat.delete();l=q;if(l.spots.length>=ENOUGH)break;}
+      if(l){this.looks.push(l);this.last=l.v;}
     }
     inside(x,y){
       const k=this.wide/this.width,tall=this.mask.length/this.wide;if(Math.hypot(x-this.spot[0],y-this.spot[1])>this.reach)return false;
@@ -98,8 +102,8 @@
     /** The turn, stretch and shift that the marks agree on, on top of `fix`, or null. A large correction has to be borne
      *  out by the marks, more so once the shape is measured (`calm`). */
     agree(rows,centre,fix,calm=this.calm){
-      if(rows.length<4)return null;const r=this.reach,[X,Y]=centre,back=undo(fix),from=at(back,X,Y),had=[X-from[0],Y-from[1],(fix[0]-1)*r,fix[1]*r,fix[3]*r,(fix[4]-1)*r];
-      const loose=calm?[5,5,.05*r,.05*r,.05*r,.05*r]:[60,60,.3*r,.3*r,.3*r,.3*r];let a=[0,0,0,0,0,0],n=0,off=0,M=null;
+      if(rows.length<LEAST)return null;const r=this.reach,[X,Y]=centre,back=undo(fix),from=at(back,X,Y),had=[X-from[0],Y-from[1],(fix[0]-1)*r,fix[1]*r,fix[3]*r,(fix[4]-1)*r];
+      const loose=calm?[5,5,.05*r,.05*r,.05*r,.05*r]:[60,60,.12*r,.12*r,.12*r,.12*r];let a=[0,0,0,0,0,0],n=0,off=0,M=null;
       const mid=k=>{const s=rows.map(q=>q[k]).sort((a,b)=>a-b);return s[s.length>>1];};a[0]=mid('dx');a[1]=mid('dy');
       const T=rows.map(q=>[(q.x-X)/r,(q.y-Y)/r]);
       for(const limit of [9,6,4,3,3,3]){
@@ -109,9 +113,10 @@
           const jx=[1,0,u,v,0,0],jy=[0,1,0,0,u,v],px=w*(A*q.dx+B*q.dy),py=w*(B*q.dx+C*q.dy);
           for(let j=0;j<6;j++){const ax=w*(jx[j]*A+jy[j]*B),ay=w*(jx[j]*B+jy[j]*C);for(let k=0;k<6;k++)M[j][k]+=ax*jx[k]+ay*jy[k];M[j][6]+=jx[j]*px+jy[j]*py;}
         });
-        if(n<4||n<.3*rows.length)return null;const sure=(M[0][0]+M[1][1])/2-Math.hypot((M[0][0]-M[1][1])/2,M[0][1]);if(sure<3)return null;
+        if(n<LEAST||n<.3*rows.length)return null;const sure=(M[0][0]+M[1][1])/2-Math.hypot((M[0][0]-M[1][1])/2,M[0][1]);if(sure<3)return null;
         for(let j=0;j<6;j++){const k=1/loose[j]**2;M[j][j]+=k;M[j][6]-=k*had[j];}a=Surface.solve(M);if(!a)return null;
       }
+      if(Math.sqrt(off/n)>.5+.02*n)return null;         // a few marks that hardly agree: reflections, or the end of the object
       return {n,of:rows.length,off:Math.sqrt(off/n),m:[1+a[2]/r,a[3]/r,a[0]-(a[2]*X+a[3]*Y)/r,a[4]/r,1+a[5]/r,a[1]-(a[4]*X+a[5]*Y)/r],a};
     }
     /** Correct where `out` has the design in this picture. `base` changes when the shape or the map was measured again,
