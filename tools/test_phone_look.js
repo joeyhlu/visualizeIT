@@ -1,0 +1,59 @@
+// Whether a design looks as if it belongs to the object: round things told from boxes by their outline, a place
+// that fits the object, the light of the scene, and corrections that glide instead of jump. All on drawn scenes.
+// Needs the pinned OpenCV.js: python -m tools.phone_runtime --prepare
+'use strict';
+const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
+const web=path.join(__dirname,'..','bench','web','design-studio'),S=require(path.join(web,'phone-surface.js')),Light=require(path.join(web,'phone-light.js'));
+const file=path.join(__dirname,'..','.cache','phone-camera-runtime','v2','opencv.js'),W=360,H=480;
+const blank=()=>new Uint8Array(W*H),fill=inside=>{const m=blank();for(let y=0;y<H;y++)for(let x=0;x<W;x++)if(inside(x,y))m[y*W+x]=255;return m;};
+/** A bottle seen from a little above: a neck, shoulders, and a body on a curved foot. */
+const bottle=fill((x,y)=>{const a=Math.abs(x-180);if(y<90||y>400)return false;if(y<170)return a<18;if(y<210)return a<18+42*(y-170)/40;return a<60&&y<370+28*Math.sqrt(Math.max(0,1-(a/60)**2));});
+const box=fill((x,y)=>x>110&&x<250&&y>120&&y<360);
+
+function outlines(cv){
+  const {roundness,Live}=require(path.join(web,'phone-live.js')),b=roundness(cv,bottle,W,W),q=roundness(cv,box,W,W);
+  assert(b.sure>.6,'a bottle is taken for round from its outline alone');assert(q.sure<.6,'a book is not');
+  assert(Math.abs(b.left[0]-120)<4&&Math.abs(b.right[0]-240)<4,'its sides are the sides of its body');
+  const drum=S.cylinderFrom({width:W,height:H,...b}),band=S.bandOf(drum,bottle,W);assert(band,'the body has a straight part');
+  const [top,foot]=band.map(h=>drum.project([0,h],drum.start)[1]);assert(top>185&&foot<415&&foot-top>110,`the design stays on the body, off the neck: ${top} to ${foot}`);
+  assert.equal(S.bandOf(drum,fill((x,y)=>Math.hypot(x-180,y-300)<20),W),null,'where nothing is straight there is no place');
+  // The next measurement finds another band. The design must not climb or drop for that.
+  const live={pin:null,outline:{point:[180,300]}},steady=(g,range)=>Live.prototype.steady.call(live,g,range),mid=r=>(r[0]+r[1])/2,r=drum.radius;
+  steady(drum,[-1.05*r,1.05*r]);const kept=steady(drum,[-1.6*r,.9*r]);assert(Math.abs(mid(kept))<.06*r,'the design keeps its height on the object');
+  const moved=steady(drum,[1.5*r,3.5*r]);assert.deepEqual(moved,[1.5*r,3.5*r],'unless that place is no longer on it');
+}
+
+function flat(){
+  // A square board turned 40 degrees to the side: what is laid on it must be a square on the board, not in the picture.
+  const f=384,t=40*Math.PI/180,n=[Math.sin(t),0,Math.cos(t)],across=[Math.cos(t),0,-Math.sin(t)],see=(u,v)=>{const p=[across[0]*u,v,3+across[2]*u];return [f*p[0]/p[2]+W/2,f*p[1]/p[2]+H/2];};
+  const back=S.invert(S.quadMap([[0,0],[1,0],[1,1],[0,1]],[see(-.8,-.8),see(.8,-.8),see(.8,.8),see(-.8,.8)])),mask=fill((x,y)=>{const p=S.apply(back,x,y);return p&&p[0]>0&&p[0]<1&&p[1]>0&&p[1]<1;});
+  const lay=S.layOn(n,{width:W,height:H,focal:f},{point:see(.1,.1)},mask,W),middle=see(0,0);
+  assert(Math.hypot(lay.at[0]-middle[0],lay.at[1]-middle[1])<4,'the design sits in the middle of the board');
+  assert(Math.abs(S.dot(lay.right,lay.down))<1e-6&&Math.abs(S.dot(lay.right,n))<1e-6&&Math.abs(S.dot(lay.down,n))<1e-6,'square, and flat on the board');
+  assert(Math.abs(Math.abs(lay.down[1])-1)<.03,'and true to its edges');
+  const depth=3*(1/((lay.at[0]-W/2)/f*Math.tan(t)+1));assert(Math.abs(lay.size*depth-.82*1.6)<.08,`about four fifths of its width: ${lay.size*depth}`);
+}
+
+function light(){
+  // A grey room under a warm lamp, brighter on the left. White paper would look warm there, and brighter on the left.
+  const scene=(warm,shade)=>{const d=new Uint8ClampedArray(W*H*4);for(let y=0;y<H;y++)for(let x=0;x<W;x++){const g=(box[y*W+x]?.45:.12+.25*((x*7+y*13)%17)/17)*shade(x);for(let c=0;c<3;c++)d[(y*W+x)*4+c]=255*Math.min(1,g*warm[c])**(1/2.2);d[(y*W+x)*4+3]=255;}return Light.measure(d,W,H,box,W,H);};
+  const plain=scene([1,1,1],()=>1),lamp=scene([1.35,1,.6],x=>1.5-x/W);
+  assert(Math.abs(plain.white[0]/plain.white[2]-1)<.05,'grey light leaves white white');assert(lamp.white[0]>1.4*lamp.white[2],'a warm lamp makes it warm');
+  assert(Math.max(...plain.sheet.map(Math.abs))<.05,'even light has no slope');assert(lamp.sheet[0]<-.05,'the design gets darker on the far side of the lamp');
+}
+
+function glide(){
+  // The camera moves the design by 2 a picture. In picture 3 a better measurement puts it 40 to the right.
+  const {Settle}=require(path.join(web,'phone-overlay.js')),settle=new Settle(),seen=[];
+  for(let i=0;i<24;i++){const x=2*i+(i>2?40:0);seen.push(settle.ease(Float32Array.from([x,0,0,0,0,0,1]),i>2?'b':'a')[0]);}
+  assert.deepEqual(seen.slice(0,3),[0,2,4],'the camera shows at once');
+  const steps=seen.slice(1).map((v,i)=>v-seen[i]);assert(Math.max(...steps)<16&&Math.min(...steps)>0,'no jump and no step back');
+  assert(Math.abs(seen.at(-1)-86)<.5,'and it arrives');
+}
+
+async function main(){
+  if(!fs.existsSync(file)){console.log('NOT tested: run python -m tools.phone_runtime --prepare');process.exitCode=1;return;}
+  const cv=require(file);if(!cv.Mat)await new Promise(done=>{cv.onRuntimeInitialized=done;});
+  outlines(cv);flat();light();glide();console.log('Look of the design: outlines, place, light and corrections passed.');
+}
+main().catch(e=>{console.error(e);process.exitCode=1;});

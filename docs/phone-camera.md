@@ -75,6 +75,23 @@ and twist to turn.
    It comes back in the same place when they are seen again. The tapped side is
    the only side that carries the design.
 
+How the design is made to look right:
+
+- **Round from the first moment.** `roundness` reads the tapped outline. A bottle,
+  cup or can gets a curved surface at once, before its shape is measured. How far
+  it leans comes from its print where there is enough, else from the outline.
+- **A place that fits.** On round things the design stays on the straight part
+  (`bandOf`), off the neck and rim. On flat things it lies square and true to the
+  edges (`layOn`). On clothes and shoes it is the largest square inside the outline.
+  Once shown it keeps that place when the shape is measured again (`steady`).
+- **The scene's light.** `phone-light.js` reads the tapped picture for the colour of
+  the light, how it falls off across the object, and the darkest and richest
+  colours around, and `phone-overlay.js` draws with them.
+- **No jumps.** When a better measurement moves the design, that correction alone is
+  eased in (`Settle`). The camera's own movement always shows at once.
+- **Short losses.** For up to two seconds the design moves on with the picture
+  around it (`coast`), then the object is looked for by its outline.
+
 Things to keep when changing this:
 
 - Phones differ. Lenses from .55 to 1.6 of the picture's long side were seen, so
@@ -143,8 +160,19 @@ that followed print only. Every score is a first try on clips not used before.
 | 48 from many phones (uCO3D), share of time the design is missing | 53% | 11% |
 | 32 more from many phones, share of time the design is missing | 69% | 9% |
 
-Judged by eye in strips, the design held properly on 35 of those 48 and 26 of
-those 32. The first row was measured before the changes for other lenses and
+An earlier version of this page said the design held on 35 of those 48 and 26 of
+those 32, judged by eye. That was too generous: it was judged with a small flat
+marker. Drawn at full size with the page's own code, several of them slid. All
+checks since then use that drawing.
+
+With the fitting and light described above, 41 more clips from many phones were
+tried. About 27 held properly on the first try. The faults found there were then
+fixed, and about 33 held, but those 41 are no longer unseen. On 20 iPhone clips the
+design held all the way on 12, against 10 before, and was in the wrong place 1% of
+the time, against 2%. Still weak: plain white cups seen close up, clear glasses cut
+off by the picture, and clothes on a chair whose outline takes in the chair.
+
+The first row was measured before the changes for other lenses and
 exposure, and the 41 iPhone clips used while building scored the same after them
 (77%, then 80%). With pictures at 10 a second and a map three times slower, 19
 iPhone clips scored 68% against 43% before. The uCO3D files do not say which
@@ -163,6 +191,7 @@ python -m unittest tools.test_phone_static
 node --test tools/test_phone_selection.js tools/test_design_studio_engine.js
 node tools/test_phone_tracker.js
 node tools/test_phone_live.js
+node tools/test_phone_look.js
 ```
 
 `tools/check_phone_camera_browser.js` preserves the earlier frozen-flow regression
