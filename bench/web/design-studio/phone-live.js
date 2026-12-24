@@ -217,6 +217,21 @@
     soft(s){
       this.others=this.views.map(k=>this.mapper.edges(k,s));const mine=this.mapper.edges(this.home,s);this.mine=this.at.map(([x,y])=>mine[y*this.w+x]);
     }
+    /** Where the object has an edge between two flat sides, such as a screen above a keyboard or the front and the side of
+     *  a box: which pixels are on the tapped side, and that side. Null when its marks show no such edge. */
+    edge(marks,close){
+      const off=(s,X)=>Math.abs(dot(s.n,X)-s.d),one=marks.length>=20&&flatShape(marks.map(q=>q[1]),marks.map(()=>1),close);if(!one)return null;
+      const rest=marks.filter(q=>off(one,q[1])>close),two=rest.length>=10&&flatShape(rest.map(q=>q[1]),rest.map(()=>1),close);if(!two||Math.abs(dot(one.n,two.n))>.9)return null;
+      if(marks.filter(q=>off(one,q[1])<close||off(two,q[1])<close).length<.74*marks.length)return null;       // a chair has more than two sides, or bent ones
+      const a=this.numbers(one),b=this.numbers(two);if(!a||!b)return null;
+      // Both sides are equally far away along the edge.
+      const d=a.map((v,i)=>v-b[i]),side=(x,y)=>d[0]+d[1]*(x-this.x0)/this.half+d[2]*(y-this.y0)/this.half,here=Math.sign(d[0]),slope=Math.hypot(d[1],d[2]);if(Math.abs(d[0])<.12*slope)return null;
+      const mine=marks.filter(q=>off(one,q[1])<close&&off(two,q[1])>close),other=marks.filter(q=>off(two,q[1])<close&&off(one,q[1])>close);if(mine.length<8||other.length<8)return null;
+      const share=(l,s)=>l.filter(q=>Math.sign(side(...q[0]))===s).length/l.length,up=share(mine,1),down=share(other,1);if(!(up>.85&&down<.15||up<.15&&down>.85))return null;
+      const k=here/slope;return {on:(x,y)=>side(x,y)*here>0,line:[d[1]*k/this.half,d[2]*k/this.half,(d[0]-(d[1]*this.x0+d[2]*this.y0)/this.half)*k],p:(up>.5)===(here>0)?a:b};
+    }
+    /** Look at a part of the object only. */
+    only(on){const at=this.at.filter(p=>on(...p));if(at.length>.15*this.at.length){this.at=at;this.soft(4);}}
     /** `carry(camera)` gives a function from tapped pixel to pixel in that camera, or null where hidden. */
     score(carry){
       const {w,h,at,mine}=this,n=at.length,all=[];
@@ -463,7 +478,8 @@
       const views=this.spread(this.views.map(q=>({...q,camera:this.cam(q.n)})).filter(q=>q.camera),v.map((q,i)=>e[i]+q*depth));
       const look=new Look(this,o,c0,depth),seen=look.views.length;
       // Flat: planes through the measured points, and boards that face the camera, compared with the other pictures.
-      const reach=.3*Math.min(b[2]-b[0],b[3]-b[1]),weigh=q=>Math.exp(-((q[0][0]-px)**2+(q[0][1]-py)**2)/(2*reach*reach))+1e-3,tries=[];let left=inside,share=null;
+      const edge=seen?look.edge(inside,.012*depth):null;let same=inside;if(edge){look.only(edge.on);same=inside.filter(q=>edge.on(...q[0]));}
+      const reach=.3*Math.min(b[2]-b[0],b[3]-b[1]),weigh=q=>Math.exp(-((q[0][0]-px)**2+(q[0][1]-py)**2)/(2*reach*reach))+1e-3,tries=[];let left=same,share=null;if(edge&&look.fine(edge.p))tries.push(edge.p);
       if(this.flat){const p=look.numbers(this.flat);if(look.fine(p))tries.push(p);}
       for(let i=0;i<4&&left.length>=8;i++){
         const s=flatShape(left.map(q=>q[1]),left.map(weigh),.012*depth);if(!s)break;if(i===0)share=s.share;const p=look.numbers(s);if(look.fine(p))tries.push(p);
@@ -510,7 +526,7 @@
       const middle=pick==='round'?round.P:v.map((q,i)=>e[i]+q*(plane.d-dot(plane.n,e))/dot(plane.n,v));this.flat=plane;
       // So well explained by its outlines from many sides, what shows through a clear glass says nothing against it.
       const firm=pick==='round'&&round.rough<.012&&round.turn>.4&&round.used>3&&even>=.9;
-      this.shape={firm,home:o.n,kind:pick,data:pick==='round'?round:plane,board:plane,alike:!!level,corners:c,axis:outline.axis,camera:c0,middle,sure:!!spotted&&!trust&&flat.score>.6,unlike:!!never,rough:!firm&&(!seen||Math.max(roundly,flat.score)<(was&&!this.shape.rough&&this.shape.kind===pick?.28:.4)||pick==='flat'&&sure>ROUND&&!never&&(views.length<5||flat.score<.75)),views:views.length,
+      this.shape={firm,edge:pick==='flat'&&edge?.line||null,home:o.n,kind:pick,data:pick==='round'?round:plane,board:plane,alike:!!level,corners:c,axis:outline.axis,camera:c0,middle,sure:!!spotted&&!trust&&flat.score>.6,unlike:!!never,rough:!firm&&(!seen||Math.max(roundly,flat.score)<(was&&!this.shape.rough&&this.shape.kind===pick?.28:.4)||pick==='flat'&&sure>ROUND&&!never&&(views.length<5||flat.score<.75)),views:views.length,
         notes:{known,inside:inside.length,share,seen,turn:look.turn,flat:flat.score,fine:flat.fine,round:round&&[round.rough,round.used,round.turn,round.k,roundly],boxy,even,up:!!up,spotted:trust,isround:!!outline.round,quad:!!outline.quad}};
     }
     /** Handles and shadows in the outlines make a round thing come out a little too wide. It has to fit inside the
@@ -842,7 +858,12 @@
       // Marks that have held on a flat or gently bent side for a while say more than outlines that a round body also fits, such as those of a pair of shoes.
       const s=map.shape;if(s?.kind==='round'&&!s.alike&&s.board&&(this.lies||=this.flatter(s)))map={...map,shape:{...s,kind:'flat',data:s.board,rough:false}};
       const from=this.map;this.follower.use(map);if(this.denies(map))map={...map,shape:from?.serial===map.serial&&from.shape&&!this.denies({...map,shape:from.shape})?from.shape:null};
-      if(this.map&&this.map.serial!==map.serial){this.moved=false;this.apart=0;this.agreed=0;}this.map=map;if(map.shape?.unlike&&this.body){this.body=this.maybe=this.rim=null;this.drum=null;}if(map.ask&&this.waiting.length<4)this.waiting.push(map.ask);this.settleLean();}
+      if(this.map&&this.map.serial!==map.serial){this.moved=false;this.apart=0;this.agreed=0;}this.map=map;if(map.shape?.edge)this.cut(map.shape.edge);if(map.shape?.unlike&&this.body){this.body=this.maybe=this.rim=null;this.drum=null;}if(map.ask&&this.waiting.length<4)this.waiting.push(map.ask);this.settleLean();}
+    /** The object has an edge, and only the tapped side of it carries the design. */
+    cut(line){
+      this.grip?.beside(line);if(!this.mask)return;const {mask,width}=this.mask,k=width/this.size.width,[a,b,c]=line,side=mask.slice();
+      for(let i=0;i<side.length;i++)if(side[i]&&a*(i%width)/k+b*Math.floor(i/width)/k+c<0)side[i]=0;this.mask.side=side;this.mask.cut=true;this.outline.quad=null;
+    }
     /** Whether a shape would put the design somewhere else altogether than where the object's own marks have it now. */
     denies(map){
       const s=map.shape,c=this.follower.camera,g=this.grip;if(!s||s.firm||!c||!this.first||!this.out?.valid||!this.out.grip||!g||g.blind||g.info?.n<12)return false;
@@ -1105,7 +1126,7 @@
           const lean=spec.kind==='sheet'&&[spec.bend[0]*spec.focal/spec.reach,spec.bend[1]*spec.focal/spec.reach],known=!!shape||!!lean,normal=lean?[...lean,1-lean[0]*(spec.at[0]-spec.width/2)/spec.focal-lean[1]*(spec.at[1]-spec.height/2)/spec.focal]:shape?[0,1,2].map(i=>c[i*3]*n[0]+c[i*3+1]*n[1]+c[i*3+2]*n[2]):o.across&&Math.abs(unit(Surface.cross(o.across.right,o.across.down))[2])>.54?Surface.cross(o.across.right,o.across.down):[0,0,1];
           if(!o.quad||known&&!Surface.squared(normal,o.quad,size)){const put=stay=>Surface.layOn(normal,size,this.spot?{...o,point:this.spot,stay}:o,this.mask.side||mask,width);let lay=put(false);
             // A design that is on show stays there. Only the angle and the size may still change.
-            if(this.spot&&lay&&Math.hypot(lay.at[0]-this.spot[0],lay.at[1]-this.spot[1])>.08*Math.sqrt(this.first?.area||0))lay=put(true);this.fit.extra={focal,lay};if(lay?.size)this.spot||=lay.at;}
+            if(this.spot&&lay&&Math.hypot(lay.at[0]-this.spot[0],lay.at[1]-this.spot[1])>.08*Math.sqrt(this.first?.area||0))lay=put(true);if(lay&&this.mask.cut)lay.snug=true;this.fit.extra={focal,lay};if(lay?.size)this.spot||=lay.at;}
         }
       }
       if(this.fit.extra)out.surface={...spec,...this.fit.extra};return out;
@@ -1203,5 +1224,5 @@
     let c=0,s=0,n=0;pairs.forEach((q,i)=>{const x=q.a[0]-ax,y=q.a[1]-ay,u=q.b[0]-bx,v=q.b[1]-by;c+=w[i]*(x*u+y*v);s+=w[i]*(x*v-y*u);n+=w[i]*(x*x+y*y);});if(!(n>1e-6))return null;c/=n;s/=n;
     return [c,-s,bx-c*ax+s*ay,s,c,by-s*ax-c*ay];
   }
-  return {Follower,Mapper,Live,place,roundness,rimOf,turnedLike};
+  return {Follower,Mapper,Live,Look,place,roundness,rimOf,turnedLike};
 });

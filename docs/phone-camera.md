@@ -142,6 +142,13 @@ Things to keep when changing this:
 - A new shape that would throw the design off the marks it is held by is refused
   (`denies`). When the marks are lost, the whole spot is looked for around where it
   should be, small and soft (`seek`), but only on things with enough marks.
+- Two flat sides in one outline, such as a screen above a keyboard, are told apart by
+  their marks (`Look.edge`). Only the tapped side then counts for the shape, the grip and
+  the size of the design (`cut`). The two sides together must explain three quarters of
+  the marks, or a bent chair is split where it has no edge.
+- The drawing glides over a correction only if it is told (`corrected`, with `flow`). Every
+  new shape is one, and so is a place that hops (`leap`). Measure the drawn design against
+  the object's own texture from frame to frame: the tracked place does not show this.
 - How far a round thing leans, guessed from one outline, can be out by 40 degrees. A
   newer outline from another side corrects it: the axis must stand as the outline does.
 - Run a clip four times. Some faults show in one run of four, since the map's timing differs.

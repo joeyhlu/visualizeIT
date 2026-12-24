@@ -57,16 +57,22 @@
     close(){for(const l of this.looks)l.image.mat.delete();this.looks=[];}
     /** `image` is the tapped picture, key frame n, `mask` the outline found in it, `spot` where the design is. */
     start(image,{n,mask,wide,spot,reach}){
-      this.close();Object.assign(this,{mask,wide,spot,reach,fix:SAME,last:null,held:0,base:null,matches:[],calm:false,blind:false,adrift:false,lately:0,bent:null,sought:false,gone:0});
+      this.close();Object.assign(this,{mask,wide,spot,reach,fix:SAME,last:null,held:0,base:null,matches:[],calm:false,blind:false,adrift:false,lately:0,bent:null,sought:false,gone:0,line:null});
       const same=(x,y)=>[x,y];let l=null;
       // Little to see under the design: what is next to it on the object moves with it.
       for(let k=1;k<2.1;k*=1.4){this.reach=k*reach;const q=this.look(image,{to:same,from:same},n);if(!q)break;l?.image.mat.delete();l=q;if(l.spots.length>=ENOUGH)break;}
       if(l){this.looks.push(l);this.last=l.v;}
     }
     inside(x,y){
-      const k=this.wide/this.width,tall=this.mask.length/this.wide;if(Math.hypot(x-this.spot[0],y-this.spot[1])>this.reach)return false;
+      const k=this.wide/this.width,tall=this.mask.length/this.wide;if(Math.hypot(x-this.spot[0],y-this.spot[1])>this.reach||!this.on(x,y))return false;
       for(const [a,b] of [[3,0],[-3,0],[0,3],[0,-3]]){const i=Math.round((y+b)*k),j=Math.round((x+a)*k);if(i<0||j<0||i>=tall||j>=this.wide||!(this.mask[i*this.wide+j]>0))return false;}return true;
     }
+    /** The object has an edge at a*x+b*y+c=0 in the tapped picture. What lies beyond it is on another side, and moves differently. */
+    beside(line){
+      this.line=line;for(const l of this.looks)l.spots=l.spots.filter(p=>this.on(...p));
+      this.matches=this.matches.map(m=>{const l=this.looks.find(q=>q.n===m.a);return {...m,marks:m.marks.filter(q=>{const p=l&&l.v.from(...q.from);return !p||this.on(...p);})};}).filter(m=>m.marks.length>=4);
+    }
+    on(x,y){const l=this.line;return !l||l[0]*x+l[1]*y+l[2]>0;}
     /** How the surroundings of the spot are turned and stretched in this view, from the tapped picture. */
     bend(v){
       const [x,y]=this.spot,d=.3*this.reach,a=v.to(x-d,y),b=v.to(x+d,y),c=v.to(x,y-d),e=v.to(x,y+d);if(!a||!b||!c||!e)return null;

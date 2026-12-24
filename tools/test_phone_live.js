@@ -68,7 +68,7 @@ function cup({rx=60,ry=24,base=48,tall=120,handle=true}={}){
   }
   return m;
 }
-function shapes({rimOf,turnedLike,Live}){
+function shapes({rimOf,turnedLike,Live,Look}){
   for(const handle of [false,true]){
     const rim=rimOf(cup({handle}),W,[0,1],W);assert(rim?.sure,'a cup is known by its rim, with a handle and without');
     assert(Math.abs(rim.axis[0])<.06,'the handle does not tip the cup');assert(Math.abs(rim.at[1]-184)<10&&Math.abs(rim.at[0]-180)<8,'the near side of the rim is found');
@@ -96,6 +96,11 @@ function shapes({rimOf,turnedLike,Live}){
   const step=x=>{const out={valid:true,surface:{kind:'plane',width:360,height:480},state:[1,0,x,0,1,0,0,0,1]},was=loose.corrected;loose.leap(out,null);return loose.corrected>was&&!!out.flow;};
   assert(!step(0)&&!step(2)&&!step(4),'going along with the picture is no correction');assert(step(30),'a hop is');step(32);
   assert.deepEqual([39,46,53,60].map(step).slice(1),[false,false,false],'an even difference is not');
+  // A screen above a keyboard: the tapped side is measured on its own, and only when two flat sides explain the object.
+  const see=Object.create(Look.prototype);Object.assign(see,{c0:[...I.slice(0,9),0,0,0],f:400,w:360,h:480,x0:180,y0:200,half:100});
+  const marks=[];for(let i=0;i<10;i++)for(let j=0;j<10;j++){const u=(i-4.5)*.05,v=(j-4.5)*.05,z=v<0?2:2/(1+2*v);marks.push([[180+400*u,240+400*v],[u*z,v*z,z]]);}
+  const edge=see.edge(marks,.01);assert(edge,'the edge is found');assert(edge.on(180,200)&&!edge.on(180,280),'and which side was tapped');assert(Math.hypot(edge.p[0]-.5,edge.p[1],edge.p[2])<.01,`the tapped side faces the camera: ${edge.p}`);
+  assert(!see.edge(marks.map(([p,[x,y,z]])=>[p,[x,y,2]]),.01),'one flat side has no edge');
   console.log('Cups, bowls and places on the object passed.');
 }
 
