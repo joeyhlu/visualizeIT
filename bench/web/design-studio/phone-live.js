@@ -634,7 +634,7 @@
     constructor(cv,send){this.cv=cv;this.send=send;this.print=new PhoneTracker.Tracker(cv);this.follower=null;this.corrected=0;this.based=null;this.reset();}
     reset(){this.follower?.close();this.follower=null;this.print.reset();this.map=null;this.clear();this.send({type:'reset'});}
     /** Forget the object, not the room. */
-    clear(){this.grip?.close();this.tapped?.mat.delete();for(const q of this.film||[])q.image.mat.delete();Object.assign(this,{grip:null,tapped:null,film:null,stage:null,point:null,better:null,bends:false,outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,parted:0,apart:0,moved:false,gain:1,lean:[0,0],before:null,fit:null,body:null,drum:null,kept:null,where:null,doubt:0,steps:null,mean:null,left:false,tremble:0,trembles:false});}
+    clear(){this.grip?.close();this.tapped?.mat.delete();for(const q of this.film||[])q.image.mat.delete();Object.assign(this,{grip:null,tapped:null,film:null,stage:null,point:null,better:null,bends:false,outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,parted:0,wayward:0,apart:0,moved:false,gain:1,lean:[0,0],before:null,fit:null,body:null,drum:null,kept:null,where:null,doubt:0,steps:null,mean:null,left:false,tremble:0,trembles:false});}
     close(){this.clear();this.sharper({});this.follower?.close();this.follower=null;this.print.close();}
     /** Drop the object but stay in the room. */
     forget(){if(!this.follower)return this.reset();this.print.reset();this.clear();if(this.map)this.map.shape=null;this.send({type:'forget'});}
@@ -699,7 +699,10 @@
     /** Take out what is left of a slide, by the look of the object itself under the design. */
     tighten(out,flow){
       if(!this.grip)return;if(!out.valid||!out.surface)return this.grip.skip();
-      const got=this.grip.hold(this.fine||{mat:this.follower.last,x:0,y:0,k:1},out,this.corrected,flow,this.keyed);out.state=got.state;out.grip=got.sure;if(got.moved>2&&!out.flow){this.corrected++;out.flow=flow;this.grip.base=this.corrected;}
+      const got=this.grip.hold(this.fine||{mat:this.follower.last,x:0,y:0,k:1},out,this.corrected,flow,this.keyed);out.state=got.state;out.grip=got.sure;
+      // Held where it was tapped while the print runs off: the print is a reflection.
+      if(out.by==='print'&&got.sure&&!this.grip.adrift)this.wayward=got.off>.017*Math.max(this.size.width,this.size.height)?this.wayward+1:Math.max(0,this.wayward-1);
+      if(got.moved>2&&!out.flow){this.corrected++;out.flow=flow;this.grip.base=this.corrected;}
     }
     /** How far from its middle a design reaches in the tapped picture. What lies farther off is often another part of the
      *  object, nearer or farther away. */
@@ -749,7 +752,10 @@
         }
       }
       // What a shiny side shows is not on it: seen from several places it fits no shape at all, or one far from the outline's.
-      if(got)g.blind=got.share<(g.blind?.85:.7)||got.far>(firm?g.blind?1.5:2.5:5);const made=got&&!g.blind?make(got.t):s;g.calm=!!got&&got.off<1.5&&got.pairs>1;this.better={from:s,map:this.map,count:g.count,made,got};g.settle(n=>seen(made,n));return made;
+      // Much print that holds together from picture to picture and still fits no shape is on the object: then it is the
+      // room that is measured badly. And a reflection never seems nearer than the side it is seen in.
+      if(got){const torn=got.share<(g.blind?.85:.7);g.adrift=torn&&got.pairs>1&&got.n>=15*got.pairs;g.blind=torn?got.pairs>1&&!g.adrift:got.far>(firm?g.blind?1.5:2.5:5)&&(firm||got.t[0]<0||got.n<20);}
+      const made=got&&!g.blind&&!g.adrift&&got.share>=.5?make(got.t):s;g.calm=!!got&&!g.adrift&&got.off<1.5&&got.pairs>1;this.better={from:s,map:this.map,count:g.count,made,got};g.settle(n=>seen(made,n));return made;
     }
     /** Whether the print, taken over some frames, has the tapped spot somewhere else than `other`. Trembling print is
      *  still right on average, and a first guess that is far from it is worse. */
@@ -834,13 +840,13 @@
       this.watchHand(r,room);this.trace(r);if(this.moved)return r?.valid?{...r,by:'print'}:this.answer(null,'searching');
       // The print leads from the first moment, when the lean was only a guess. With a better one its surface is wrong.
       const bent=this.body?.stood&&r?.valid&&r.surface.kind==='cylinder'&&Math.abs(Math.asin(Math.max(-1,Math.min(1,r.surface.start[7])))-this.body.tilt)>.1;
-      if(this.grip?.blind&&room?.state)r=null;
+      if(this.grip?.blind&&room?.state||this.wayward>3&&this.map&&this.follower.camera)r=null;
       if(this.shaky(r)||bent){const other=room?.state&&!room.rough?room:this.map&&this.follower.camera?this.guess():null;if(other?.state&&!this.apartFrom(r,other))r=null;}
       if(room&&!room.rough&&r?.valid&&this.agreed<AGREED&&this.map.shape.views<5&&!this.map.shape.sure){
         // The print is right while it lasts. The room takes over once both say the same,
         // or once the object's shape is known from many sides.
         const a=this.at(r,this.outline.point),b=room.state&&this.at({surface:room.surface,state:room.state},this.outline.point),box=this.outline.box;
-        const near=a&&b&&Math.hypot(a[0]-b[0],a[1]-b[1])<.03*Math.min(box[2]-box[0],box[3]-box[1]);this.agreed=near?this.agreed+1:0;this.parted=near?Math.max(0,this.parted-1):Math.min(40,this.parted+1);
+        const near=a&&b&&Math.hypot(a[0]-b[0],a[1]-b[1])<.03*Math.min(box[2]-box[0],box[3]-box[1]);this.agreed=near?this.agreed+1:0;this.parted=near?Math.max(0,this.parted-1):Math.min(40,this.parted+1);if(this.parted>7)this.wayward=30;
         // What is seen in a shiny side moves on its own: a print that keeps leaving the object is such a reflection.
         if(this.agreed<AGREED&&this.parted<8&&!(this.body&&r.surface.kind==='plane'))return {...r,by:'print'};
       }

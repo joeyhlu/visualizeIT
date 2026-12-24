@@ -17,6 +17,7 @@
   const ENOUGH=20;                 // marks wanted before the surroundings are left out
   const PAIRS=60,MOST=18;          // pairs of pictures whose marks are remembered, and those used to measure the shape
   const GREY=900;                  // how much grey values differ between two pictures of the same thing, squared and summed over a mark
+  const PLAIN=4;                   // how much there must be to see on a mark
   const FAST=.94;                  // how quickly a correction fades that nothing on the object bears out, per frame
   const SAME=[1,0,0,0,1,0];
   const after=(a,b)=>[a[0]*b[0]+a[1]*b[3],a[0]*b[1]+a[1]*b[4],a[0]*b[2]+a[1]*b[5]+a[2],a[3]*b[0]+a[4]*b[3],a[3]*b[1]+a[4]*b[4],a[3]*b[2]+a[4]*b[5]+a[5]];
@@ -35,6 +36,11 @@
       from:(x,y)=>{const q=at(back,x,y),uv=here(q[0],q[1]);if(!uv||g.kind==='cylinder'&&Math.abs(uv[0])>1.5)return null;const p=g.project(uv,g.start);return p&&[p[0],p[1]];}};
   }
 
+  /** The slopes of a picture around x, y, summed over a mark. */
+  function slopes(D,w,x0,y0){
+    let xx=0,xy=0,yy=0;for(let y=y0-8;y<=y0+8;y++)for(let x=x0-8;x<=x0+8;x++){const k=y*w+x,gx=(D[k+1]-D[k-1])/2,gy=(D[k+w]-D[k-w])/2;xx+=gx*gx;xy+=gx*gy;yy+=gy*gy;}return [xx,xy,yy];
+  }
+
   /** How well a mark holds its place in each direction, as the inverse of its spread in pixels: the end of a line can be
    *  found exactly across the line and hardly at all along it. From the slopes of the picture around it. */
   function hold([a,b,c],floor){
@@ -50,7 +56,7 @@
     close(){for(const l of this.looks)l.image.mat.delete();this.looks=[];}
     /** `image` is the tapped picture, key frame n, `mask` the outline found in it, `spot` where the design is. */
     start(image,{n,mask,wide,spot,reach}){
-      this.close();Object.assign(this,{mask,wide,spot,reach,fix:SAME,last:null,held:0,base:null,matches:[],calm:false,blind:false,lately:0});
+      this.close();Object.assign(this,{mask,wide,spot,reach,fix:SAME,last:null,held:0,base:null,matches:[],calm:false,blind:false,adrift:false,lately:0});
       const same=(x,y)=>[x,y];let l=null;
       // Little to see under the design: what is next to it on the object moves with it.
       for(let k=1;k<2.1;k*=1.4){this.reach=k*reach;const q=this.look(image,{to:same,from:same},n);if(!q)break;l?.image.mat.delete();l=q;if(l.spots.length>=ENOUGH)break;}
@@ -71,7 +77,11 @@
       const cv=this.cv,box=this.box(v,image),bend=this.bend(v);if(!box||!bend)return null;const [x0,y0,x1,y1]=box,w=x1-x0,h=y1-y0,part=image.mat.roi(new cv.Rect(x0,y0,w,h)),on=new cv.Mat.zeros(h,w,cv.CV_8UC1),found=new cv.Mat(),spots=[],step=Math.round(3*image.k);
       for(let y=0;y<h;y+=step)for(let x=0;x<w;x+=step){const q=outof(image,x+x0,y+y0),p=v.from(q[0],q[1]);if(p&&this.inside(p[0],p[1]))for(let j=0;j<step&&y+j<h;j++)on.data.fill(255,(y+j)*w+x,(y+j)*w+Math.min(w,x+step));}
       cv.goodFeaturesToTrack(part,found,SPOTS,.01,Math.max(4,.09*this.reach*image.k),on,5);
-      for(let i=0;i<found.rows;i++){const p=v.from(...outof(image,found.data32F[2*i]+x0,found.data32F[2*i+1]+y0));if(p)spots.push(p);}
+      const D=image.mat.data,W=image.mat.cols,G=GREY/image.k/image.k;
+      for(let i=0;i<found.rows;i++){
+        const a=found.data32F[2*i]+x0,b=found.data32F[2*i+1]+y0,p=v.from(...outof(image,a,b));if(!p)continue;const [xx,xy,yy]=slopes(D,W,Math.max(9,Math.min(W-10,Math.round(a))),Math.max(9,Math.min(image.mat.rows-10,Math.round(b))));
+        if((xx+yy)/2+Math.hypot((xx-yy)/2,xy)>PLAIN*G)spots.push(p);        // the grain of the camera is no mark
+      }
       for(const o of [part,on,found])o.delete();return {n,image:{...image,mat:copy(cv,image.mat)},v,spots,bend};
     }
     /** The part of a picture around the spot, in its own pixels. */
@@ -92,7 +102,7 @@
         cv.calcOpticalFlowPyrLK(was,now,a,b,ok,err,win,deep,this.criteria,cv.OPTFLOW_USE_INITIAL_FLOW,1e-4);cv.calcOpticalFlowPyrLK(now,was,b,c,ok2,err,win,0,this.criteria,cv.OPTFLOW_USE_INITIAL_FLOW,1e-4);
         list.forEach(([,s,o],i)=>{
           const ax=a.data32F[2*i],ay=a.data32F[2*i+1];if(!ok.data[i]||!ok2.data[i]||Math.hypot(c.data32F[2*i]-ax,c.data32F[2*i+1]-ay)>.7)return;
-          let xx=0,xy=0,yy=0;const u=Math.round(ax),q=Math.round(ay);for(let y=q-8;y<=q+8;y++)for(let x=u-8;x<=u+8;x++){const k=y*w+x,gx=(D[k+1]-D[k-1])/2,gy=(D[k+w]-D[k-w])/2;xx+=gx*gx;xy+=gx*gy;yy+=gy*gy;}
+          const [xx,xy,yy]=slopes(D,w,Math.round(ax),Math.round(ay));
           const G=GREY/k/k;out.push({x:o[0],y:o[1],dx:(b.data32F[2*i]-ax)/k,dy:(b.data32F[2*i+1]-ay)/k,s,g:hold([xx/G,xy/G,yy/G],.35/k),look});
         });
         for(const o of [a,b,c,ok,ok2,err])o.delete();
@@ -102,8 +112,9 @@
     /** The turn, stretch and shift that the marks agree on, on top of `fix`, or null. A large correction has to be borne
      *  out by the marks, more so once the shape is measured (`calm`). */
     agree(rows,centre,fix,calm=this.calm){
-      if(rows.length<LEAST)return null;const r=this.reach,[X,Y]=centre,back=undo(fix),from=at(back,X,Y),had=[X-from[0],Y-from[1],(fix[0]-1)*r,fix[1]*r,fix[3]*r,(fix[4]-1)*r];
-      const loose=calm?[5,5,.05*r,.05*r,.05*r,.05*r]:[60,60,.12*r,.12*r,.12*r,.12*r];let a=[0,0,0,0,0,0],n=0,off=0,M=null;
+      if(rows.length<LEAST)return null;const r=this.reach,[X,Y]=centre,back=undo(fix),from=at(back,X,Y),had=this.adrift?[0,0,0,0,0,0]:[X-from[0],Y-from[1],(fix[0]-1)*r,fix[1]*r,fix[3]*r,(fix[4]-1)*r];
+      const give=(calm?.05:rows.length<25?.04:.12)*r,far=calm?5:60,loose=[far,far,give,give,give,give];       // a few marks say where it is, not how it is bent
+      let a=[0,0,0,0,0,0],n=0,off=0,M=null;
       const mid=k=>{const s=rows.map(q=>q[k]).sort((a,b)=>a-b);return s[s.length>>1];};a[0]=mid('dx');a[1]=mid('dy');
       const T=rows.map(q=>[(q.x-X)/r,(q.y-Y)/r]);
       for(const limit of [9,6,4,3,3,3]){
@@ -143,8 +154,10 @@
       }
       this.lately=got?8:Math.max(0,(this.lately||0)-1);if(got)this.held=Math.min(30,this.held+1);else{this.held=0;this.fix=this.fix.map((q,i)=>SAME[i]+(q-SAME[i])*FAST);v=view(out.surface,out.state,this.fix);}
       this.last=v;this.info={n:got?.n||0,off:got?.off||0,moved,looks:this.looks.length,calm:this.calm,pairs:this.matches.length};
-      return {state:out.surface.kind==='plane'?Surface.multiply([...this.fix,0,0,1],out.state):[...out.state.slice(0,12),...this.fix],sure:!!got,moved};
+      return {state:out.surface.kind==='plane'?Surface.multiply([...this.fix,0,0,1],out.state):[...out.state.slice(0,12),...this.fix],sure:!!got,moved,off:this.shift()};
     }
+    /** How far the correction moves the spot. */
+    shift(){const b=this.last&&undo(this.fix),p=b&&this.last.to(...this.spot),q=p&&at(b,...p);return q?Math.hypot(p[0]-q[0],p[1]-q[1]):0;}
     /** Remember which marks of earlier pictures are where in key frame n. */
     note(rows,{a},[X,Y],n){
       const r=this.reach,by=new Map();
