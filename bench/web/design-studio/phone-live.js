@@ -925,7 +925,7 @@
           return [c,-q,to[0]-c*from[0]+q*from[1],q,c,to[1]-q*from[0]-c*from[1]];
         },sided=fair&&newer?sides():null;
         if(sided&&holds(sided)){this.anchor={n,fixed:true,lean:both?stands.tilt-(this.body.read??this.body.tilt):0,m:sided};this.origin=null;}
-        else if(newer&&like>.8&&like<1.22&&!now.cut&&!was.cut){const c=k*Math.cos(turn),q=k*Math.sin(turn);this.anchor={n,m:[c,-q,now.x-c*was.x+q*was.y,q,c,now.y-q*was.x-c*was.y]};this.origin=null;}
+        else if(newer&&like>.6&&like<1.6&&!now.cut&&!was.cut){const c=k*Math.cos(turn),q=k*Math.sin(turn);this.anchor={n,m:[c,-q,now.x-c*was.x+q*was.y,q,c,now.y-q*was.x-c*was.y]};this.origin=null;}
         else if(!(like>.5&&like<2)&&!now.cut)return;       // something else was outlined
         if(this.tried?.has(n)&&!now.cut&&this.anchor.n===n)this.outside=this.away(this.tried.get(n),mask,wide)>1.5*span?(this.outside||0)+1:0;
       }
@@ -985,7 +985,7 @@
       // One doubtful picture must not throw a design about that has been standing well.
       const shaken=this.out?.valid&&(this.out.by==='guess'||this.doubt)&&(this.doubt=(this.doubt||0)+1)<8;
       const on=(shaken||!this.follower.camera)&&this.coast();if(on)return this.answer(on.state,'tracking',on,'coast');
-      const m=(!this.map?.shape||this.map.shape.rough||!this.follower.camera)&&(this.body?this.held():this.carry());if(m){this.where=m;const s=this.standing(m);
+      const m=(!this.map?.shape||this.map.shape.rough||room?.rough||!this.follower.camera)&&(this.body?this.held():this.carry());if(m){this.where=m;const s=this.standing(m);
         // How far it had turned stays known when its place no longer fits.
         const as=s&&[room,board,this.out?.valid&&this.out].find(q=>q?.state&&q.surface?.kind==='cylinder');if(as)s.state=turnedLike(s.state,as.state.slice(0,12));
         return s?this.answer(s.state,'tracking',s,'nearby'):this.answer([...m,0,0,1],'tracking',{surface:{kind:'plane',...this.size}},'nearby');}
@@ -993,15 +993,15 @@
       if(r?.valid)return {...r,by:'print'};
       return this.answer(null,'searching');
     }
-    /** The tapped spot has to lie within the newer outlines of the object. A place that misses two in a row is wrong,
-     *  whatever it rests on, and until it lies within one again the design goes by the newest outline itself. */
+    /** The tapped spot has to lie within every newer outline of the object. A place that does not is wrong, whatever it
+     *  rests on, and until it does again the design goes by the newest outline itself. */
     checked(out){
       const p=out.valid&&out.by!=='nearby'&&this.at(out,this.outline.point);if(p&&this.keyed!==null){(this.tried||=new Map()).set(this.keyed,p);if(this.tried.size>12)this.tried.delete(this.tried.keys().next().value);}
       if(!out.valid||out.by==='nearby'||this.anchor.n===this.home)return out;const m=this.held(),[x,y]=this.outline.point;if(!m)return out;
       // A whole object away from where the newest outline went, or on a body that does not even hold the tapped spot, there
       // is no need to wait for the next one.
       const lost=!p||Math.hypot(p[0]-m[0]*x-m[1]*y-m[2],p[1]-m[3]*x-m[4]*y-m[5])>.8*Math.sqrt(this.first.area)*Math.hypot(m[0],m[3])&&this.follower.n-this.anchor.n<40;
-      if(!(this.outside>1)&&!lost)return out;const s=this.body?this.standing(m):null;if(this.body&&!s)return out;
+      if(!this.outside&&!lost)return out;const s=this.body?this.standing(m):null;if(this.body&&!s)return out;
       return s?this.answer(s.state,'tracking',s,'nearby'):this.answer([...m,0,0,1],'tracking',{surface:{kind:'plane',...this.size}},'nearby');
     }
     /** How far a spot of the picture is from an outline, in camera pixels. */
@@ -1121,7 +1121,7 @@
         for(const X of this.map.X.values()){const p=spot(size,c,X);if(!p||p[0]<0||p[1]<0||p[0]>=size.width||p[1]>=size.height)continue;all.push([p,X]);const i=Math.round(p[1]*k),j=Math.round(p[0]*k);if(i<tall&&j<width&&mask[i*width+j]>0)inside.push([p,X]);}
         const {depth:found,sharp}=distance(all,inside,o,X=>gap(X,e));if(!found)return null;const near=this.nearer(c,found);const off=near.off,depth=sharp&&!near.traced?found:near.depth,v=beam(size,c,o.point),n=[c[6],c[7],c[8]],b=o.box;
         // An outline of which not even the sides were clear does not overrule a guess that has been standing.
-        if(off>ASTRAY&&off<2*ASTRAY&&!this.anchor.fixed&&this.board?.serial===serial&&this.board.off<=ASTRAY){Object.assign(this.board,{leans:!!this.map.shape,map:this.map,few:all.length<30,from:this.anchor.n});return place(size,this.improve(this.board),this.board.camera,this.follower.camera);}
+        if(off>ASTRAY&&!this.anchor.fixed&&this.board?.serial===serial&&this.board.off<=ASTRAY){Object.assign(this.board,{leans:!!this.map.shape,map:this.map,few:all.length<30,from:this.anchor.n});return place(size,this.improve(this.board),this.board.camera,this.follower.camera);}
         const known=this.leaning(c),first=this.leant===null,drum=this.barrel(known??this.leant);
         if(drum){
           // The same, for something that looks round: its body at that distance.

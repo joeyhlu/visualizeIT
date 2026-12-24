@@ -146,10 +146,9 @@ Things to keep when changing this:
   their marks (`Look.edge`). Only the tapped side then counts for the shape, the grip and
   the size of the design (`cut`). The two sides together must explain two thirds of
   the marks, or a bent chair is split where it has no edge.
-- The tapped spot has to lie within the newer outlines of the object (`checked`). A place
-  that misses two in a row, or that is a whole object away from the newest outline, gives way to that
-  outline. Before this rule a design could leave a shoe or a clear mug for seconds. An
-  outline that suddenly takes in the neighbouring shoe is not used (`like`).
+- The tapped spot has to lie within the newest outline of the object (`checked`). A place
+  that does not, or that is a whole object away from the newest outline, gives way to that
+  outline. Before this rule a design could leave a shoe or a clear mug for seconds.
 - Print that was let go a while ago does not take over again from the room, and one poor
   outline does not overrule a guess that has been standing.
 - The drawing glides over a correction only if it is told (`corrected`, with `flow`). Every
@@ -265,6 +264,14 @@ version at the start of the last round. The 14 clips not used before gained less
 21. On 12 further unused clips, 8
 were typically within 9 pixels. After looking away for 1.5 seconds the design was found
 again on 10 of 10 clips, typically 2 pixels off.
+
+Over 100 more clips of books, boxes, shoes, bottles and cups were measured once each. Typical
+error by kind: books within 4 pixels on 22 of 23, cereal boxes within 6 on 16 of 20, shoes
+within 11 on 12 of 17, bottles within 8 on 10 of 18, cups within 10 on about a third. Many of
+the cups are clear glass, where the recorded truth is often wrong. The rule on newer outlines
+came from these clips. With it the design is more than 150 pixels off 1.3% of the time on 32
+bottles and shoes, against 2.6%; the share within 15 pixels stayed the same (76%). Results
+differ from run to run by a few points.
 
 Not solved: on laptops the design still slides 60 to 140 pixels in the first seconds, until
 the screen has been measured apart from the keyboard. Clear square bottles, the dark
