@@ -507,7 +507,9 @@
       // when a flat board fits the print better, as it does on clear glass. One that stands beside its own outlines is not.
       const was=this.shape?.views>2?this.shape.kind:null,held=was==='round'?-.12:was?.12:0,lead=roundly-flat.score,plain=round&&round.rough<.023&&even>=.875&&boxy>.085&&round.turn>.34&&flat.score<=.8,never=round&&(roundly<-.3&&even<.885&&views.length>2||flat.score>.9&&roundly<flat.score-.5&&even<.925),soon=round&&round.turn<.1&&flat.score>.8&&lead<-.25,level=round&&round.rough<.023&&even>=.94&&boxy>.085,alike=level&&round.turn>.4,odd=!alike&&(outline.uneven||=!!never),least=!round||never||soon?9:odd?.05:plain||alike?-2:even>.925&&round.rough<(was==='round'?.06:.045)?-.5:even<.8?.05:round.rough<.03&&round.turn>.35?(round.rough>.024&&even<.93?-.25:-.35):outline.round?-.1:.05,pick=round&&seen&&round.turn>(sure>ROUND?.02:.04)&&lead>least+held-(sure>ROUND&&!soon&&!odd?.4+sure:0)?'round':'flat';      // to change its mind it needs a better reason
       const middle=pick==='round'?round.P:v.map((q,i)=>e[i]+q*(plane.d-dot(plane.n,e))/dot(plane.n,v));this.flat=plane;
-      this.shape={home:o.n,kind:pick,data:pick==='round'?round:plane,board:plane,alike:!!level,corners:c,axis:outline.axis,camera:c0,middle,sure:!!spotted&&!trust&&flat.score>.6,unlike:!!never,rough:!seen||Math.max(roundly,flat.score)<(was&&!this.shape.rough&&this.shape.kind===pick?.28:.4)||pick==='flat'&&sure>ROUND&&!never&&(views.length<5||flat.score<.75),views:views.length,
+      // So well explained by its outlines from many sides, what shows through a clear glass says nothing against it.
+      const firm=pick==='round'&&round.rough<.012&&round.turn>.4&&round.used>3&&even>=.9;
+      this.shape={firm,home:o.n,kind:pick,data:pick==='round'?round:plane,board:plane,alike:!!level,corners:c,axis:outline.axis,camera:c0,middle,sure:!!spotted&&!trust&&flat.score>.6,unlike:!!never,rough:!firm&&(!seen||Math.max(roundly,flat.score)<(was&&!this.shape.rough&&this.shape.kind===pick?.28:.4)||pick==='flat'&&sure>ROUND&&!never&&(views.length<5||flat.score<.75)),views:views.length,
         notes:{known,inside:inside.length,share,seen,turn:look.turn,flat:flat.score,fine:flat.fine,round:round&&[round.rough,round.used,round.turn,round.k,roundly],boxy,even,up:!!up,spotted:trust,isround:!!outline.round,quad:!!outline.quad}};
     }
     /** Handles and shadows in the outlines make a round thing come out a little too wide. It has to fit inside the
@@ -831,7 +833,7 @@
       if(this.map&&this.map.serial!==map.serial){this.moved=false;this.apart=0;this.agreed=0;}this.map=map;if(map.shape?.unlike&&this.body){this.body=this.maybe=this.rim=null;this.drum=null;}if(map.ask&&this.waiting.length<4)this.waiting.push(map.ask);this.settleLean();}
     /** Whether a shape would put the design somewhere else altogether than where the object's own marks have it now. */
     denies(map){
-      const s=map.shape,c=this.follower.camera,g=this.grip;if(!s||!c||!this.first||!this.out?.valid||!this.out.grip||!g||g.blind||g.info?.n<12)return false;
+      const s=map.shape,c=this.follower.camera,g=this.grip;if(!s||s.firm||!c||!this.first||!this.out?.valid||!this.out.grip||!g||g.blind||g.info?.n<12)return false;
       const r=place({...this.size,f:map.f},s,s.camera,c),p=r?.state&&this.at(r,this.outline.point),q=this.at(this.out,this.outline.point);return !!p&&!!q&&Math.hypot(p[0]-q[0],p[1]-q[1])>.4*Math.sqrt(this.first.area);
     }
     /** Whether the marks under the design have shown a side much flatter than the round body of `s` would have there. */
@@ -943,7 +945,10 @@
       // One doubtful picture must not throw a design about that has been standing well.
       const shaken=this.out?.valid&&(this.out.by==='guess'||this.doubt)&&(this.doubt=(this.doubt||0)+1)<8;
       const on=(shaken||!this.follower.camera)&&this.coast();if(on)return this.answer(on.state,'tracking',on,'coast');
-      const m=(!this.map?.shape||this.map.shape.rough||!this.follower.camera)&&(this.body?this.held():this.carry());if(m){this.where=m;const s=this.standing(m);return s?this.answer(s.state,'tracking',s,'nearby'):this.answer([...m,0,0,1],'tracking',{surface:{kind:'plane',...this.size}},'nearby');}
+      const m=(!this.map?.shape||this.map.shape.rough||!this.follower.camera)&&(this.body?this.held():this.carry());if(m){this.where=m;const s=this.standing(m);
+        // How far it had turned stays known when its place no longer fits.
+        const as=s&&[room,board,this.out?.valid&&this.out].find(q=>q?.state&&q.surface?.kind==='cylinder');if(as)s.state=turnedLike(s.state,as.state.slice(0,12));
+        return s?this.answer(s.state,'tracking',s,'nearby'):this.answer([...m,0,0,1],'tracking',{surface:{kind:'plane',...this.size}},'nearby');}
       if(room?.state)return this.answer(room.state,'tracking',room,'rough');
       if(r?.valid)return {...r,by:'print'};
       return this.answer(null,'searching');

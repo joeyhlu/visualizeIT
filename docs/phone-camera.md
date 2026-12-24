@@ -134,6 +134,17 @@ Things to keep when changing this:
 - The mapper is a second or two behind on a phone. It sends each new key frame's
   place at once (`quick`), before the whole map is worked over, or a quick walk runs
   off the map.
+- Round or flat is the choice that goes wrong most, and then the design slides off by
+  50 to 300 of 1080 pixels while the camera's place is right. An outline that is the
+  same left and right from all sides is round (`level`). Shoes and mugs with a handle are not
+  (`never`), and stay that way (`uneven`). While the camera has hardly turned, print that
+  fits a flat side wins (`soon`).
+- A new shape that would throw the design off the marks it is held by is refused
+  (`denies`). When the marks are lost, the whole spot is looked for around where it
+  should be, small and soft (`seek`), but only on things with enough marks.
+- How far a round thing leans, guessed from one outline, can be out by 40 degrees. A
+  newer outline from another side corrects it: the axis must stand as the outline does.
+- Run a clip four times. Some faults show in one run of four, since the map's timing differs.
 - After a loss, a few chance matches must not place the camera (`enough`,
   `near`), or the design comes back in the wrong place. A return is also checked
   against a second key frame (`confirmed`). Things with little print are found again by
