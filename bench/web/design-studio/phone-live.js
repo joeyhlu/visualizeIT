@@ -566,17 +566,30 @@
       }
       if(r?.valid&&!(this.body&&r.surface.kind==='plane'))return {...r,by:'print'};
       const board=this.map&&(!this.map.shape||this.map.shape.rough)&&this.follower.camera?this.guess():null;
-      if(board?.state)return this.answer(board.state,'tracking',board,'guess');
+      if(board?.state&&!this.strays(board))return this.answer(board.state,'tracking',board,'guess');
       const on=!this.follower.camera&&this.coast();if(on)return this.answer(on.state,'tracking',on,'coast');
       const m=(!this.map?.shape||this.map.shape.rough||!this.follower.camera)&&this.carry();if(m){this.where=m;const drum=this.barrel(),state=drum&&rolled(drum,m,this.size);return state?this.answer(state,'tracking',{surface:drum.spec},'nearby'):this.answer([...m,0,0,1],'tracking',{surface:{kind:'plane',...this.size}},'nearby');}
       if(room?.state)return this.answer(room.state,'tracking',room,'rough');
       if(r?.valid)return {...r,by:'print'};
       return this.answer(null,'searching');
     }
+    /** Right after the tap nothing has shown yet where the object is by now. A guess far from where the picture
+     *  around it went is wrong: the few points it rests on are not on the object. */
+    strays(board){
+      if(this.anchor.n!==this.home||!this.first)return false;const m=this.carry(),[x,y]=this.outline.point,p=m&&this.at(board,[x,y]);
+      return !!p&&Math.hypot(p[0]-m[0]*x-m[1]*y-m[2],p[1]-m[3]*x-m[4]*y-m[5])>.35*Math.sqrt(this.first.area);
+    }
     /** The body of something that looks round, as far as one picture shows it, or null. */
-    barrel(){
+    barrel(tilt=null){
       const b=this.body;if(!b)return null;const focal=this.map?.f||Surface.FOCAL*Math.max(this.size.width,this.size.height);
+      if(tilt!==null)return Surface.cylinderFrom({...this.size,...b,tilt,focal});
       if(this.drum?.f!==focal)this.drum=Surface.cylinderFrom({...this.size,...b,focal});return this.drum;
+    }
+    /** How far a round thing leans away in the tapped picture, from the flat side that fits its print best. One
+     *  outline can be far out: a dark or clear bottom looks more bowed than it is. Null without enough print. */
+    leaning(c){
+      const s=this.map.shape;if(!this.body||s?.kind!=='flat'||!(s.notes.inside>=30&&s.notes.known&&s.notes.flat>.5))return null;
+      const n=s.data.n,[x,y,z]=[0,1,2].map(i=>c[i*3]*n[0]+c[i*3+1]*n[1]+c[i*3+2]*n[2]),[a,b]=this.body.axis;return Math.abs(z)<.3?null:Math.max(0,Math.min(1.02,Math.atan(-(a*x+b*y)/z)));
     }
     /** Correct how far away the object is: at the right distance it moves with the newest outline of it. */
     nearer(c,depth){
@@ -591,18 +604,18 @@
     /** Until the shape is measured: a board that faces the person, as far away as the points on the object. */
     guess(){
       const {serial}=this.map,size={...this.size,f:this.map.f};
-      if(this.board?.serial!==serial||this.board.map!==this.map&&this.board.few||this.board.from!==this.anchor.n){
+      if(this.board?.serial!==serial||this.board.leans!==!!this.map.shape||this.board.map!==this.map&&this.board.few||this.board.from!==this.anchor.n){
         const c=this.follower.keys.find(k=>k.n===this.home)?.camera||(this.stood?.serial===serial?this.stood.camera:null);if(!c)return null;
         const {mask,width}=this.mask,o=this.outline,e=eye(c),k=width/size.width,tall=mask.length/width,all=[],inside=[];
         for(const X of this.map.X.values()){const p=spot(size,c,X);if(!p||p[0]<0||p[1]<0||p[0]>=size.width||p[1]>=size.height)continue;all.push([p,X]);const i=Math.round(p[1]*k),j=Math.round(p[0]*k);if(i<tall&&j<width&&mask[i*width+j]>0)inside.push([p,X]);}
-        const found=distance(all,inside,o,X=>gap(X,e)).depth;if(!found)return null;const {depth,off}=this.nearer(c,found),v=beam(size,c,o.point),n=[c[6],c[7],c[8]],b=o.box;
-        const drum=this.barrel();
+        const {depth:found,sharp}=distance(all,inside,o,X=>gap(X,e));if(!found)return null;const near=this.nearer(c,found),off=near.off,depth=sharp?found:near.depth,v=beam(size,c,o.point),n=[c[6],c[7],c[8]],b=o.box;
+        const drum=this.barrel(this.leaning(c));
         if(drum){
           // The same, for something that looks round: its body at that distance.
           const s=drum.start,far=depth/(1-drum.radius),turn=q=>[0,1,2].map(i=>c[i]*q[0]+c[3+i]*q[1]+c[6+i]*q[2]),P=turn([s[9],s[10],s[11]]).map((v,i)=>e[i]+v*far);
-          this.board={kind:'round',off,serial,map:this.map,few:all.length<30,from:this.anchor.n,camera:c,axis:this.body.axis,data:{P,d:turn([s[1],s[4],s[7]]),r:drum.radius*far,k:0}};return off>ASTRAY?null:place(size,this.board,c,this.follower.camera);
+          this.board={kind:'round',leans:!!this.map.shape,off,serial,map:this.map,few:all.length<30,from:this.anchor.n,camera:c,axis:this.body.axis,data:{P,d:turn([s[1],s[4],s[7]]),r:drum.radius*far,k:0}};return off>ASTRAY?null:place(size,this.board,c,this.follower.camera);
         }
-        this.board={kind:'flat',off,serial,map:this.map,few:all.length<30,from:this.anchor.n,camera:c,axis:o.axis,data:{n,d:dot(n,v.map((q,i)=>e[i]+q*depth))},corners:[[b[0],b[1]],[b[2],b[1]],[b[2],b[3]],[b[0],b[3]]].map(([x,y])=>[.85*x+.15*(b[0]+b[2])/2,.85*y+.15*(b[1]+b[3])/2])};
+        this.board={kind:'flat',leans:!!this.map.shape,off,serial,map:this.map,few:all.length<30,from:this.anchor.n,camera:c,axis:o.axis,data:{n,d:dot(n,v.map((q,i)=>e[i]+q*depth))},corners:[[b[0],b[1]],[b[2],b[1]],[b[2],b[3]],[b[0],b[3]]].map(([x,y])=>[.85*x+.15*(b[0]+b[2])/2,.85*y+.15*(b[1]+b[3])/2])};
       }
       // The newest outline shows it somewhere else altogether: the map is not good enough yet.
       return this.board.off>ASTRAY?null:place(size,this.board,this.board.camera,this.follower.camera);
