@@ -83,8 +83,8 @@
   /** A cylinder whose outline runs through `left` and `right` (pixels either side
    *  of the tapped height), with its axis along `axis` in the picture and leaning
    *  away from the camera by `tilt` radians. */
-  function cylinderFrom({width,height,left,right,axis,tilt}){
-    const f=FOCAL*Math.max(width,height),ray=p=>unit([(p[0]-width/2)/f,(p[1]-height/2)/f,1]);
+  function cylinderFrom({width,height,left,right,axis,tilt,focal}){
+    const f=focal||FOCAL*Math.max(width,height),ray=p=>unit([(p[0]-width/2)/f,(p[1]-height/2)/f,1]);
     const d=unit([axis[0]*Math.cos(tilt),axis[1]*Math.cos(tilt),Math.sin(tilt)]);
     const a=ray(left),b=ray(right),na=unit(cross(d,a)),nb=unit(cross(d,b));
     const half=Math.acos(Math.min(1,Math.max(-1,dot(na,nb))))/2,middle=unit(add(na,nb));
@@ -92,8 +92,61 @@
     const away=add(c,scale(d,-dot(c,d))),radius=Math.hypot(...away)*Math.sin(half);
     if(!(radius>1e-3)||!(radius<.9))return null;
     const z=unit(away),y=d,x=cross(y,z);               // z points from the camera into the object
-    return new Cylinder({kind:'cylinder',width,height,radius,tilt,start:[x[0],y[0],z[0],x[1],y[1],z[1],x[2],y[2],z[2],...c]});
+    return new Cylinder({kind:'cylinder',width,height,...(focal?{focal}:{}),radius,tilt,start:[x[0],y[0],z[0],x[1],y[1],z[1],x[2],y[2],z[2],...c]});
   }
+  /** The straight part of a cylinder around the tap, as heights along its axis, or null. `mask` marks the object in the
+   *  tapped picture. A design must not run over the rim of a cup or onto the neck of a bottle. */
+  function bandOf(surface,mask,wide){
+    const k=wide/surface.spec.width,tall=mask.length/wide,s=surface.start,r=surface.radius,on=p=>{if(!p)return false;const x=Math.round(p[0]*k),y=Math.round(p[1]*k);return x<0||y<0||x>=wide||y>=tall||mask[y*wide+x]>0;};
+    const x=-(s[0]*s[9]+s[3]*s[10]+s[6]*s[11]),z=-(s[2]*s[9]+s[5]*s[10]+s[8]*s[11]),d=Math.hypot(x,z);if(d<=r)return null;const middle=Math.atan2(x,-z),half=Math.acos(r/d);
+    // Both sides, and towards the far side: beyond the rim of a cup the near side seems to go on over the opening.
+    const fits=h=>[-.75,.75].every(a=>on(surface.project([middle+a*half,h],s)))&&on(inside(h));
+    const inside=h=>{const q=-.7*r,a=q*Math.sin(middle),b=-q*Math.cos(middle),z=s[6]*a+s[7]*h+s[8]*b+s[11];return z>1e-3?[surface.f*(s[0]*a+s[1]*h+s[2]*b+s[9])/z+surface.cx,surface.f*(s[3]*a+s[4]*h+s[5]*b+s[10])/z+surface.cy]:null;};
+    const step=.05*r;let low=null,high=null;for(let i=0;i<=20&&low===null;i++)for(const h of [i*step,-i*step])if(fits(h)){low=high=h;break;}
+    if(low===null)return null;while(high<8*r&&fits(high+step))high+=step;while(low>-8*r&&fits(low-step))low-=step;return high-low>.8*r?[low,high]:null;
+  }
+  /** How a square lies on a flat side whose place is known: {right,down} as steps in the room for a spot one unit
+   *  deep, `at` its middle in the picture and `size` its side, or no size when the outline is not a rectangle.
+   *  `normal` is in the camera of the tapped picture. */
+  function layOn(normal,{width,height,focal},outline,mask,wide){
+    const f=focal,n=unit(normal),ray=(x,y)=>[(x-width/2)/f,(y-height/2)/f,1],[px,py]=outline.point,p=ray(px,py),D=dot(n,p);if(Math.abs(D)/Math.hypot(...p)<.08)return null;
+    const lift=(x,y)=>{const v=ray(x,y),t=dot(n,v);return t*D>1e-4?scale(v,D/t):null;},toward=(dx,dy)=>{const q=lift(px+dx,py+dy);return q&&unit(add(q,scale(p,-1)));};
+    // Upright as the person sees it, or along the lines on that side.
+    const guide=outline.across,way=v=>[f*(v[0]-p[0]*v[2]),f*(v[1]-p[1]*v[2])],g=guide&&way(guide.down);let down=g&&Math.hypot(...g)>1e-6?toward(g[0]/Math.hypot(...g),g[1]/Math.hypot(...g)):toward(0,1);if(!down)return null;
+    let right=unit(cross(down,n));if(way(right)[0]*way(down)[1]-way(right)[1]*way(down)[0]<0)right=scale(right,-1);
+    const k=width/wide,tall=mask.length/wide,edge=[];let cut=false,area=0;
+    for(let y=0;y<tall;y+=2){let a=-1,b=-1;for(let x=0;x<wide;x++)if(mask[y*wide+x]>0){if(a<0)a=x;b=x;area++;}if(a<0)continue;if(y<3||y>tall-4||a<3||b>wide-4)cut=true;for(const x of [a,b]){const q=lift(x*k,y*k);if(!q)return {right,down,at:[px,py]};edge.push([dot(add(q,scale(p,-1)),right),dot(add(q,scale(p,-1)),down),x,y]);}}
+    if(!cut&&edge.length>16){
+      const ring=hull(edge),flat=hull(edge.map(e=>[e[2],e[3]]));let best=null;
+      for(let i=0;i<90;i++){const t=(i-45)*Math.PI/180,c=Math.cos(t),s=Math.sin(t);let a=1e9,b=-1e9,l=1e9,h=-1e9;for(const [x,y] of ring){const u=c*x+s*y,v=-s*x+c*y;a=Math.min(a,u);b=Math.max(b,u);l=Math.min(l,v);h=Math.max(h,v);}const m=(b-a)*(h-l);if(!best||m<best.m)best={m,c,s,u:(a+b)/2,v:(l+h)/2,w:b-a,h:h-l};}
+      if(span(ring)>.88*best.m&&area>.46*span(flat)){
+        const {c,s,u,v}=best,x=c*u-s*v,y=s*u+c*v,q=add(p,add(scale(right,x),scale(down,y)));
+        const R=add(scale(right,c),scale(down,s)),B=add(scale(right,-s),scale(down,c)),at=[f*q[0]/q[2]+width/2,f*q[1]/q[2]+height/2];
+        return {right:R,down:B,at,size:.82*Math.min(best.w,best.h)/q[2]};
+      }
+    }
+    // Any other shape: the largest square that lies inside the outline, near the tap.
+    const on=(u,v)=>{const q=add(p,add(scale(right,u),scale(down,v)));if(q[2]<1e-4)return 0;const x=Math.round((f*q[0]/q[2]+width/2)/k),y=Math.round((f*q[1]/q[2]+height/2)/k);return x<0||y<0||x>=wide||y>=tall?0:mask[y*wide+x]>0?1:0;};
+    let most=0;for(const [u,v] of edge)most=Math.max(most,Math.abs(u),Math.abs(v));if(!most)return {right,down,at:[px,py]};
+    let best=null;
+    for(let i=-6;i<=6;i++)for(let j=-6;j<=6;j++){
+      const u=i*.05*most,v=j*.05*most;if(!on(u,v))continue;let low=0,high=2*most;
+      for(let step=0;step<7;step++){const size=(low+high)/2;let n=0;for(let a=-4;a<=4;a++)for(let b=-4;b<=4;b++)n+=on(u+a*size/8,v+b*size/8);if(n>=79)low=size;else high=size;}
+      const score=low*(1-.5*Math.hypot(u,v)/most);if(!best||score>best.score)best={score,size:low,u,v};
+    }
+    if(!best||!(best.size>0))return {right,down,at:[px,py]};
+    const q=add(p,add(scale(right,best.u),scale(down,best.v)));return {right,down,at:[f*q[0]/q[2]+width/2,f*q[1]/q[2]+height/2],size:.94*best.size/q[2]};
+  }
+  /** Whether four corners in the picture are a rectangle on a flat side with this normal, about square at each corner. */
+  function squared(normal,quad,{width,height,focal:f}){
+    const X=quad.map(([x,y])=>{const v=[(x-width/2)/f,(y-height/2)/f,1];return scale(v,1/dot(normal,v));});
+    return X.every((a,i)=>{const u=unit(add(X[(i+1)%4],scale(a,-1))),v=unit(add(X[(i+3)%4],scale(a,-1)));return Math.abs(dot(u,v))<.3;});
+  }
+  function hull(points){
+    const p=points.slice().sort((a,b)=>a[0]-b[0]||a[1]-b[1]),half=list=>{const o=[];for(const q of list){while(o.length>1&&(o.at(-1)[0]-o.at(-2)[0])*(q[1]-o.at(-2)[1])-(o.at(-1)[1]-o.at(-2)[1])*(q[0]-o.at(-2)[0])<=0)o.pop();o.push(q);}o.pop();return o;};
+    return [...half(p),...half(p.reverse())];
+  }
+  const span=p=>Math.abs(p.reduce((s,a,i)=>{const b=p[(i+1)%p.length];return s+a[0]*b[1]-b[0]*a[1];},0))/2;
   const fromSpec=spec=>spec.kind==='cylinder'?new Cylinder(spec):new Plane(spec);
 
   /** Least-squares cylinder pose from surface points and pixels, ignoring outliers.
@@ -124,5 +177,5 @@
     x/=t;y/=t;z/=t;const c=Math.cos(t),s=Math.sin(t),k=1-c;
     return [c+x*x*k,x*y*k-z*s,x*z*k+y*s,y*x*k+z*s,c+y*y*k,y*z*k-x*s,z*x*k-y*s,z*y*k+x*s,c+z*z*k];
   }
-  return {cross,dot,unit,Plane,Cylinder,cylinderFrom,fromSpec,fitPose,rotation,invert,multiply,apply,quadMap,solve,FOCAL};
+  return {cross,dot,unit,Plane,Cylinder,cylinderFrom,fromSpec,fitPose,rotation,invert,multiply,apply,quadMap,solve,bandOf,layOn,squared,FOCAL};
 });

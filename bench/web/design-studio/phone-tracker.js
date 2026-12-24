@@ -46,7 +46,7 @@
     }
 
     /** `mask` belongs to the tapped frame. `shape` is auto, flat or round. */
-    setMask({mask,width,height,point,shape='auto'}){
+    setMask({mask,width,height,point,shape='auto',likely=null}){
       if(!this.first)return this.fail('not-started');
       const cv=this.cv,big=new cv.Mat(height,width,cv.CV_8UC1),region=new cv.Mat();
       big.data.set(mask);cv.resize(big,region,new cv.Size(this.width,this.height),0,0,cv.INTER_AREA);cv.threshold(region,region,127,255,cv.THRESH_BINARY);big.delete();
@@ -59,7 +59,9 @@
       this.choices=candidates(outline,this.width,this.height);
       const round=this.choices.filter(s=>s.kind==='cylinder');
       // Any object looks flat over a small movement, so start there and let its movement tell.
-      this.surface=this.forced==='cylinder'&&round.length?round[0]:this.choices[0];
+      // `likely` is a lean read from the outline of something that looks round: begin with that, and let the print decide.
+      const first=this.forced!=='plane'&&round.length&&Number.isFinite(likely)?leaning(outline,this.width,this.height,likely):null;if(first)this.choices.push(first);
+      this.surface=first||(this.forced==='cylinder'&&round.length?round[0]:this.choices[0]);
       this.settled=this.forced==='plane'||!round.length;
       const pixels=this.corners(this.first,inner,POINTS,5),view=this.describe(this.first,inner);inner.delete();
       this.views=[{gray:copy(cv,this.first),state:this.surface.start,pixels,...view}];

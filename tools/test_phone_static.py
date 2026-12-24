@@ -54,6 +54,7 @@ class PhoneStaticTests(unittest.TestCase):
         self.assertIn(b'id="start"', body)
         scripts = re.findall(rb'(?:src|href)="([^"#]+)"', body)
         self.assertIn(b'phone-overlay.js', scripts)
+        self.assertIn(b'phone-light.js', scripts)
         for name in {*scripts, b'phone-segment-worker.js', b'phone-track-worker.js', b'phone-tracker.js',
                      b'phone-map-worker.js', b'phone-scene.js', b'phone-live.js'} - {b'./'}:
             self.assertFalse(name.startswith(b'/'), 'paths stay relative so that the page can be hosted under a folder')

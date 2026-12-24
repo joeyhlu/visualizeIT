@@ -4,29 +4,50 @@
   'use strict';
   const GRID=18,FIT=.82;
   const VERTEX='attribute vec2 at;attribute vec2 art;attribute vec2 seen;attribute float fade;varying vec2 a;varying vec2 s;varying float f;void main(){gl_Position=vec4(at,0.,1.);a=art;s=seen;f=fade;}';
-  const FRAGMENT='precision mediump float;uniform sampler2D picture;uniform sampler2D mask;uniform float light;uniform float opacity;varying vec2 a;varying vec2 s;varying float f;void main(){vec4 c=texture2D(picture,a);float m=texture2D(mask,s).a;gl_FragColor=vec4(min(c.rgb*light,vec3(c.a)),c.a)*(opacity*m*clamp(f,0.,1.));}';
+  // Colours are lit on linear values: the design as print under the light of the scene (phone-light.js), then brighter
+  // or darker as the object has become since. `sheet` is how the light falls off across the object.
+  const FRAGMENT=`#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+uniform sampler2D picture;uniform sampler2D mask;uniform float light;uniform float opacity;uniform float lit;
+uniform vec3 white;uniform vec3 black;uniform float dull;uniform vec4 box;uniform vec4 bend;uniform vec2 twist;uniform vec2 lean;
+varying vec2 a;varying vec2 s;varying float f;
+void main(){
+  vec4 c=texture2D(picture,a);float m=texture2D(mask,s).a,k=opacity*m*clamp(f,0.,1.);
+  if(lit<.5){gl_FragColor=vec4(min(c.rgb*light,vec3(c.a)),c.a)*k;return;}
+  vec3 p=pow(clamp(c.rgb/max(c.a,.004),0.,1.),vec3(2.2));p=mix(p,vec3(dot(p,vec3(.2126,.7152,.0722))),dull);p=p*(1.-black)+black;
+  vec2 q=clamp((s-box.xy)/box.zw,-1.2,1.2);
+  float fall=clamp(dot(bend,vec4(q,q*q))+twist.x*q.x*q.y-twist.y,-.9,.5)+clamp(dot(lean,q),-.6,.6);
+  p*=white*exp(fall)*pow(light,2.2);
+  p=mix(p,1.-.2*exp(-(p-.8)/.2),step(.8,p));
+  gl_FragColor=vec4(pow(p,vec3(1./2.2))*c.a,c.a)*k;
+}`;
 
   /** Where a design sits on the tapped surface. Design coordinates run from -0.5 to 0.5 across its unscaled box. */
   class Placement {
     constructor(surface,outline){
       this.surface=surface;this.outline=outline;const {box,quad,point,left,right}=outline,w=box[2]-box[0],h=box[3]-box[1];
       if(surface.kind==='cylinder'){
-        const uv=surface.lift((left[0]+right[0])/2,(left[1]+right[1])/2,surface.start)||[0,0];
-        const size=Math.min(1.855*surface.radius,this.length());     // .8 of the visible width
+        const uv=surface.lift((left[0]+right[0])/2,(left[1]+right[1])/2,surface.start)||[0,0],band=surface.spec.band;
+        // .8 of the visible width, and no longer than the straight part of the object.
+        const size=Math.min(1.855*surface.radius,band?.92*(band[1]-band[0]):this.length());
+        if(band)uv[1]=Math.max(band[0]+size/2,Math.min(band[1]-size/2,uv[1]));
         this.at=(a,b)=>[uv[0]+a*size/surface.radius,uv[1]+b*size];
         this.from=([u,v])=>[(u-uv[0])*surface.radius/size,(v-uv[1])/size];
-      }else if(quad){
+      }else if(quad&&!surface.spec.lay){
         const across=(Math.hypot(quad[1][0]-quad[0][0],quad[1][1]-quad[0][1])+Math.hypot(quad[2][0]-quad[3][0],quad[2][1]-quad[3][1]))/2,down=(Math.hypot(quad[3][0]-quad[0][0],quad[3][1]-quad[0][1])+Math.hypot(quad[2][0]-quad[1][0],quad[2][1]-quad[1][1]))/2;
         const ratio=proportion(quad,surface.spec)||across/down,sx=FIT*Math.min(1,1/ratio),sy=FIT*Math.min(1,ratio);
         const H=Surface.quadMap([[0,0],[1,0],[1,1],[0,1]],quad),back=H&&Surface.invert(H);
         this.at=(a,b)=>Surface.apply(H,.5+a*sx,.5+b*sy);
         this.from=([x,y])=>{const p=Surface.apply(back,x,y);return p&&[(p[0]-.5)/sx,(p[1]-.5)/sy];};
-      }else if(outline.across){
+      }else if(outline.across||surface.spec.lay){
         // Lay a square on the side itself, seen from the angle its lines give.
-        const {width,height}=surface.spec,f=Surface.FOCAL*Math.max(width,height),{right:r,down:d}=outline.across,p=[(point[0]-width/2)/f,(point[1]-height/2)/f,1];
+        const across=surface.spec.lay||outline.across,{width,height}=surface.spec,f=focal(surface.spec),{right:r,down:d}=across,point=across.at||outline.point,p=[(point[0]-width/2)/f,(point[1]-height/2)/f,1];
         const H=[0,1,2].flatMap(i=>[r[i],d[i],p[i]]),view=Surface.multiply([f,0,width/2,0,f,height/2,0,0,1],H),back=Surface.invert(view);
         const reach=[[1,0],[-1,0],[0,1],[0,-1]].map(([x,y])=>{let k=0;for(;k<3;k+=.01){const q=Surface.apply(view,x*k,y*k);if(!q||q[0]<box[0]||q[0]>box[2]||q[1]<box[1]||q[1]>box[3])break;}return k;});
-        const size=.68*Math.min(reach[0]+reach[1],reach[2]+reach[3]);
+        const size=across.size||.68*Math.min(reach[0]+reach[1],reach[2]+reach[3]);
         this.at=(a,b)=>Surface.apply(view,a*size,b*size);this.from=([x,y])=>{const q=Surface.apply(back,x,y);return q&&[q[0]/size,q[1]/size];};
       }else{
         const size=.8*Math.min(w,h),at=outline.round?[(left[0]+right[0])/2,(left[1]+right[1])/2]:point;
@@ -43,13 +64,15 @@
     locate(x,y,state){const uv=this.surface.lift(x,y,state);return uv&&this.from(uv);}
   }
 
-  /** Real width over height of a rectangle seen as `quad`, assuming a typical phone lens. */
-  function proportion(quad,{width,height}){
-    const f=Surface.FOCAL*Math.max(width,height),H=Surface.quadMap([[0,0],[1,0],[1,1],[0,1]],quad);if(!H)return null;
+  /** Real width over height of a rectangle seen as `quad`. */
+  function proportion(quad,spec){
+    const {width,height}=spec,f=focal(spec),H=Surface.quadMap([[0,0],[1,0],[1,1],[0,1]],quad);if(!H)return null;
     const size=k=>Math.hypot((H[k]-width/2*H[k+6])/f,(H[k+3]-height/2*H[k+6])/f,H[k+6]),r=size(0)/size(1);
     return r>.15&&r<7?r:null;
   }
 
+  /** Focal length in pixels: as measured, or that of a typical phone lens. */
+  const focal=({focal,width,height})=>focal||Surface.FOCAL*Math.max(width,height);
   /** Four points on the edges of a cylinder as one frame sees it. */
   function edges(surface,state,low,high){
     const s=state,x=-(s[0]*s[9]+s[3]*s[10]+s[6]*s[11]),z=-(s[2]*s[9]+s[5]*s[10]+s[8]*s[11]),d=Math.hypot(x,z);if(d<=surface.radius)return null;
@@ -74,7 +97,7 @@
     const s=placement.surface,turn=rotation*Math.PI/180,c=Math.cos(turn),n=Math.sin(turn);
     return grid((u,v)=>{
       const a=(u-art.x)/art.size*scale/100,b=(v-art.y)/art.size*scale/100,uv=placement.at(a*c-b*n+x/100,a*n+b*c+y/100),at=uv&&s.project(uv,state),seen=uv&&s.project(uv,s.start);
-      return at&&seen&&[at[0]/width*2-1,1-at[1]/height*2,u,v,seen[0]/width,seen[1]/height,s.kind==='plane'?1:Math.min(1,(at[2]-.06)*6)];
+      return at&&seen&&[at[0]/width*2-1,1-at[1]/height*2,u,v,seen[0]/width,seen[1]/height,s.kind==='plane'?1:Math.min(1,(at[2]-.14)*7)];
     });
   }
   /** Triangles for a picture the size of the tapped frame, such as its outline. */
@@ -88,6 +111,19 @@
     return new Float32Array(out);
   }
 
+  /** The shape of the object is measured better as more sides are seen. The design then takes its new place within a few
+   *  frames and not in one jump. Only that correction is eased: the camera's own movement always shows at once. */
+  class Settle {
+    constructor(){this.last=this.off=null;this.key=null;}
+    ease(mesh,key){
+      if(this.key!==null&&this.key!==key&&this.last?.length===mesh.length){
+        const n=mesh.length/7,off=this.off&&this.off.length===2*n?this.off:new Float32Array(2*n);for(let i=0;i<n;i++){off[2*i]=this.last[7*i]-mesh[7*i];off[2*i+1]=this.last[7*i+1]-mesh[7*i+1];}this.off=off;
+      }
+      this.key=key;if(this.off?.length*7!==mesh.length*2)this.off=null;
+      if(this.off){let most=0;for(let i=0;i<this.off.length;i++){this.off[i]*=.72;most=Math.max(most,Math.abs(this.off[i]));}for(let i=0,n=mesh.length/7;i<n;i++){mesh[7*i]+=this.off[2*i];mesh[7*i+1]+=this.off[2*i+1];}if(most<.001)this.off=null;}
+      this.last=mesh;return mesh;
+    }
+  }
   class Painter {
     constructor(){
       const canvas=this.canvas=document.createElement('canvas'),gl=this.gl=canvas.getContext('webgl',{alpha:true,premultipliedAlpha:true,antialias:true});
@@ -109,13 +145,14 @@
     }
     get lost(){return this.gl.isContextLost();}
     begin(width,height){const c=this.canvas,gl=this.gl;if(c.width!==width||c.height!==height){c.width=width;c.height=height;}gl.viewport(0,0,width,height);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);}
-    draw(name,vertices,{mask='solid',light=1,opacity=1}={}){
+    draw(name,vertices,{mask='solid',light=1,opacity=1,scene=null,lean=null}={}){
       const gl=this.gl,at=n=>gl.getUniformLocation(this.program,n);
       gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,this.textures[name]);gl.uniform1i(at('picture'),0);
       gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,this.textures[mask]);gl.uniform1i(at('mask'),1);
-      gl.activeTexture(gl.TEXTURE0);gl.uniform1f(at('light'),light);gl.uniform1f(at('opacity'),opacity);
+      gl.activeTexture(gl.TEXTURE0);gl.uniform1f(at('light'),light);gl.uniform1f(at('opacity'),opacity);gl.uniform1f(at('lit'),scene?1:0);
+      if(scene){const b=scene.sheet;gl.uniform3fv(at('white'),scene.white);gl.uniform3fv(at('black'),scene.black);gl.uniform1f(at('dull'),scene.dull||0);gl.uniform4f(at('box'),...scene.centre,...scene.half);gl.uniform4f(at('bend'),b[0],b[1],b[2],b[3]);gl.uniform2f(at('twist'),b[4],scene.middle);gl.uniform2fv(at('lean'),lean||[0,0]);}
       gl.bufferData(gl.ARRAY_BUFFER,vertices,gl.DYNAMIC_DRAW);gl.drawArrays(gl.TRIANGLES,0,vertices.length/7);
     }
   }
-  return {Placement,Painter,content,designMesh,outlineMesh,proportion};
+  return {Placement,Painter,Settle,content,designMesh,outlineMesh,proportion};
 });

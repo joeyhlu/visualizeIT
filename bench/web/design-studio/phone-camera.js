@@ -34,7 +34,7 @@
   const QUALITY_GATES=Object.freeze({freshMs:FRESH_MS,sourceMaxEdge:DISPLAY_EDGE,trackerMaxEdge:TRACK_EDGE,startupWatchdogMs:1500,tickIntervalMs:30});
   // The tracker gives up only for these; anything else it recovers from by itself.
   const FATAL=new Set(['insufficient-features','empty-mask','not-started','dimension-change']);
-  let stream=null,animation=null,busy=false,facing='environment',runtime='idle',hover={x:.5,y:.5},sourceTimestamp=0,sourceIdentity=null,lastTick=0,sourceOrientation='',trackingResult=null,trackingLost=false,searching=false,painter=null,placed=null,artBounds=undefined,grabbed=null,grabbedAt=0,candidateReady=false,cameraStalled=false;
+  let stream=null,animation=null,busy=false,facing='environment',runtime='idle',hover={x:.5,y:.5},sourceTimestamp=0,sourceIdentity=null,lastTick=0,sourceOrientation='',trackingResult=null,trackingLost=false,searching=false,painter=null,placed=null,settle=null,placedSerial=0,lamp=null,artBounds=undefined,grabbed=null,grabbedAt=0,candidateReady=false,cameraStalled=false;
   let decodedCallback=null,decodedSerial=0,decodedArrival=0,useDecodedCallback=false,counterSupported=false;
   let cameraGeneration=0;
   let renderMode='raw',cameraStarted=0,acceptedFrames=0,rejectedFrame='not-started',captureError=null,selectionError=null;
@@ -436,16 +436,16 @@
     ctx.clearRect(0,0,scene.width,scene.height);if(!sourceTimestamp)return;ctx.drawImage(source,0,0);
     // Only a frame with its own valid position draws anything: no stale outline or design.
     if(freshResult()&&candidateReady){
-      const {surface:shape,state:where,gain}=trackingResult,w=tracking.width,h=tracking.height;
+      const {surface:shape,state:where,gain,lean}=trackingResult,w=tracking.width,h=tracking.height;
       if(!painter||painter.lost)dress();
       // The shape is measured better as more sides are seen.
-      if(!placed||placed.outline.key!==state.frame.frameId||(placed.surface.spec!==shape&&String(Object.values(placed.surface.spec))!==String(Object.values(shape))))
-        placed=new Overlay.Placement(root.PhoneSurface.fromSpec(shape),{...trackingResult.outline,key:state.frame.frameId});
+      if(!placed||placed.outline.key!==state.frame.frameId||(placed.surface.spec!==shape&&JSON.stringify(placed.surface.spec)!==JSON.stringify(shape)))
+        {if(placed?.outline.key!==state.frame.frameId)settle=new Overlay.Settle();placed=new Overlay.Placement(root.PhoneSurface.fromSpec(shape),{...trackingResult.outline,key:state.frame.frameId});placed.serial=++placedSerial;}
       painter.begin(scene.width,scene.height);
-      if(confirmed&&appliedByUser)painter.draw('design',Overlay.designMesh(placed,where,w,h,placement,artBounds),{mask:'mask',light:gain,opacity:placement.opacity/100});
+      if(confirmed&&appliedByUser)painter.draw('design',settle.ease(Overlay.designMesh(placed,where,w,h,placement,artBounds),placed.serial),{mask:'mask',light:gain,lean,scene:lamp,opacity:placement.opacity/100});
       else painter.draw('outline',Overlay.outlineMesh(placed,where,w,h));
       ctx.drawImage(painter.canvas,0,0);
-    }
+    }else if(settle)settle.last=null;
     timings.renderMs=ms(performance.now()-start);
   }
   /** Hand the pictures to the graphics chip: on first use, and again if the phone dropped them. */
@@ -468,9 +468,12 @@
     c.putImageData(image,0,0);
     maskCanvas.width=width;maskCanvas.height=height;const m=maskCanvas.getContext('2d'),shape=m.createImageData(width,height);
     for(let i=0;i<mask.length;i++)shape.data[i*4+3]=mask[i];m.putImageData(shape,0,0);
+    lamp=root.PhoneLight?root.PhoneLight.read(snapshot,mask,width,height):null;matchDesign();
     placed=null;candidateReady=true;if(painter&&!painter.lost){painter.picture('outline',candidate);painter.picture('mask',maskCanvas);}
   }
-  function cacheArtwork(){if(painter&&!painter.lost)painter.picture('design',appliedArtwork);}
+  /** Bring the richest colours of the design into the range of the scene. */
+  function matchDesign(){if(lamp&&appliedArtwork.width>1)lamp={...lamp,dull:root.PhoneLight.fade(lamp,appliedArtwork)};}
+  function cacheArtwork(){matchDesign();if(painter&&!painter.lost)painter.picture('design',appliedArtwork);}
   function tick(timestamp){
     if(state.phase!=='live')return;animation=requestAnimationFrame(tick);
     if(timestamp-lastTick<30)return;lastTick=timestamp;
