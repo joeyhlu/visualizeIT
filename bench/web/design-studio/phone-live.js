@@ -21,6 +21,7 @@
   const FEW=130;                              // corners used to find the first cameras
   const VIEWS=8;                              // outlines used for the shape
   const COAST=60;                             // frames a design moves on with the picture around it while the camera's place is lost
+  const ASTRAY=.15;                           // how far, as a share of its size, a guess may be from where the object was last outlined
   const ROUND=.6;                             // how sure the outline must be before a thing is taken for round at once
   const median=a=>{const s=Array.from(a).sort((x,y)=>x-y);return s.length?s[s.length>>1]:0;};
   const gap=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1],a[2]-b[2]);
@@ -499,9 +500,12 @@
       if(key)this.send({type:'key',key});
     }
     setMask(data){
-      const round=roundness(this.cv,data.mask,data.width,this.size.width),likely=round?.sure>ROUND?round.tilt:null;
+      let round=roundness(this.cv,data.mask,data.width,this.size.width);
+      // Round things have a straight part to put a design on. Without one it is something else, such as a shirt.
+      if(round?.sure>ROUND&&!Surface.bandOf(Surface.cylinderFrom({...this.size,...round}),data.mask,data.width))round={...round,sure:.5};
+      const likely=round?.sure>ROUND?round.tilt:null;
       const r=this.print.setMask({...data,likely});if(!r.outline)return this.out=r;
-      this.outline=r.outline;this.outline.sure=round?round.sure:null;this.outline.stands=round&&[round.axis[0]*Math.cos(round.tilt),round.axis[1]*Math.cos(round.tilt),Math.sin(round.tilt)];this.body=likely!==null&&!r.outline.quad?round:null;this.anchor={n:this.home,m:[1,0,0,0,1,0]};this.first=this.heft(data);this.mask={mask:data.mask,width:data.width};this.send({type:'tap',n:this.home,mask:data.mask,wide:data.width,outline:r.outline});return this.out=this.fitted(this.choose(r));
+      this.outline=r.outline;this.outline.sure=round?round.sure:null;this.outline.stands=round&&[round.axis[0]*Math.cos(round.tilt),round.axis[1]*Math.cos(round.tilt),Math.sin(round.tilt)];this.body=likely!==null&&!r.outline.quad?round:null;this.anchor={n:this.home,m:[1,0,0,0,1,0]};this.pin=this.spot=null;this.first=this.heft(data);this.mask={mask:data.mask,width:data.width};this.send({type:'tap',n:this.home,mask:data.mask,wide:data.width,outline:r.outline});return this.out=this.fitted(this.choose(r));
     }
     update(frame){
       if(!this.follower||this.home===null||frame.width!==this.size.width||frame.height!==this.size.height)return this.out=this.print.update(frame);
@@ -520,7 +524,7 @@
      *  with outlined() before the next is asked for. */
     ask(){
       if(!this.outline||this.asking)return null;const next=this.waiting.shift();if(next){this.asking=true;return next;}
-      const key=this.follower.keys.at(-1),away=!this.follower.camera&&this.follower.lost>8;if(this.map?.shape&&!away||!key||key.n<=Math.max(this.asked,this.home))return null;
+      const key=this.follower.keys.at(-1),away=!this.follower.camera&&this.follower.lost>8;if(this.map?.shape&&!this.map.shape.rough&&!away||!key||key.n<=Math.max(this.asked,this.home))return null;
       // Lost altogether: look where it was last.
       const m=this.carry(key.n)||this.where;if(!m)return null;const [x,y]=this.outline.point,p=[(m[0]*x+m[1]*y+m[2])/this.size.width,(m[3]*x+m[4]*y+m[5])/this.size.height];
       if(p.some(v=>v<.06||v>.94))return null;this.asked=key.n;this.asking=true;return {n:key.n,point:{x:p[0],y:p[1]}};
@@ -564,7 +568,7 @@
       const board=this.map&&(!this.map.shape||this.map.shape.rough)&&this.follower.camera?this.guess():null;
       if(board?.state)return this.answer(board.state,'tracking',board,'guess');
       const on=!this.follower.camera&&this.coast();if(on)return this.answer(on.state,'tracking',on,'coast');
-      const m=(!this.map?.shape||!this.follower.camera)&&this.carry();if(m){this.where=m;const drum=this.barrel(),state=drum&&rolled(drum,m,this.size);return state?this.answer(state,'tracking',{surface:drum.spec},'nearby'):this.answer([...m,0,0,1],'tracking',{surface:{kind:'plane',...this.size}},'nearby');}
+      const m=(!this.map?.shape||this.map.shape.rough||!this.follower.camera)&&this.carry();if(m){this.where=m;const drum=this.barrel(),state=drum&&rolled(drum,m,this.size);return state?this.answer(state,'tracking',{surface:drum.spec},'nearby'):this.answer([...m,0,0,1],'tracking',{surface:{kind:'plane',...this.size}},'nearby');}
       if(room?.state)return this.answer(room.state,'tracking',room,'rough');
       if(r?.valid)return {...r,by:'print'};
       return this.answer(null,'searching');
@@ -576,11 +580,11 @@
     }
     /** Correct how far away the object is: at the right distance it moves with the newest outline of it. */
     nearer(c,depth){
-      const {n,m}=this.anchor,to=n!==this.home&&this.follower.keys.find(k=>k.n===n)?.camera;if(!to)return depth;
-      const {area,x,y}=this.first,size={...this.size,f:this.map.f},e=eye(c),v=beam(size,c,[x,y]),at=[m[0]*x+m[1]*y+m[2],m[3]*x+m[4]*y+m[5]],grown=Math.log(Math.hypot(m[0],m[3])),span=Math.sqrt(area);let best=1/0,out=depth;
+      const {n,m}=this.anchor,to=n!==this.home&&this.follower.keys.find(k=>k.n===n)?.camera;if(!to)return {depth,off:0};
+      const {area,x,y}=this.first,size={...this.size,f:this.map.f},e=eye(c),v=beam(size,c,[x,y]),at=[m[0]*x+m[1]*y+m[2],m[3]*x+m[4]*y+m[5]],grown=Math.log(Math.hypot(m[0],m[3])),span=Math.sqrt(area);let best=1/0,out={depth,off:0};
       for(let i=-14;i<=14;i++){
         const far=depth*Math.exp(i*.05),X=v.map((q,i)=>e[i]+q*far),p=spot(size,to,X);if(!p)continue;
-        const off=((p[0]-at[0])**2+(p[1]-at[1])**2)/(.03*span)**2+((Math.log(far/gap(X,eye(to)))-grown)/.05)**2+(i*.05/.5)**2;if(off<best){best=off;out=far;}
+        const off=((p[0]-at[0])**2+(p[1]-at[1])**2)/(.03*span)**2+((Math.log(far/gap(X,eye(to)))-grown)/.05)**2+(i*.05/.5)**2;if(off<best){best=off;out={depth:far,off:Math.hypot(p[0]-at[0],p[1]-at[1])/Math.max(span,span*Math.exp(grown))};}
       }
       return out;
     }
@@ -591,16 +595,17 @@
         const c=this.follower.keys.find(k=>k.n===this.home)?.camera||(this.stood?.serial===serial?this.stood.camera:null);if(!c)return null;
         const {mask,width}=this.mask,o=this.outline,e=eye(c),k=width/size.width,tall=mask.length/width,all=[],inside=[];
         for(const X of this.map.X.values()){const p=spot(size,c,X);if(!p||p[0]<0||p[1]<0||p[0]>=size.width||p[1]>=size.height)continue;all.push([p,X]);const i=Math.round(p[1]*k),j=Math.round(p[0]*k);if(i<tall&&j<width&&mask[i*width+j]>0)inside.push([p,X]);}
-        let {depth}=distance(all,inside,o,X=>gap(X,e));if(!depth)return null;depth=this.nearer(c,depth);const v=beam(size,c,o.point),n=[c[6],c[7],c[8]],b=o.box;
+        const found=distance(all,inside,o,X=>gap(X,e)).depth;if(!found)return null;const {depth,off}=this.nearer(c,found),v=beam(size,c,o.point),n=[c[6],c[7],c[8]],b=o.box;
         const drum=this.barrel();
         if(drum){
           // The same, for something that looks round: its body at that distance.
           const s=drum.start,far=depth/(1-drum.radius),turn=q=>[0,1,2].map(i=>c[i]*q[0]+c[3+i]*q[1]+c[6+i]*q[2]),P=turn([s[9],s[10],s[11]]).map((v,i)=>e[i]+v*far);
-          this.board={kind:'round',serial,map:this.map,few:all.length<30,from:this.anchor.n,camera:c,axis:this.body.axis,data:{P,d:turn([s[1],s[4],s[7]]),r:drum.radius*far,k:0}};return place(size,this.board,c,this.follower.camera);
+          this.board={kind:'round',off,serial,map:this.map,few:all.length<30,from:this.anchor.n,camera:c,axis:this.body.axis,data:{P,d:turn([s[1],s[4],s[7]]),r:drum.radius*far,k:0}};return off>ASTRAY?null:place(size,this.board,c,this.follower.camera);
         }
-        this.board={kind:'flat',serial,map:this.map,few:all.length<30,from:this.anchor.n,camera:c,axis:o.axis,data:{n,d:dot(n,v.map((q,i)=>e[i]+q*depth))},corners:[[b[0],b[1]],[b[2],b[1]],[b[2],b[3]],[b[0],b[3]]].map(([x,y])=>[.85*x+.15*(b[0]+b[2])/2,.85*y+.15*(b[1]+b[3])/2])};
+        this.board={kind:'flat',off,serial,map:this.map,few:all.length<30,from:this.anchor.n,camera:c,axis:o.axis,data:{n,d:dot(n,v.map((q,i)=>e[i]+q*depth))},corners:[[b[0],b[1]],[b[2],b[1]],[b[2],b[3]],[b[0],b[3]]].map(([x,y])=>[.85*x+.15*(b[0]+b[2])/2,.85*y+.15*(b[1]+b[3])/2])};
       }
-      return place(size,this.board,this.board.camera,this.follower.camera);
+      // The newest outline shows it somewhere else altogether: the map is not good enough yet.
+      return this.board.off>ASTRAY?null:place(size,this.board,this.board.camera,this.follower.camera);
     }
     /** Notice when the object itself is picked up: its print then goes somewhere else than its place in the room. */
     watchHand(r,room){
@@ -612,15 +617,25 @@
       const spec=out.surface;if(!out.valid||!spec||!this.mask)return out;const {mask,width}=this.mask,shape=out.by==='room'||out.by==='rough'?this.map.shape:null,key=shape||(out.by==='guess'?this.board:out.by==='nearby'&&this.drum)||(spec.kind==='plane'?'plane':spec);
       if(this.fit?.key!==key){
         this.fit={key,extra:null};
-        if(spec.kind==='cylinder')this.fit.extra={band:Surface.bandOf(Surface.fromSpec(spec),mask,width)};
+        if(spec.kind==='cylinder')this.fit.extra={band:this.steady(Surface.fromSpec(spec),Surface.bandOf(Surface.fromSpec(spec),mask,width))};
         else{
           // Until the side's own angle is known: the one its lines give, or facing the person.
           const o=this.outline,c=shape?.camera,n=shape?.data.n,focal=this.map?.f||Surface.FOCAL*Math.max(this.size.width,this.size.height),size={...this.size,focal};
           const normal=shape?[0,1,2].map(i=>c[i*3]*n[0]+c[i*3+1]*n[1]+c[i*3+2]*n[2]):o.across&&Math.abs(unit(Surface.cross(o.across.right,o.across.down))[2])>.54?Surface.cross(o.across.right,o.across.down):[0,0,1];
-          if(!o.quad||shape&&!Surface.squared(normal,o.quad,size))this.fit.extra={focal,lay:Surface.layOn(normal,size,o,mask,width)};
+          if(!o.quad||shape&&!Surface.squared(normal,o.quad,size)){const lay=Surface.layOn(normal,size,this.spot?{...o,point:this.spot}:o,mask,width);this.fit.extra={focal,lay};if(lay?.size)this.spot||=lay.at;}
         }
       }
       if(this.fit.extra)out.surface={...spec,...this.fit.extra};return out;
+    }
+    /** Each new measurement finds the straight part a little higher or lower. A design that is already on show stays
+     *  where it is along the object as long as most of it still fits there. */
+    steady(g,band){
+      const at=(x,y)=>g.lift(x,y,g.start),pin=this.pin,r=g.radius;if(pin){
+        const uv=at(...pin.at),half=pin.half*r;if(uv&&(!band||Math.min(band[1],uv[1]+half)-Math.max(band[0],uv[1]-half)>1.4*half))return [uv[1]-half,uv[1]+half];
+      }
+      if(!band)return null;const tap=at(...this.outline.point);if(!tap)return band;
+      const half=Math.min(1.855*r/.92,band[1]-band[0])/2,h=Math.max(band[0]+half,Math.min(band[1]-half,tap[1])),p=g.project([tap[0],h],g.start);
+      if(p)this.pin={at:[p[0],p[1]],half:half/r};return band;
     }
     /** How much brighter the object is around the design than when it was tapped, and which way that changes across it. */
     light(gray,{surface,state}){
