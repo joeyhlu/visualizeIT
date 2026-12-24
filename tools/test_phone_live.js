@@ -101,6 +101,12 @@ function shapes({rimOf,turnedLike,Live,Look}){
   const marks=[];for(let i=0;i<10;i++)for(let j=0;j<10;j++){const u=(i-4.5)*.05,v=(j-4.5)*.05,z=v<0?2:2/(1+2*v);marks.push([[180+400*u,240+400*v],[u*z,v*z,z]]);}
   const edge=see.edge(marks,.01);assert(edge,'the edge is found');assert(edge.on(180,200)&&!edge.on(180,280),'and which side was tapped');assert(Math.hypot(edge.p[0]-.5,edge.p[1],edge.p[2])<.01,`the tapped side faces the camera: ${edge.p}`);
   assert(!see.edge(marks.map(([p,[x,y,z]])=>[p,[x,y,2]]),.01),'one flat side has no edge');
+  // The tapped spot lies within every newer outline. A place that does not gives way to that outline.
+  const check=Object.create(Live.prototype),wide=36,mask=new Uint8Array(36*48);for(let i=10;i<30;i++)for(let j=10;j<20;j++)mask[i*wide+j]=1;
+  Object.assign(check,{size:{width:360,height:480},outline:{point:[150,200]},home:0,anchor:{n:5},follower:{n:9,live:[]},first:{area:300*200},keyed:null,outside:0,print:{},body:null,held:()=>[1,0,20,0,1,0]});
+  assert(check.away([150,200],mask,wide)<15,'inside an outline');assert(Math.abs(check.away([260,200],mask,wide)-80)<=20,'and beside it');
+  const far={valid:true,by:'guess',surface:{kind:'plane',width:360,height:480},state:[1,0,150,0,1,0,0,0,1]};
+  assert.equal(check.checked(far),far,'a place that no outline speaks against stays');check.outside=1;const put=check.checked(far);assert.equal(put.by,'nearby');assert(Math.abs(check.at(put,[150,200])[0]-170)<1,'else the outline says where it is');
   console.log('Cups, bowls and places on the object passed.');
 }
 

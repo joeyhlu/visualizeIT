@@ -695,7 +695,7 @@
     constructor(cv,send){this.cv=cv;this.send=send;this.print=new PhoneTracker.Tracker(cv);this.follower=null;this.corrected=0;this.based=null;this.lastAt=null;this.reset();}
     reset(){this.follower?.close();this.follower=null;this.print.reset();this.map=null;this.clear();this.send({type:'reset'});}
     /** Forget the object, not the room. */
-    clear(){this.grip?.close();this.tapped?.mat.delete();for(const q of this.film||[])q.image.mat.delete();Object.assign(this,{grip:null,shown:null,lies:false,steadily:0,votesOff:0,tapped:null,film:null,stage:null,point:null,better:null,bends:false,outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,parted:0,wayward:0,apart:0,moved:false,gain:1,lean:[0,0],before:null,fit:null,body:null,drum:null,kept:null,where:null,doubt:0,steps:null,mean:null,left:false,tremble:0,trembles:false});}
+    clear(){this.grip?.close();this.tapped?.mat.delete();for(const q of this.film||[])q.image.mat.delete();Object.assign(this,{grip:null,shown:null,tried:null,outside:0,printed:undefined,lies:false,steadily:0,votesOff:0,tapped:null,film:null,stage:null,point:null,better:null,bends:false,outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,parted:0,wayward:0,apart:0,moved:false,gain:1,lean:[0,0],before:null,fit:null,body:null,drum:null,kept:null,where:null,doubt:0,steps:null,mean:null,left:false,tremble:0,trembles:false});}
     close(){this.clear();this.sharper({});this.follower?.close();this.follower=null;this.print.close();}
     /** Drop the object but stay in the room. */
     forget(){if(!this.follower)return this.reset();this.print.reset();this.clear();if(this.map)this.map.shape=null;this.send({type:'forget'});}
@@ -752,7 +752,7 @@
       const gripped=this.grip?.held>5&&!!this.follower.camera&&!!this.out?.valid&&(this.out.by!=='print'||!!sure);        // the look of the object itself says more than its print
       if(!sure&&!gripped&&!(this.print.lost&&this.follower.map&&this.follower.n%3)||!this.print.lost&&this.print.state&&(!gripped||this.follower.n%4===0))r=this.print.update(frame);
       if(r?.valid&&this.keyed!==null){const tap=this.at(r,this.outline.point);if(tap)this.send({type:'spot',n:this.keyed,tap});}
-      const chosen=this.choose(r,sure);if(chosen.valid&&['room','guess','nearby'].includes(chosen.by))this.keep(chosen);const out=this.out=this.fitted(chosen);out.key=this.keyed;
+      const chosen=this.checked(this.choose(r,sure));if(chosen.valid&&['room','guess','nearby'].includes(chosen.by))this.keep(chosen);if(chosen.valid&&chosen.by==='print')this.printed=this.follower.n;const out=this.out=this.fitted(chosen);out.key=this.keyed;
       if(this.keyed!==null&&out.valid&&out.by!=='print'){const p=this.at(out,this.outline.point);if(p){(this.shown||=new Map()).set(this.keyed,p);if(this.shown.size>12)this.shown.delete(this.shown.keys().next().value);}}
       // Tells the drawing apart from the camera's movement when the place itself was corrected.
       const base=`${out.by}|${this.map?.serial}|${out.valid?JSON.stringify(out.surface):''}`;const changed=out.valid&&(this.based?.base!==base||this.based.map!==this.map||this.based.fit!==this.fit),flow=out.valid&&(changed||this.grip)?this.passed(out):null;if(changed){this.based={base,map:this.map,fit:this.fit};this.corrected++;out.flow=flow;}
@@ -770,7 +770,7 @@
     /** Take out what is left of a slide, by the look of the object itself under the design. */
     tighten(out,flow){
       if(!this.grip)return;if(!out.valid||!out.surface)return this.grip.skip();
-      const got=this.grip.hold(this.fine||{mat:this.follower.last,x:0,y:0,k:1},out,this.corrected,flow,this.keyed);out.state=got.state;out.grip=got.sure;if(got.sure&&this.grip.calm&&out.surface.kind==='sheet')this.steadily++;
+      const got=this.grip.hold(this.fine||{mat:this.follower.last,x:0,y:0,k:1},out,this.corrected,flow,this.keyed);out.state=got.state;out.grip=got.sure;if(got.sure&&out.by==='room')this.gripped=this.follower.n;if(got.sure&&this.grip.calm&&out.surface.kind==='sheet')this.steadily++;
       // Held where it was tapped while the print runs off: the print is a reflection.
       if(out.by==='print'&&got.sure&&!this.grip.adrift)this.wayward=got.off>.017*Math.max(this.size.width,this.size.height)?this.wayward+1:Math.max(0,this.wayward-1);
       // Nothing under the design looks like it did, and the print has left the place where the picture around it went: a reflection as well.
@@ -919,11 +919,15 @@
         // Its sides say where it is, whatever handle or shadow the outline took in.
         const wide2=q=>Math.hypot(q.left[0]-q.right[0],q.left[1]-q.right[1]),both=stands?.sure>.4&&stands.rim?.sure&&this.body.rim?.sure;
         const z=stands?.sure>.6?wide2(stands)/wide2(this.body):0,long=z&&Math.exp(stands.x[6]-this.body.x[6]),fair=z/k>.8&&z/k<1.25&&!was.cut&&long>.6&&long<1.2;    // an outline that takes in the foot of a glass, or half of it, says nothing
-        if(fair&&newer){
+        const span=.1*Math.sqrt(now.area),holds=m=>{const [x,y]=this.outline.point;return this.away([m[0]*x+m[1]*y+m[2],m[3]*x+m[4]*y+m[5]],mask,wide)<span;};
+        const sides=()=>{
           const from=both?this.body.rim.at:this.body.low,to=both?stands.rim.at:stands.low,c=z*Math.cos(turn),q=z*Math.sin(turn);
-          this.anchor={n,fixed:true,lean:both?stands.tilt-(this.body.read??this.body.tilt):0,m:[c,-q,to[0]-c*from[0]+q*from[1],q,c,to[1]-q*from[0]-c*from[1]]};this.origin=null;
-        }else if(newer&&like>.6&&like<1.6&&!now.cut&&!was.cut){const c=k*Math.cos(turn),q=k*Math.sin(turn);this.anchor={n,m:[c,-q,now.x-c*was.x+q*was.y,q,c,now.y-q*was.x-c*was.y]};this.origin=null;}
+          return [c,-q,to[0]-c*from[0]+q*from[1],q,c,to[1]-q*from[0]-c*from[1]];
+        },sided=fair&&newer?sides():null;
+        if(sided&&holds(sided)){this.anchor={n,fixed:true,lean:both?stands.tilt-(this.body.read??this.body.tilt):0,m:sided};this.origin=null;}
+        else if(newer&&like>.8&&like<1.22&&!now.cut&&!was.cut){const c=k*Math.cos(turn),q=k*Math.sin(turn);this.anchor={n,m:[c,-q,now.x-c*was.x+q*was.y,q,c,now.y-q*was.x-c*was.y]};this.origin=null;}
         else if(!(like>.5&&like<2)&&!now.cut)return;       // something else was outlined
+        if(this.tried?.has(n)&&!now.cut&&this.anchor.n===n)this.outside=this.away(this.tried.get(n),mask,wide)>1.5*span?(this.outside||0)+1:0;
       }
       this.send({type:'outline',n,mask,wide});
     }
@@ -964,11 +968,14 @@
         const a=this.at(r,this.outline.point),b=room.state&&this.at({surface:room.surface,state:room.state},this.outline.point),box=this.outline.box;
         const near=a&&b&&Math.hypot(a[0]-b[0],a[1]-b[1])<.03*Math.min(box[2]-box[0],box[3]-box[1]);this.agreed=near?this.agreed+1:0;this.parted=near?Math.max(0,this.parted-1):Math.min(40,this.parted+1);if(this.parted>7)this.wayward=30;
         // What is seen in a shiny side moves on its own: a print that keeps leaving the object is such a reflection.
-        if(this.agreed<AGREED&&this.parted<8&&!(this.body&&r.surface.kind==='plane'))return {...r,by:'print'};
+        // Print that was let go a while ago does not come back against the room.
+        const gone=this.printed!==undefined&&this.follower.n-this.printed>10&&room.state&&!near;
+        if(this.agreed<AGREED&&this.parted<8&&!gone&&!(this.body&&r.surface.kind==='plane'))return {...r,by:'print'};
       }
       if(room&&!room.rough){
-        // The outline shows best where something round is, the room how far it has turned.
-        const strayed=this.strayed(room);if(this.weighed!==this.anchor.n&&this.anchor.fixed){this.weighed=this.anchor.n;this.astray=strayed?(this.astray||0)+1:0;}if(strayed&&this.astray>(this.follower.agree<.7?0:1)){const state=turnedLike(strayed.state,room.surface.kind==='cylinder'?room.state:strayed.state);if(!room.hidden)return this.answer(state,'tracking',{surface:strayed.surface},'nearby');}
+        // The outline shows best where something round is, the room how far it has turned. Where the look of the object has
+        // just agreed with the room, one poor outline says nothing.
+        const strayed=this.strayed(room);if(this.weighed!==this.anchor.n&&this.anchor.fixed){this.weighed=this.anchor.n;this.astray=strayed?(this.astray||0)+1:0;}if(strayed&&this.astray>(this.follower.n-this.gripped<20?2:this.follower.agree<.7?0:1)){const state=turnedLike(strayed.state,room.surface.kind==='cylinder'?room.state:strayed.state);if(!room.hidden)return this.answer(state,'tracking',{surface:strayed.surface},'nearby');}
         if(room.hidden)return this.answer(null,'turned-away',room);
         return this.answer(room.state,'tracking',room,'room');
       }
@@ -985,6 +992,22 @@
       if(room?.state)return this.answer(room.state,'tracking',room,'rough');
       if(r?.valid)return {...r,by:'print'};
       return this.answer(null,'searching');
+    }
+    /** The tapped spot has to lie within every newer outline of the object. A place that does not is wrong, whatever it
+     *  rests on, and until it does again the design goes by the newest outline itself. */
+    checked(out){
+      const p=out.valid&&out.by!=='nearby'&&this.at(out,this.outline.point);if(p&&this.keyed!==null){(this.tried||=new Map()).set(this.keyed,p);if(this.tried.size>12)this.tried.delete(this.tried.keys().next().value);}
+      if(!out.valid||out.by==='nearby'||this.anchor.n===this.home)return out;const m=this.held(),[x,y]=this.outline.point;if(!m)return out;
+      // A whole object away from where the newest outline went, or on a body that does not even hold the tapped spot, there
+      // is no need to wait for the next one.
+      const lost=!p||Math.hypot(p[0]-m[0]*x-m[1]*y-m[2],p[1]-m[3]*x-m[4]*y-m[5])>.8*Math.sqrt(this.first.area)*Math.hypot(m[0],m[3])&&this.follower.n-this.anchor.n<40;
+      if(!this.outside&&!lost)return out;const s=this.body?this.standing(m):null;if(this.body&&!s)return out;
+      return s?this.answer(s.state,'tracking',s,'nearby'):this.answer([...m,0,0,1],'tracking',{surface:{kind:'plane',...this.size}},'nearby');
+    }
+    /** How far a spot of the picture is from an outline, in camera pixels. */
+    away([x,y],mask,wide){
+      const k=this.size.width/wide,tall=mask.length/wide;let best=1/0;for(let i=0;i<tall;i+=2)for(let j=0;j<wide;j+=2)if(mask[i*wide+j]>0){const d=(j*k-x)**2+(i*k-y)**2;if(d<best)best=d;}
+      return Math.sqrt(best);
     }
     /** Where the newest outline has a round thing, when that is somewhere else than `board` says. Else null. */
     strayed(board){
@@ -1003,8 +1026,18 @@
     }
     /** Something round as its newest outline has it, or null. */
     standing(m=this.held()){
-      const drum=m&&this.barrel(),s=drum&&rolled(drum,m,this.size);if(!s)return null;const lean=this.anchor.lean,rim=this.body.rim,h=lean&&rim&&drum.lift(...rim.at,drum.start)?.[1];
-      return {surface:drum.spec,state:h===undefined||!lean?s:leaned(s,drum.radius,h,lean)};
+      const drum=m&&this.barrel(),s=drum&&this.within(drum,rolled(drum,m,this.size),m);if(!s)return null;const lean=this.anchor.lean,rim=this.body.rim,h=lean&&rim&&drum.lift(...rim.at,drum.start)?.[1];
+      const plain={surface:drum.spec,state:s};if(h===undefined||!lean)return plain;
+      // The spot goes up or down a little as it leans. When it goes far, what looked like a rim was something else.
+      const tipped={surface:drum.spec,state:leaned(s,drum.radius,h,lean)},a=this.at(plain,this.outline.point),b=this.at(tipped,this.outline.point);
+      return a&&b&&Math.hypot(a[0]-b[0],a[1]-b[1])<.2*Math.sqrt(this.first.area)*Math.hypot(m[0],m[3])?tipped:plain;
+    }
+    /** The place `s` of a round body, moved so that the tapped spot stays about where the outline has it. A shoe that looked
+     *  round comes out as a body of quite another size, and its near side runs off as the camera comes closer. */
+    within(drum,s,m){
+      const [x,y]=this.outline.point,p=this.at({surface:drum.spec,state:s},[x,y]);if(!p)return s;
+      const d=[m[0]*x+m[1]*y+m[2]-p[0],m[3]*x+m[4]*y+m[5]-p[1]],l=Math.hypot(...d),most=.12*Math.sqrt(this.first.area)*Math.hypot(m[0],m[3]);if(l<=most)return s;
+      const k=(1-most/l)*s[11]/drum.f;return [...s.slice(0,9),s[9]+d[0]*k,s[10]+d[1]*k,s[11]];
     }
     /** Right after the tap nothing has shown yet where the object is by now. A guess far from where the picture
      *  around it went is wrong: the few points it rests on are not on the object. */
@@ -1058,7 +1091,10 @@
      *  and with the newest outline of it. */
     nearer(c,depth){
       const {n,m}=this.anchor,to=n!==this.home&&this.follower.keys.find(k=>k.n===n)?.camera,seen=this.traced.map(q=>({at:q.at,camera:this.follower.keys.find(k=>k.n===q.n)?.camera||(q.map===this.map?q.camera:null)})).filter(q=>q.camera),serial=this.map.serial;
-      if(seen.length>3){const d=this.traceable(c,depth,seen);this.scale={serial,by:d/depth};return {depth:d,off:0,traced:true};}
+      if(seen.length>3){const d=this.traceable(c,depth,seen);
+        // What shows through a clear glass moves like the table behind it, and leaves the outline of the glass.
+        const {area,x,y}=this.first,size={...this.size,f:this.map.f},e=eye(c),p=to&&this.anchor.fixed&&spot(size,to,beam(size,c,[x,y]).map((q,i)=>e[i]+q*d)),aside=p?Math.hypot(p[0]-m[0]*x-m[1]*y-m[2],p[1]-m[3]*x-m[4]*y-m[5])/(Math.sqrt(area)*Math.max(1,Math.hypot(m[0],m[3]))):0;
+        if(aside>.25){this.traced=[];this.scale=null;}else{this.scale={serial,by:d/depth};return {depth:d,off:0,traced:true};}}
       if(this.scale?.serial===serial){depth*=this.scale.by;if(!to)return {depth,off:0,traced:true};}
       if(!to)return {depth,off:0};
       const {area,x,y}=this.first,size={...this.size,f:this.map.f},e=eye(c),v=beam(size,c,[x,y]),at=[m[0]*x+m[1]*y+m[2],m[3]*x+m[4]*y+m[5]],grown=Math.log(Math.hypot(m[0],m[3])),span=Math.sqrt(area);let best=1/0,out={depth,off:0};
@@ -1084,6 +1120,8 @@
         const {mask,width}=this.mask,o=this.outline,e=eye(c),k=width/size.width,tall=mask.length/width,all=[],inside=[];
         for(const X of this.map.X.values()){const p=spot(size,c,X);if(!p||p[0]<0||p[1]<0||p[0]>=size.width||p[1]>=size.height)continue;all.push([p,X]);const i=Math.round(p[1]*k),j=Math.round(p[0]*k);if(i<tall&&j<width&&mask[i*width+j]>0)inside.push([p,X]);}
         const {depth:found,sharp}=distance(all,inside,o,X=>gap(X,e));if(!found)return null;const near=this.nearer(c,found);const off=near.off,depth=sharp&&!near.traced?found:near.depth,v=beam(size,c,o.point),n=[c[6],c[7],c[8]],b=o.box;
+        // An outline of which not even the sides were clear does not overrule a guess that has been standing.
+        if(off>ASTRAY&&off<2*ASTRAY&&!this.anchor.fixed&&this.board?.serial===serial&&this.board.off<=ASTRAY){Object.assign(this.board,{leans:!!this.map.shape,map:this.map,few:all.length<30,from:this.anchor.n});return place(size,this.improve(this.board),this.board.camera,this.follower.camera);}
         const known=this.leaning(c),first=this.leant===null,drum=this.barrel(known??this.leant);
         if(drum){
           // The same, for something that looks round: its body at that distance.

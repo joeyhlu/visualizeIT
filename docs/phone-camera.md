@@ -146,6 +146,12 @@ Things to keep when changing this:
   their marks (`Look.edge`). Only the tapped side then counts for the shape, the grip and
   the size of the design (`cut`). The two sides together must explain two thirds of
   the marks, or a bent chair is split where it has no edge.
+- The tapped spot has to lie within every newer outline of the object (`checked`). A place
+  that does not, or that is a whole object away from the newest outline, gives way to that
+  outline. Before this rule a design could leave a shoe or a clear mug for seconds. An
+  outline that suddenly takes in the neighbouring shoe is not used (`like`).
+- Print that was let go a while ago does not take over again from the room, and one poor
+  outline does not overrule a guess that has been standing.
 - The drawing glides over a correction only if it is told (`corrected`, with `flow`). Every
   new shape is one, and so is a place that hops (`leap`). Measure the drawn design against
   the object's own texture from frame to frame: the tracked place does not show this.
@@ -239,6 +245,32 @@ phone filmed them.
 The whole page was run in an emulated iPhone 13 on some of these clips. It ran
 without page errors, but slower than the replay, and two plain scenes that held
 in the replay were lost there. No physical phone has been measured.
+
+### Sliding, 24 December 2026
+
+The scores above count a clip as right while the design is roughly on its spot. A slow
+slide passes that. Since then sliding is measured directly: the object's own texture
+under the design is followed through the clip, and the distance between that texture and
+the drawn design is the error, in pixels of a 1080 wide picture.
+
+| Check | Before | Now |
+|---|---|---|
+| 21 iPhone clips, typical error | 38 | 3 |
+| Largest jump of the drawing on a quick book clip | 69 | 3 |
+| Largest jump on a pair of boots | 100 | 29 |
+| 14 clips not used before, in the real page in an emulated iPhone, share of time within 15 pixels | 58% | 63% |
+
+The typical error of 38 was measured on the version of the night before; the jumps on the
+version at the start of the last round. The 14 clips not used before gained less than the
+21. On 12 further unused clips, 8
+were typically within 9 pixels. After looking away for 1.5 seconds the design was found
+again on 10 of 10 clips, typically 2 pixels off.
+
+Not solved: on laptops the design still slides 60 to 140 pixels in the first seconds, until
+the screen has been measured apart from the keyboard. Clear square bottles, the dark
+grip of a camera, and outlines that take in a neighbouring object can still slide.
+The recorded camera positions are wrong for clear glass, so those clips were judged by eye.
+No physical phone has been measured.
 
 ## Verification
 
