@@ -27,6 +27,7 @@
   /** Every picture here is {mat,x,y,k}: the part of the camera picture that starts at x, y, with k pixels for each one of
    *  the camera picture as phone-live.js sees it. Places are always in pixels of the latter. */
   const into=(q,[x,y])=>[(x-q.x+.5)*q.k-.5,(y-q.y+.5)*q.k-.5],outof=(q,x,y)=>[(x+.5)/q.k-.5+q.x,(y+.5)/q.k-.5+q.y];
+  const gap=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1]);
   const copy=(cv,m)=>{const o=new cv.Mat();m.copyTo(o);return o;};      // clone() shares its pixels in OpenCV.js
 
   /** A place of the surface in one picture, as ways to and from the tapped picture. */
@@ -56,7 +57,7 @@
     close(){for(const l of this.looks)l.image.mat.delete();this.looks=[];}
     /** `image` is the tapped picture, key frame n, `mask` the outline found in it, `spot` where the design is. */
     start(image,{n,mask,wide,spot,reach}){
-      this.close();Object.assign(this,{mask,wide,spot,reach,fix:SAME,last:null,held:0,base:null,matches:[],calm:false,blind:false,adrift:false,lately:0});
+      this.close();Object.assign(this,{mask,wide,spot,reach,fix:SAME,last:null,held:0,base:null,matches:[],calm:false,blind:false,adrift:false,lately:0,bent:null,sought:false,gone:0});
       const same=(x,y)=>[x,y];let l=null;
       // Little to see under the design: what is next to it on the object moves with it.
       for(let k=1;k<2.1;k*=1.4){this.reach=k*reach;const q=this.look(image,{to:same,from:same},n);if(!q)break;l?.image.mat.delete();l=q;if(l.spots.length>=ENOUGH)break;}
@@ -149,12 +150,39 @@
           if(this.blind){got=null;break;}
           const p=at(got.m,...centre);moved+=Math.hypot(p[0]-centre[0],p[1]-centre[1]);this.fix=after(got.m,this.fix);v=view(out.surface,out.state,this.fix);centre=v&&v.to(...this.spot);if(!centre)break;
         }
+        if(!got&&!this.blind&&key===null&&(this.sought||(this.gone=(this.gone||0)+1)%3===1)){const back=this.seek(image,out);this.sought=!!back;if(back){got=back.got;moved=back.moved;this.fix=back.fix;v=view(out.surface,out.state,this.fix);centre=v&&v.to(...this.spot);}}
         const good=got&&got.n>=10&&got.n>.5*got.of&&got.off<.8;this.want=!!good&&key===null&&order[0].d>OTHER;
         if(good&&v&&centre&&key!==null&&order[0].d>OTHER){const l=this.look(image,v,key);if(l&&l.spots.length>=LEAST){this.looks.push(l);if(this.looks.length>LOOKS)this.looks.splice(1,1)[0].image.mat.delete();}else l?.image.mat.delete();}
       }
       this.lately=got?8:Math.max(0,(this.lately||0)-1);if(got)this.held=Math.min(30,this.held+1);else{this.held=0;this.fix=this.fix.map((q,i)=>SAME[i]+(q-SAME[i])*FAST);if(this.shift()>.08*this.reach&&this.nearer(image,out,this.fix)===SAME)this.fix=SAME;v=view(out.surface,out.state,this.fix);}
+      if(got)this.gone=0;
+      if(got&&v)this.bent=this.bend(v)||this.bent;
       this.last=v;this.info={n:got?.n||0,off:got?.off||0,moved,looks:this.looks.length,calm:this.calm,pairs:this.matches.length};
       return {state:out.surface.kind==='plane'?Surface.multiply([...this.fix,0,0,1],out.state):[...out.state.slice(0,12),...this.fix],sure:!!got,moved,off:this.shift()};
+    }
+    /** The marks are lost: look for the whole spot around where it should be, small and soft, turned and stretched as the shape
+     *  says or as it was last seen. {fix,got,moved} or null. */
+    seek(image,out){
+      const cv=this.cv,v=view(out.surface,out.state,SAME),due=v&&this.bend(v),mid=v&&v.to(...this.spot);if(!due||!mid)return null;
+      const found=[due,this.bent].filter(Boolean).map(b=>this.spotted(image,mid,b)).filter(Boolean).sort((a,b)=>b.sure-a.sure)[0];if(!found)return null;
+      const [p,q,r,t]=due,e=1/(p*t-q*r),[a,b,c,d]=found.bend,M=[(a*t-b*r)*e,(b*p-a*q)*e,(c*t-d*r)*e,(d*p-c*q)*e];if(!M.every(Number.isFinite))return null;
+      const start=[M[0],M[1],found.at[0]-M[0]*mid[0]-M[1]*mid[1],M[2],M[3],found.at[1]-M[2]*mid[0]-M[3]*mid[1]],adrift=this.adrift;let fix=start,got=null;this.adrift=true;
+      for(let pass=0;pass<3;pass++){const g=view(out.surface,out.state,fix),centre=g&&g.to(...this.spot);got=centre&&this.agree(this.compare(found.look,image,g,!pass),centre,fix);if(!got||got.n<12||got.n<.35*got.of){got=null;break;}fix=after(got.m,fix);}
+      this.adrift=adrift;if(!got){if(!found.clear)return null;const here=at(this.fix,...mid);fix=gap(found.at,here)<.15*this.reach*Math.sqrt(Math.abs(p*t-q*r))?this.fix:start;got={n:LEAST,of:LEAST,off:1};}         // there is nothing like it around
+      return {fix,got,moved:gap(found.at,mid)};
+    }
+    /** Where in this picture, near `mid`, the spot is seen with this bend: {at,bend,look,sure,clear} or null. */
+    spotted(image,mid,bend){
+      const cv=this.cv,[p,q,r,t]=bend,e=1/(p*t-q*r),half=.75*this.reach*Math.sqrt(Math.abs(p*t-q*r));if(!(half>12))return null;const near=this.looks.map(l=>({l,d:this.unlike(l.bend,bend)})).sort((a,b)=>a.d-b.d)[0];if(near.d>.9||near.l.spots.length<20)return null;        // on something plain only what is around it could be found
+      const N=36,s=N/(2*half),wide=1.6*half,c=into(image,mid),K=s/image.k,x0=Math.max(0,Math.round(c[0]-(half+wide)*image.k)),y0=Math.max(0,Math.round(c[1]-(half+wide)*image.k)),x1=Math.min(image.mat.cols,Math.round(c[0]+(half+wide)*image.k)),y1=Math.min(image.mat.rows,Math.round(c[1]+(half+wide)*image.k)),w=Math.round((x1-x0)*K),h=Math.round((y1-y0)*K);
+      if(w<N+4||h<N+4)return null;const L=near.l.image,T=N/(2*.75*this.reach)/L.k,B=near.l.bend,o=near.l.v.to(...this.spot);            // the look, as small as the picture will be
+      const old=new cv.Mat(),now=new cv.Mat(),part=new cv.Mat(),mx=new cv.Mat(9,9,cv.CV_32FC1),my=new cv.Mat(9,9,cv.CV_32FC1),X=new cv.Mat(),Y=new cv.Mat(),fit=new cv.Mat(),size=new cv.Size(N,N),roi=image.mat.roi(new cv.Rect(x0,y0,x1-x0,y1-y0));let best=null;
+      cv.resize(L.mat,old,new cv.Size(Math.max(4,Math.round(L.mat.cols*T)),Math.max(4,Math.round(L.mat.rows*T))),0,0,cv.INTER_AREA);cv.resize(roi,now,new cv.Size(w,h),0,0,cv.INTER_AREA);
+      for(let i=0;i<9;i++)for(let j=0;j<9;j++){const x=((j+.5)/9*2-1)*half,y=((i+.5)/9*2-1)*half,a=(t*x-q*y)*e,b=(p*y-r*x)*e,z=into(L,[o[0]+B[0]*a+B[1]*b,o[1]+B[2]*a+B[3]*b]);mx.data32F[i*9+j]=(z[0]+.5)*T-.5;my.data32F[i*9+j]=(z[1]+.5)*T-.5;}
+      cv.resize(mx,X,size,0,0,cv.INTER_LINEAR);cv.resize(my,Y,size,0,0,cv.INTER_LINEAR);cv.remap(old,part,X,Y,cv.INTER_LINEAR,cv.BORDER_REPLICATE);cv.matchTemplate(now,part,fit,cv.TM_CCOEFF_NORMED);
+      const m=cv.minMaxLoc(fit),F=fit.data32F,W=fit.cols;let next=-1;for(let i=0;i<F.length;i++)if(Math.hypot(i%W-m.maxLoc.x,(i/W|0)-m.maxLoc.y)>7)next=Math.max(next,F[i]);
+      if(m.maxVal>.6&&m.maxVal>next+.08)best={at:outof(image,x0+(m.maxLoc.x+N/2)/K-.5,y0+(m.maxLoc.y+N/2)/K-.5),bend,look:near.l,sure:m.maxVal,clear:m.maxVal>.65&&m.maxVal>next+.2};
+      for(const o of [old,now,part,mx,my,X,Y,fit,roi])o.delete();return best;
     }
     /** Which correction the marks bear out after the shape or the room was measured again: `stay`, which keeps the design
      *  where the picture around it went, or none. In a quick turn few things around are followed, and `stay` can be far out. */

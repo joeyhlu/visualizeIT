@@ -503,9 +503,11 @@
       const c=[[b[0],b[1]],[b[2],b[1]],[b[2],b[3]],[b[0],b[3]]].map(([x,y])=>[.85*x+.15*(b[0]+b[2])/2,.85*y+.15*(b[1]+b[3])/2]);
       let roundly=0;
       if(round&&seen){const s={kind:'round',data:round,axis:outline.axis};roundly=look.score(camera=>{const at=place(size,s,c0,camera);if(!at?.state)return null;const g=Surface.fromSpec(at.surface),lift=g.lifter(at.start);return (x,y)=>{const uv=lift(x,y),p=uv&&g.project(uv,at.state);return p&&p[2]>.1?p:null;};})-apart(front(round,e,v));}
-      const was=this.shape?.views>2?this.shape.kind:null,held=was==='round'?-.12:was?.12:0,lead=roundly-flat.score,least=!round?9:even>.925&&round.rough<(was==='round'?.06:.045)?-.5:even<.8?.05:round.rough<.03&&round.turn>.35?-.35:outline.round?-.1:.05,pick=round&&seen&&round.turn>(sure>ROUND?.02:.04)&&lead>least+held-(sure>ROUND?.4+sure:0)?'round':'flat';      // to change its mind it needs a better reason
+      // All outlines the same left and right, and all explained by one body that was seen from enough sides: that is round, even
+      // when a flat board fits the print better, as it does on clear glass. One that stands beside its own outlines is not.
+      const was=this.shape?.views>2?this.shape.kind:null,held=was==='round'?-.12:was?.12:0,lead=roundly-flat.score,plain=round&&round.rough<.023&&even>=.875&&boxy>.085&&round.turn>.34&&flat.score<=.8,never=round&&roundly<-.3&&even<.885&&views.length>2,least=!round||never?9:plain?-2:even>.925&&round.rough<(was==='round'?.06:.045)?-.5:even<.8?.05:round.rough<.03&&round.turn>.35?-.35:outline.round?-.1:.05,pick=round&&seen&&round.turn>(sure>ROUND?.02:.04)&&lead>least+held-(sure>ROUND&&!never?.4+sure:0)?'round':'flat';      // to change its mind it needs a better reason
       const middle=pick==='round'?round.P:v.map((q,i)=>e[i]+q*(plane.d-dot(plane.n,e))/dot(plane.n,v));this.flat=plane;
-      this.shape={home:o.n,kind:pick,data:pick==='round'?round:plane,corners:c,axis:outline.axis,camera:c0,middle,sure:!!spotted&&!trust&&flat.score>.6,rough:!seen||Math.max(roundly,flat.score)<.4||pick==='flat'&&sure>ROUND&&(views.length<5||flat.score<.75),views:views.length,
+      this.shape={home:o.n,kind:pick,data:pick==='round'?round:plane,board:plane,corners:c,axis:outline.axis,camera:c0,middle,sure:!!spotted&&!trust&&flat.score>.6,unlike:!!never,rough:!seen||Math.max(roundly,flat.score)<.4||pick==='flat'&&sure>ROUND&&!never&&(views.length<5||flat.score<.75),views:views.length,
         notes:{known,inside:inside.length,share,seen,turn:look.turn,flat:flat.score,fine:flat.fine,round:round&&[round.rough,round.used,round.turn,round.k,roundly],boxy,even,up:!!up,spotted:trust,isround:!!outline.round,quad:!!outline.quad}};
     }
     /** Handles and shadows in the outlines make a round thing come out a little too wide. It has to fit inside the
@@ -674,7 +676,7 @@
     constructor(cv,send){this.cv=cv;this.send=send;this.print=new PhoneTracker.Tracker(cv);this.follower=null;this.corrected=0;this.based=null;this.reset();}
     reset(){this.follower?.close();this.follower=null;this.print.reset();this.map=null;this.clear();this.send({type:'reset'});}
     /** Forget the object, not the room. */
-    clear(){this.grip?.close();this.tapped?.mat.delete();for(const q of this.film||[])q.image.mat.delete();Object.assign(this,{grip:null,tapped:null,film:null,stage:null,point:null,better:null,bends:false,outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,parted:0,wayward:0,apart:0,moved:false,gain:1,lean:[0,0],before:null,fit:null,body:null,drum:null,kept:null,where:null,doubt:0,steps:null,mean:null,left:false,tremble:0,trembles:false});}
+    clear(){this.grip?.close();this.tapped?.mat.delete();for(const q of this.film||[])q.image.mat.delete();Object.assign(this,{grip:null,shown:null,lies:false,steadily:0,votesOff:0,tapped:null,film:null,stage:null,point:null,better:null,bends:false,outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,parted:0,wayward:0,apart:0,moved:false,gain:1,lean:[0,0],before:null,fit:null,body:null,drum:null,kept:null,where:null,doubt:0,steps:null,mean:null,left:false,tremble:0,trembles:false});}
     close(){this.clear();this.sharper({});this.follower?.close();this.follower=null;this.print.close();}
     /** Drop the object but stay in the room. */
     forget(){if(!this.follower)return this.reset();this.print.reset();this.clear();if(this.map)this.map.shape=null;this.send({type:'forget'});}
@@ -732,6 +734,7 @@
       if(!sure&&!gripped&&!(this.print.lost&&this.follower.map&&this.follower.n%3)||!this.print.lost&&this.print.state&&(!gripped||this.follower.n%4===0))r=this.print.update(frame);
       if(r?.valid&&this.keyed!==null){const tap=this.at(r,this.outline.point);if(tap)this.send({type:'spot',n:this.keyed,tap});}
       const chosen=this.choose(r,sure);if(chosen.valid&&['room','guess','nearby'].includes(chosen.by))this.keep(chosen);const out=this.out=this.fitted(chosen);out.key=this.keyed;
+      if(this.keyed!==null&&out.valid&&out.by!=='print'){const p=this.at(out,this.outline.point);if(p){(this.shown||=new Map()).set(this.keyed,p);if(this.shown.size>12)this.shown.delete(this.shown.keys().next().value);}}
       // Tells the drawing apart from the camera's movement when the place itself was corrected.
       const base=`${out.by}|${this.map?.serial}`;const changed=out.valid&&(this.based?.base!==base||this.based.map!==this.map||this.based.fit!==this.fit),flow=out.valid&&(changed||this.grip)?this.passed(out):null;if(changed){this.based={base,map:this.map,fit:this.fit};this.corrected++;out.flow=flow;}
       this.tighten(out,flow);out.corrected=this.corrected;if(out.valid){out.gain=this.light(frame.gray,out);out.lean=this.lean;}return out;
@@ -739,7 +742,7 @@
     /** Take out what is left of a slide, by the look of the object itself under the design. */
     tighten(out,flow){
       if(!this.grip)return;if(!out.valid||!out.surface)return this.grip.skip();
-      const got=this.grip.hold(this.fine||{mat:this.follower.last,x:0,y:0,k:1},out,this.corrected,flow,this.keyed);out.state=got.state;out.grip=got.sure;
+      const got=this.grip.hold(this.fine||{mat:this.follower.last,x:0,y:0,k:1},out,this.corrected,flow,this.keyed);out.state=got.state;out.grip=got.sure;if(got.sure&&this.grip.calm&&out.surface.kind==='sheet')this.steadily++;
       // Held where it was tapped while the print runs off: the print is a reflection.
       if(out.by==='print'&&got.sure&&!this.grip.adrift)this.wayward=got.off>.017*Math.max(this.size.width,this.size.height)?this.wayward+1:Math.max(0,this.wayward-1);
       if(got.moved>2&&!out.flow){this.corrected++;out.flow=flow;this.grip.base=this.corrected;}
@@ -817,7 +820,16 @@
       const box=this.around(out),f=this.follower;return box&&f?this.drift(new Map(f.live.filter(l=>l.was).map(l=>[l.id,l.was])),box,f.live):null;
     }
     /** A newer map from the mapper. */
-    use(map){if(!this.follower)return;if(map.quick){if(this.map?.serial===map.serial)this.follower.use(map);return;}if(map.shape&&map.shape.home!==this.home)map={...map,shape:null,ask:null};this.follower.use(map);if(this.map&&this.map.serial!==map.serial){this.moved=false;this.apart=0;this.agreed=0;}this.map=map;if(map.ask&&this.waiting.length<4)this.waiting.push(map.ask);this.settleLean();}
+    use(map){if(!this.follower)return;if(map.quick){if(this.map?.serial===map.serial)this.follower.use(map);return;}if(map.shape&&map.shape.home!==this.home)map={...map,shape:null,ask:null};
+      // Marks that have held on a flat or gently bent side for a while say more than outlines that a round body also fits, such as those of a pair of shoes.
+      const s=map.shape;if(s?.kind==='round'&&s.board&&(this.lies||=this.flatter(s)))map={...map,shape:{...s,kind:'flat',data:s.board,rough:false}};
+      this.follower.use(map);if(this.map&&this.map.serial!==map.serial){this.moved=false;this.apart=0;this.agreed=0;}this.map=map;if(map.shape?.unlike&&this.body){this.body=this.maybe=this.rim=null;this.drum=null;}if(map.ask&&this.waiting.length<4)this.waiting.push(map.ask);this.settleLean();}
+    /** Whether the marks under the design have shown a side much flatter than the round body of `s` would have there. */
+    flatter(s){
+      const g=this.grip,o=this.out?.surface,c=s.camera;if(this.map?.shape?.kind!=='flat'||!g?.calm||g.blind||g.adrift||this.steadily<10||o?.kind!=='sheet'||!c)return false;
+      const P=s.data.P,far=c[6]*P[0]+c[7]*P[1]+c[8]*P[2]+c[11],R=s.data.r*this.map.f/far,x=c[0]*s.data.d[0]+c[1]*s.data.d[1]+c[2]*s.data.d[2],y=c[3]*s.data.d[0]+c[4]*s.data.d[1]+c[5]*s.data.d[2],l=Math.hypot(x,y)||1,u=-y/l,v=x/l,b=o.bend;
+      const bow=-(b[2]*u*u+b[3]*u*v+b[4]*v*v),due=o.reach**2/(2*R*o.focal);return bow<.4*due;
+    }
     /** The key frame to outline next, {n,point}, or null. Until the shape is known this is the newest one:
      *  its outline shows where a plain object is now, and later gives the shape. Every one must be answered
      *  with outlined() before the next is asked for. */
@@ -827,6 +839,11 @@
       // Lost altogether: look where it was last.
       const m=this.carry(key.n)||this.where;if(!m)return null;const [x,y]=this.outline.point,p=[(m[0]*x+m[1]*y+m[2])/this.size.width,(m[3]*x+m[4]*y+m[5])/this.size.height];
       if(p.some(v=>v<.06||v>.94))return null;this.asked=key.n;this.asking=true;return {n:key.n,point:{x:p[0],y:p[1]}};
+    }
+    /** Whether a spot of the picture is off an outline that takes in the lines above and below it, or nearly so. */
+    beside([x,y],mask,wide){
+      const k=wide/this.size.width,j=Math.round(y*k),i=Math.round(x*k),tall=mask.length/wide;if(j<0||j>=tall)return false;let lo=-1,hi=-1;for(let q=0;q<wide;q++)if(mask[j*wide+q]>0){if(lo<0)lo=q;hi=q;}
+      return lo>=0&&hi-lo>.02*wide&&(i<lo+.1*(hi-lo)||i>hi-.1*(hi-lo));
     }
     /** Whether what was outlined after a loss is as light and dark as the tapped object. Beside it may stand another. */
     alike(n,mask,wide){
@@ -845,6 +862,8 @@
       this.asking=false;if(!mask||!this.outline)return;
       // What the tapped picture left open, two later ones in a row can settle.
       if(this.maybe&&!this.body&&this.out?.by!=='print'){const like=roundness(this.cv,mask,wide,this.size.width);if(like){this.votes=like.sure>.8||like.rim?.sure?this.votes+1:0;if(this.votes>1){this.body=this.maybe;this.drum=null;}}}
+      // On a flat side the design turns away with the side. When it leaves the outline sideways instead, twice in a row, the thing is round.
+      if(this.maybe&&!this.body&&this.shown?.has(n)&&this.first&&!this.first.cut){const beside=this.beside(this.shown.get(n),mask,wide);this.votesOff=beside?(this.votesOff||0)+1:0;if(this.votesOff>1){this.body=this.maybe;this.drum=null;}}
       const m=this.carry(n)||this.where,sure=!!this.carry(n),now=this.heft({mask,width:wide}),was=this.first;
       if(m&&now&&was){
         // Keep the turn from the surroundings and take size and place from the outline.
@@ -1026,7 +1045,12 @@
           // One outline says little about how far it leans. The way its print went says more, when that is clear.
           const seen=known===null&&first?this.traced.filter(q=>q.camera&&q.serial===serial):[];if(seen.length>2){
             const miss=b=>median(seen.map(q=>{const r=place(size,b,c,q.camera),p=r?.state&&this.at(r,o.point);return p?Math.hypot(p[0]-q.at[0],p[1]-q.at[1]):1e3;}));let best=miss(this.board);best=best>.06*Math.sqrt(this.first.area)?.35*best:0;
-            for(let i=-5;i<=2;i++){const b=stand(this.barrel(Math.max(.1,this.body.tilt+i*.1))),d=miss(b);if(d<best){best=d;this.board=b;this.leant=Math.max(.1,this.body.tilt+i*.1);}}
+            for(let i=-5;i<=2;i++){const lean=Math.max(.1,this.body.tilt+i*.1),b=stand(this.barrel(lean)),d=miss(b);if(d<best){best=d;this.board=b;this.leant=lean;}}
+          }
+          // From another side a wrong lean shows as an axis that stands askew in the picture. The newest outline says how it stands there.
+          const to=!this.body.stood&&this.anchor.fixed&&this.anchor.n!==this.home&&this.follower.keys.find(k=>k.n===this.anchor.n)?.camera;if(to){
+            const {m}=this.anchor,[p,q]=this.body.axis,want=[m[0]*p+m[1]*q,m[3]*p+m[4]*q],askew=b=>{const s=place(size,b,c,to)?.state;return s?Math.abs(Math.atan2(s[1]*want[1]-s[4]*want[0],s[1]*want[0]+s[4]*want[1])):9;};
+            const had=known??this.leant??this.body.tilt;let best=askew(this.board);if(best>.06){let least=(best/.04)**2;for(let i=-24;i<=24;i++){const lean=had+i*.05;if(lean<-.7||lean>1.3)continue;const b=stand(this.barrel(lean)),d=(askew(b)/.04)**2+(i*.05/.4)**2;if(d<least){least=d;this.board=b;this.leant=lean;}}}
           }
           // Looked for once. Trying again with every map would bend the design to and fro.
           this.leant??=known??this.body.tilt;
