@@ -628,7 +628,7 @@
     constructor(cv,send){this.cv=cv;this.send=send;this.print=new PhoneTracker.Tracker(cv);this.follower=null;this.corrected=0;this.based=null;this.reset();}
     reset(){this.follower?.close();this.follower=null;this.print.reset();this.map=null;this.clear();this.send({type:'reset'});}
     /** Forget the object, not the room. */
-    clear(){Object.assign(this,{outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,apart:0,moved:false,gain:1,lean:[0,0],before:null,fit:null,body:null,drum:null,kept:null,where:null,doubt:0,steps:null,mean:null,tremble:0,trembles:false});}
+    clear(){Object.assign(this,{outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,apart:0,moved:false,gain:1,lean:[0,0],before:null,fit:null,body:null,drum:null,kept:null,where:null,doubt:0,steps:null,mean:null,left:false,tremble:0,trembles:false});}
     close(){this.follower?.close();this.follower=null;this.print.close();}
     /** Drop the object but stay in the room. */
     forget(){if(!this.follower)return this.reset();this.print.reset();this.clear();if(this.map)this.map.shape=null;this.send({type:'forget'});}
@@ -680,7 +680,7 @@
     apartFrom(r,other){
       const p=r?.valid&&this.at(r,this.outline.point),q=p&&this.at(other,this.outline.point);
       if(q){const d=[p[0]-q[0],p[1]-q[1]],m=this.mean;this.mean=m?m.map((v,i)=>v+(d[i]-v)*.2):d;}
-      return !!this.mean&&!!r?.valid&&Math.hypot(...this.mean)>.06*Math.sqrt(this.first.area);
+      const far=!!this.mean&&!!r?.valid&&Math.hypot(...this.mean)>(this.left?.15:.06)*Math.sqrt(this.first.area);this.left=!far;return far;
     }
     /** On faint print the print alone trembles. Its place is then compared with how the picture around it moved. */
     shaky(r){
@@ -737,7 +737,10 @@
     /** Where the room says the design is, or null. */
     scene(){
       const s=this.map?.shape,c=this.follower.camera;if(!s||!c||this.moved)return null;
-      const made=place({...this.size,f:this.map.f},this.settled(s),s.camera,c);return made?{...made,rough:s.rough,hidden:!made.state}:null;
+      const made=place({...this.size,f:this.map.f},this.settled(s),s.camera,c);if(!made)return null;
+      // Few sides seen: a body that leans quite another way than all else says is not measured yet.
+      const lean=this.body?.stood?this.body.tilt:this.leant,odd=s.kind==='round'&&s.views<5&&lean!=null&&made.start&&Math.abs(Math.asin(Math.max(-1,Math.min(1,made.start[7])))-lean)>.3;
+      return {...made,rough:s.rough||odd,hidden:!made.state};
     }
     /** The flat side the room found, moved nearer or farther when the print clearly went another way: on a chair
      *  the seat can win over the back that was tapped. */
