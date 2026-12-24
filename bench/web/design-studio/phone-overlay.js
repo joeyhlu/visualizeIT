@@ -48,7 +48,7 @@ void main(){
         this.from=([u,v])=>[(u-uv[0])*surface.radius/size,(v-uv[1])/size];
       }else if(quad&&!surface.spec.lay){
         const across=(Math.hypot(quad[1][0]-quad[0][0],quad[1][1]-quad[0][1])+Math.hypot(quad[2][0]-quad[3][0],quad[2][1]-quad[3][1]))/2,down=(Math.hypot(quad[3][0]-quad[0][0],quad[3][1]-quad[0][1])+Math.hypot(quad[2][0]-quad[1][0],quad[2][1]-quad[1][1]))/2;
-        const ratio=proportion(quad,surface.spec)||across/down,sx=FIT*Math.min(1,1/ratio),sy=FIT*Math.min(1,ratio);
+        const ratio=surface.spec.ratio||proportion(quad,surface.spec)||across/down,sx=FIT*Math.min(1,1/ratio),sy=FIT*Math.min(1,ratio);
         const H=Surface.quadMap([[0,0],[1,0],[1,1],[0,1]],quad),back=H&&Surface.invert(H);
         this.at=(a,b)=>Surface.apply(H,.5+a*sx,.5+b*sy);
         this.from=([x,y])=>{const p=Surface.apply(back,x,y);return p&&[(p[0]-.5)/sx,(p[1]-.5)/sy];};

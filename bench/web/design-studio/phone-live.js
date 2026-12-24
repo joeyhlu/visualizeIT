@@ -222,7 +222,7 @@
     edge(marks,close){
       const off=(s,X)=>Math.abs(dot(s.n,X)-s.d),one=marks.length>=20&&flatShape(marks.map(q=>q[1]),marks.map(()=>1),close);if(!one)return null;
       const rest=marks.filter(q=>off(one,q[1])>close),two=rest.length>=10&&flatShape(rest.map(q=>q[1]),rest.map(()=>1),close);if(!two||Math.abs(dot(one.n,two.n))>.9)return null;
-      if(marks.filter(q=>off(one,q[1])<close||off(two,q[1])<close).length<.74*marks.length)return null;       // a chair has more than two sides, or bent ones
+      if(marks.filter(q=>off(one,q[1])<close||off(two,q[1])<close).length<.67*marks.length)return null;       // a chair has more than two sides, or bent ones
       const a=this.numbers(one),b=this.numbers(two);if(!a||!b)return null;
       // Both sides are equally far away along the edge.
       const d=a.map((v,i)=>v-b[i]),side=(x,y)=>d[0]+d[1]*(x-this.x0)/this.half+d[2]*(y-this.y0)/this.half,here=Math.sign(d[0]),slope=Math.hypot(d[1],d[2]);if(Math.abs(d[0])<.12*slope)return null;
@@ -862,7 +862,7 @@
     /** The object has an edge, and only the tapped side of it carries the design. */
     cut(line){
       this.grip?.beside(line);if(!this.mask)return;const {mask,width}=this.mask,k=width/this.size.width,[a,b,c]=line,side=mask.slice();
-      for(let i=0;i<side.length;i++)if(side[i]&&a*(i%width)/k+b*Math.floor(i/width)/k+c<0)side[i]=0;this.mask.side=side;this.mask.cut=true;this.outline.quad=null;
+      for(let i=0;i<side.length;i++)if(side[i]&&a*(i%width)/k+b*Math.floor(i/width)/k+c<0)side[i]=0;this.mask.side=side;this.mask.cut=true;this.outline={...this.outline,quad:null};
     }
     /** Whether a shape would put the design somewhere else altogether than where the object's own marks have it now. */
     denies(map){
@@ -1117,16 +1117,19 @@
     /** Where a design fits on the surface: the straight part of a round thing, or a square that lies true on a flat side. */
     fitted(out){
       const spec=out.surface;if(!out.valid||!spec||!this.mask)return out;const {mask,width}=this.mask,shape=out.by==='room'||out.by==='rough'?this.map.shape:null,key=shape||(out.by==='guess'?this.board:out.by==='nearby'&&this.drum)||(spec.kind==='plane'?'plane':spec);
-      if(this.fit?.key!==key){
-        this.fit={key,extra:null};
+      if(this.fit?.key!==key||this.fit.kind!==spec.kind){
+        this.fit={key,kind:spec.kind,extra:null};
         if(spec.kind==='cylinder')this.fit.extra={band:this.steady(Surface.fromSpec(spec),this.band(Surface.fromSpec(spec)))};
         else{
           // Until the side's own angle is known: the one its lines give, or facing the person.
           const o=this.outline,c=shape?.camera,n=shape?.data.n,focal=this.map?.f||Surface.FOCAL*Math.max(this.size.width,this.size.height),size={...this.size,focal};
           const lean=spec.kind==='sheet'&&[spec.bend[0]*spec.focal/spec.reach,spec.bend[1]*spec.focal/spec.reach],known=!!shape||!!lean,normal=lean?[...lean,1-lean[0]*(spec.at[0]-spec.width/2)/spec.focal-lean[1]*(spec.at[1]-spec.height/2)/spec.focal]:shape?[0,1,2].map(i=>c[i*3]*n[0]+c[i*3+1]*n[1]+c[i*3+2]*n[2]):o.across&&Math.abs(unit(Surface.cross(o.across.right,o.across.down))[2])>.54?Surface.cross(o.across.right,o.across.down):[0,0,1];
-          if(!o.quad||known&&!Surface.squared(normal,o.quad,size)){const put=stay=>Surface.layOn(normal,size,this.spot?{...o,point:this.spot,stay}:o,this.mask.side||mask,width);let lay=put(false);
+          const ratio=o.quad&&known&&Surface.squared(normal,o.quad,size);if(ratio)this.fit.extra={ratio};
+          // Between the four corners is where the design is on show, also when they turn out to belong to two sides.
+          if(o.quad&&(ratio||!known)&&!this.spot){const [p,q,r,t]=o.quad,a=[r[0]-p[0],r[1]-p[1]],b=[t[0]-q[0],t[1]-q[1]],D=a[0]*b[1]-a[1]*b[0],k=((q[0]-p[0])*b[1]-(q[1]-p[1])*b[0])/D;if(k>0&&k<1)this.spot=[p[0]+k*a[0],p[1]+k*a[1]];}
+          if(!o.quad||known&&!ratio){const put=stay=>Surface.layOn(normal,size,this.spot?{...o,point:this.spot,stay}:o,this.mask.side||mask,width);let lay=put(false);
             // A design that is on show stays there. Only the angle and the size may still change.
-            if(this.spot&&lay&&Math.hypot(lay.at[0]-this.spot[0],lay.at[1]-this.spot[1])>.08*Math.sqrt(this.first?.area||0))lay=put(true);if(lay&&this.mask.cut)lay.snug=true;this.fit.extra={focal,lay};if(lay?.size)this.spot||=lay.at;}
+            if(this.spot&&lay&&Math.hypot(lay.at[0]-this.spot[0],lay.at[1]-this.spot[1])>.08*Math.sqrt(this.first?.area||0))lay=put(true);if(lay&&this.mask.cut){lay.snug=true;lay.size*=.88;}this.fit.extra={focal,lay};if(lay?.size)this.spot||=lay.at;}
         }
       }
       if(this.fit.extra)out.surface={...spec,...this.fit.extra};return out;

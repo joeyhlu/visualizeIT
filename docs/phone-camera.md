@@ -144,7 +144,7 @@ Things to keep when changing this:
   should be, small and soft (`seek`), but only on things with enough marks.
 - Two flat sides in one outline, such as a screen above a keyboard, are told apart by
   their marks (`Look.edge`). Only the tapped side then counts for the shape, the grip and
-  the size of the design (`cut`). The two sides together must explain three quarters of
+  the size of the design (`cut`). The two sides together must explain two thirds of
   the marks, or a bent chair is split where it has no edge.
 - The drawing glides over a correction only if it is told (`corrected`, with `flow`). Every
   new shape is one, and so is a place that hops (`leap`). Measure the drawn design against

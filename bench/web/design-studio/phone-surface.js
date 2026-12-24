@@ -173,10 +173,11 @@
     if(!best||!(best.size>0))return {right,down,at:[px,py]};
     const q=add(p,add(scale(right,best.u),scale(down,best.v)));return {right,down,at:[f*q[0]/q[2]+width/2,f*q[1]/q[2]+height/2],size:.94*best.size/q[2]};
   }
-  /** Whether four corners in the picture are a rectangle on a flat side with this normal, about square at each corner. */
+  /** Width over height of four corners in the picture as they lie on a flat side with this normal, or 0 when they are not
+   *  about square at each corner there. */
   function squared(normal,quad,{width,height,focal:f}){
-    const X=quad.map(([x,y])=>{const v=[(x-width/2)/f,(y-height/2)/f,1];return scale(v,1/dot(normal,v));});
-    return X.every((a,i)=>{const u=unit(add(X[(i+1)%4],scale(a,-1))),v=unit(add(X[(i+3)%4],scale(a,-1)));return Math.abs(dot(u,v))<.3;});
+    const X=quad.map(([x,y])=>{const v=[(x-width/2)/f,(y-height/2)/f,1];return scale(v,1/dot(normal,v));}),side=(i,k)=>add(X[(i+k)%4],scale(X[i],-1)),long=i=>Math.hypot(...side(i,1));
+    return X.every((_,i)=>Math.abs(dot(unit(side(i,1)),unit(side(i,3))))<.3)?(long(0)+long(2))/(long(1)+long(3)):0;
   }
   function hull(points){
     const p=points.slice().sort((a,b)=>a[0]-b[0]||a[1]-b[1]),half=list=>{const o=[];for(const q of list){while(o.length>1&&(o.at(-1)[0]-o.at(-2)[0])*(q[1]-o.at(-2)[1])-(o.at(-1)[1]-o.at(-2)[1])*(q[0]-o.at(-2)[0])<=0)o.pop();o.push(q);}o.pop();return o;};
