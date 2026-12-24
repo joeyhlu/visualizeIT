@@ -116,7 +116,7 @@
     let right=unit(cross(down,n));if(way(right)[0]*way(down)[1]-way(right)[1]*way(down)[0]<0)right=scale(right,-1);
     const k=width/wide,tall=mask.length/wide,edge=[];let cut=false,area=0;
     for(let y=0;y<tall;y+=2){let a=-1,b=-1;for(let x=0;x<wide;x++)if(mask[y*wide+x]>0){if(a<0)a=x;b=x;area++;}if(a<0)continue;if(y<3||y>tall-4||a<3||b>wide-4)cut=true;for(const x of [a,b]){const q=lift(x*k,y*k);if(!q)return {right,down,at:[px,py]};edge.push([dot(add(q,scale(p,-1)),right),dot(add(q,scale(p,-1)),down),x,y]);}}
-    if(!cut&&edge.length>16){
+    if(!cut&&edge.length>16&&!outline.stay){
       const ring=hull(edge),flat=hull(edge.map(e=>[e[2],e[3]]));let best=null;
       for(let i=0;i<90;i++){const t=(i-45)*Math.PI/180,c=Math.cos(t),s=Math.sin(t);let a=1e9,b=-1e9,l=1e9,h=-1e9;for(const [x,y] of ring){const u=c*x+s*y,v=-s*x+c*y;a=Math.min(a,u);b=Math.max(b,u);l=Math.min(l,v);h=Math.max(h,v);}const m=(b-a)*(h-l);if(!best||m<best.m)best={m,c,s,u:(a+b)/2,v:(l+h)/2,w:b-a,h:h-l};}
       if(span(ring)>.88*best.m&&area>.46*span(flat)){
@@ -128,8 +128,8 @@
     // Any other shape: the largest square that lies inside the outline, near the tap.
     const on=(u,v)=>{const q=add(p,add(scale(right,u),scale(down,v)));if(q[2]<1e-4)return 0;const x=Math.round((f*q[0]/q[2]+width/2)/k),y=Math.round((f*q[1]/q[2]+height/2)/k);return x<0||y<0||x>=wide||y>=tall?0:mask[y*wide+x]>0?1:0;};
     let most=0;for(const [u,v] of edge)most=Math.max(most,Math.abs(u),Math.abs(v));if(!most)return {right,down,at:[px,py]};
-    let best=null;
-    for(let i=-6;i<=6;i++)for(let j=-6;j<=6;j++){
+    let best=null;const reach=outline.stay?1:6;
+    for(let i=-reach;i<=reach;i++)for(let j=-reach;j<=reach;j++){
       const u=i*.05*most,v=j*.05*most;if(!on(u,v))continue;let low=0,high=2*most;
       for(let step=0;step<7;step++){const size=(low+high)/2;let n=0;for(let a=-4;a<=4;a++)for(let b=-4;b<=4;b++)n+=on(u+a*size/8,v+b*size/8);if(n>=79)low=size;else high=size;}
       const score=low*(1-.5*Math.hypot(u,v)/most);if(!best||score>best.score)best={score,size:low,u,v};

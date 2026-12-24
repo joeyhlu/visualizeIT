@@ -656,7 +656,7 @@
       if(round?.sure>ROUND&&!round.rim?.sure&&!Surface.bandOf(Surface.cylinderFrom({...this.size,...round}),data.mask,data.width))round={...round,sure:.5};
       const likely=round?.sure>ROUND?round.tilt:null;this.maybe=null;this.votes=0;
       const r=this.print.setMask({...data,likely});if(!r.outline)return this.out=r;
-      this.outline=r.outline;this.outline.sure=round?round.sure:null;this.outline.stands=round&&[round.axis[0]*Math.cos(round.tilt),round.axis[1]*Math.cos(round.tilt),Math.sin(round.tilt)];this.body=likely!==null&&!r.outline.quad?round:null;if(!this.body&&round&&round.sure>.1&&!r.outline.quad&&Surface.bandOf(Surface.cylinderFrom({...this.size,...round}),data.mask,data.width))this.maybe=round;this.anchor={n:this.home,m:[1,0,0,0,1,0]};this.traced=[];this.scale=null;this.pin=this.spot=null;this.first=this.heft(data);this.mask={mask:data.mask,width:data.width};
+      this.outline=r.outline;this.outline.sure=round?round.sure:null;this.outline.stands=round&&[round.axis[0]*Math.cos(round.tilt),round.axis[1]*Math.cos(round.tilt),Math.sin(round.tilt)];this.body=likely!==null&&!r.outline.quad?round:null;if(!this.body&&round&&round.sure>.1&&!r.outline.quad&&Surface.bandOf(Surface.cylinderFrom({...this.size,...round}),data.mask,data.width))this.maybe=round;this.anchor={n:this.home,m:[1,0,0,0,1,0]};this.traced=[];this.scale=this.sat=null;this.pin=this.spot=null;this.first=this.heft(data);this.mask={mask:data.mask,width:data.width};
       // A design belongs on the side of a cup, not over its opening.
       const cup=this.body||this.maybe,rim=cup?.rim;this.rim=rim||null;
       if(this.rim&&!this.body){const [x,y]=rim.at,[a,b]=rim.axis,k=data.width/this.size.width,side=data.mask.slice();for(let i=0;i<side.length;i++)if((i%data.width/k-x)*a+(Math.floor(i/data.width)/k-y)*b<0)side[i]=0;this.mask.side=side;}
@@ -715,7 +715,18 @@
     /** Where the room says the design is, or null. */
     scene(){
       const s=this.map?.shape,c=this.follower.camera;if(!s||!c||this.moved)return null;
-      const made=place({...this.size,f:this.map.f},s,s.camera,c);return made?{...made,rough:s.rough,hidden:!made.state}:null;
+      const made=place({...this.size,f:this.map.f},this.settled(s),s.camera,c);return made?{...made,rough:s.rough,hidden:!made.state}:null;
+    }
+    /** The flat side the room found, moved nearer or farther when the print clearly went another way: on a chair
+     *  the seat can win over the back that was tapped. */
+    settled(s){
+      if(s.kind!=='flat'||!this.outline||this.traced.length<4)return s;if(this.sat?.shape===s&&this.sat.count===this.traced.length)return this.sat.made;
+      const size={...this.size,f:this.map.f},seen=this.traced.filter(q=>q.camera&&q.serial===this.map.serial),e=eye(s.camera),v=beam(size,s.camera,this.outline.point),{n,d}=s.data,on=dot(n,v),far=(d-dot(n,e))/on;let made=s;
+      if(seen.length>3&&far>0){
+        const miss=t=>{const X=v.map((q,i)=>e[i]+q*t);return median(seen.map(q=>{const p=spot(size,q.camera,X);return p?Math.hypot(p[0]-q.at[0],p[1]-q.at[1]):1e3;}));},was=miss(far);
+        if(was>.05*Math.sqrt(this.first.area)){let best=.35*was,at=null;for(let i=-40;i<=40;i++){const t=far*Math.exp(i*.03),m=miss(t);if(m<best){best=m;at=t;}}if(at)made={...s,data:{...s.data,d:dot(n,e)+at*on}};}
+      }
+      this.sat={shape:s,count:this.traced.length,made};return made;
     }
     choose(r,room=this.scene()){
       this.watchHand(r,room);this.trace(r);if(this.moved)return r?.valid?{...r,by:'print'}:this.answer(null,'searching');
@@ -850,7 +861,9 @@
           // Until the side's own angle is known: the one its lines give, or facing the person.
           const o=this.outline,c=shape?.camera,n=shape?.data.n,focal=this.map?.f||Surface.FOCAL*Math.max(this.size.width,this.size.height),size={...this.size,focal};
           const normal=shape?[0,1,2].map(i=>c[i*3]*n[0]+c[i*3+1]*n[1]+c[i*3+2]*n[2]):o.across&&Math.abs(unit(Surface.cross(o.across.right,o.across.down))[2])>.54?Surface.cross(o.across.right,o.across.down):[0,0,1];
-          if(!o.quad||shape&&!Surface.squared(normal,o.quad,size)){const lay=Surface.layOn(normal,size,this.spot?{...o,point:this.spot}:o,this.mask.side||mask,width);this.fit.extra={focal,lay};if(lay?.size)this.spot||=lay.at;}
+          if(!o.quad||shape&&!Surface.squared(normal,o.quad,size)){const put=stay=>Surface.layOn(normal,size,this.spot?{...o,point:this.spot,stay}:o,this.mask.side||mask,width);let lay=put(false);
+            // A design that is on show stays there. Only the angle and the size may still change.
+            if(this.spot&&lay&&Math.hypot(lay.at[0]-this.spot[0],lay.at[1]-this.spot[1])>.08*Math.sqrt(this.first?.area||0))lay=put(true);this.fit.extra={focal,lay};if(lay?.size)this.spot||=lay.at;}
         }
       }
       if(this.fit.extra)out.surface={...spec,...this.fit.extra};return out;
