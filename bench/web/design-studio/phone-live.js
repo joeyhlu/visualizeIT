@@ -993,15 +993,15 @@
       if(r?.valid)return {...r,by:'print'};
       return this.answer(null,'searching');
     }
-    /** The tapped spot has to lie within every newer outline of the object. A place that does not is wrong, whatever it
-     *  rests on, and until it does again the design goes by the newest outline itself. */
+    /** The tapped spot has to lie within the newer outlines of the object. A place that misses two in a row is wrong,
+     *  whatever it rests on, and until it lies within one again the design goes by the newest outline itself. */
     checked(out){
       const p=out.valid&&out.by!=='nearby'&&this.at(out,this.outline.point);if(p&&this.keyed!==null){(this.tried||=new Map()).set(this.keyed,p);if(this.tried.size>12)this.tried.delete(this.tried.keys().next().value);}
       if(!out.valid||out.by==='nearby'||this.anchor.n===this.home)return out;const m=this.held(),[x,y]=this.outline.point;if(!m)return out;
       // A whole object away from where the newest outline went, or on a body that does not even hold the tapped spot, there
       // is no need to wait for the next one.
       const lost=!p||Math.hypot(p[0]-m[0]*x-m[1]*y-m[2],p[1]-m[3]*x-m[4]*y-m[5])>.8*Math.sqrt(this.first.area)*Math.hypot(m[0],m[3])&&this.follower.n-this.anchor.n<40;
-      if(!this.outside&&!lost)return out;const s=this.body?this.standing(m):null;if(this.body&&!s)return out;
+      if(!(this.outside>1)&&!lost)return out;const s=this.body?this.standing(m):null;if(this.body&&!s)return out;
       return s?this.answer(s.state,'tracking',s,'nearby'):this.answer([...m,0,0,1],'tracking',{surface:{kind:'plane',...this.size}},'nearby');
     }
     /** How far a spot of the picture is from an outline, in camera pixels. */

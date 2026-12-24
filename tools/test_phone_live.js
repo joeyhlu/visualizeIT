@@ -106,7 +106,7 @@ function shapes({rimOf,turnedLike,Live,Look}){
   Object.assign(check,{size:{width:360,height:480},outline:{point:[150,200]},home:0,anchor:{n:5},follower:{n:9,live:[]},first:{area:300*200},keyed:null,outside:0,print:{},body:null,held:()=>[1,0,20,0,1,0]});
   assert(check.away([150,200],mask,wide)<15,'inside an outline');assert(Math.abs(check.away([260,200],mask,wide)-80)<=20,'and beside it');
   const far={valid:true,by:'guess',surface:{kind:'plane',width:360,height:480},state:[1,0,150,0,1,0,0,0,1]};
-  assert.equal(check.checked(far),far,'a place that no outline speaks against stays');check.outside=1;const put=check.checked(far);assert.equal(put.by,'nearby');assert(Math.abs(check.at(put,[150,200])[0]-170)<1,'else the outline says where it is');
+  assert.equal(check.checked(far),far,'a place that no outline speaks against stays');check.outside=2;const put=check.checked(far);assert.equal(put.by,'nearby');assert(Math.abs(check.at(put,[150,200])[0]-170)<1,'else the outline says where it is');
   console.log('Cups, bowls and places on the object passed.');
 }
 

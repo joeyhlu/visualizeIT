@@ -146,8 +146,8 @@ Things to keep when changing this:
   their marks (`Look.edge`). Only the tapped side then counts for the shape, the grip and
   the size of the design (`cut`). The two sides together must explain two thirds of
   the marks, or a bent chair is split where it has no edge.
-- The tapped spot has to lie within every newer outline of the object (`checked`). A place
-  that does not, or that is a whole object away from the newest outline, gives way to that
+- The tapped spot has to lie within the newer outlines of the object (`checked`). A place
+  that misses two in a row, or that is a whole object away from the newest outline, gives way to that
   outline. Before this rule a design could leave a shoe or a clear mug for seconds. An
   outline that suddenly takes in the neighbouring shoe is not used (`like`).
 - Print that was let go a while ago does not take over again from the room, and one poor
