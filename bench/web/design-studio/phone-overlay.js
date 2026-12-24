@@ -36,7 +36,8 @@ void main(){
 
   /** Where a design sits on the tapped surface. Design coordinates run from -0.5 to 0.5 across its unscaled box. */
   class Placement {
-    constructor(surface,outline){
+    /** `before` is the placement on the shape as it was known until now: the design then stays where it is seen. */
+    constructor(surface,outline,before=null){
       this.surface=surface;this.outline=outline;const {box,quad,point,left,right}=outline,w=box[2]-box[0],h=box[3]-box[1];
       if(surface.kind==='cylinder'){
         const uv=surface.lift((left[0]+right[0])/2,(left[1]+right[1])/2,surface.start)||[0,0],band=surface.spec.band;
@@ -62,6 +63,19 @@ void main(){
         const size=.8*Math.min(w,h),at=outline.round?[(left[0]+right[0])/2,(left[1]+right[1])/2]:point;
         this.at=(a,b)=>[at[0]+a*size,at[1]+b*size];this.from=([x,y])=>[(x-at[0])/size,(y-at[1])/size];
       }
+      if(before)this.keep(before);
+    }
+    /** The shape was measured again. Put the design in the same place, as large and turned the same way, in the tapped
+     *  picture as `before` had it, and let the new shape only change how it bends and leans. */
+    keep(before){
+      const {at,from,surface}=this,seen=p=>(a,b)=>{const uv=p.at(a,b),q=uv&&p.surface.project(uv,p.surface.start);return q&&[q[0],q[1]];},E=.05;
+      const slopes=(f,a,b)=>{const p=[f(a+E,b),f(a-E,b),f(a,b+E),f(a,b-E)];return p.every(Boolean)?[p[0][0]-p[1][0],p[2][0]-p[3][0],p[0][1]-p[1][1],p[2][1]-p[3][1]]:null;};
+      const old=seen(before),centre=old(0,0),uv=centre&&surface.lift(centre[0],centre[1],surface.start),c=uv&&from(uv),was=slopes(old,0,0),now=c&&slopes(seen({at,surface}),c[0],c[1]);if(!was||!now)return;
+      const d=now[0]*now[3]-now[1]*now[2];if(!(d>1e-9))return;
+      const m=[(now[3]*was[0]-now[1]*was[2])/d,(now[3]*was[1]-now[1]*was[3])/d,(now[0]*was[2]-now[2]*was[0])/d,(now[0]*was[3]-now[2]*was[1])/d],size=Math.sqrt(Math.max(0,m[0]*m[3]-m[1]*m[2]));if(!(size>.2&&size<5))return;
+      const turn=Math.atan2(m[2]-m[1],m[0]+m[3]),x=size*Math.cos(turn),y=size*Math.sin(turn);
+      this.at=(a,b)=>at(c[0]+x*a-y*b,c[1]+y*a+x*b);
+      this.from=uv=>{const p=from(uv);if(!p)return null;const a=p[0]-c[0],b=p[1]-c[1];return [(x*a+y*b)/size**2,(x*b-y*a)/size**2];};
     }
     /** Length of the object along a cylinder's axis. */
     length(){

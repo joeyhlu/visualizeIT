@@ -596,7 +596,7 @@
     const fit=terms=>{const q=terms(0).length,A=Array.from({length:q},()=>new Array(q+1).fill(0));for(const [z,y] of pts){const r=terms(z);for(let i=0;i<q;i++){for(let j=0;j<q;j++)A[i][j]+=r[i]*r[j];A[i][q]+=r[i]*y;}}const c=Surface.solve(A);if(!c)return null;let e=0;for(const [z,y] of pts)e+=(terms(z).reduce((s,r,i)=>s+r*c[i],0)-y)**2;return {c,off:Math.sqrt(e/pts.length)};};
     const bow=fit(z=>[Math.sqrt(Math.max(0,1-z*z)),z,1]),flat=fit(z=>[z,1]);if(!bow||!flat)return null;const sag=bow.c[0];
     const x=[sym,Math.min(sag,1.2),Math.abs(sag-.8),Math.min(Math.abs(bow.c[1]),.3),Math.min(bow.off/Math.max(flat.off,.02),1.5),Math.min(bow.off,.12)*10,Math.min(Math.log(Math.max(R/(2*half),.2)),1.2),Math.min(form(cv,mask,wide).boxy,.15)*10,Math.min(Math.abs(t)*180/Math.PI,20)/20,Math.min(at(.9)/Math.max(1,at(.1))-1,1),1];
-    const w=[3.936,-.24,-.851,-2.603,-.269,-.362,1.939,2.845,-1.543,.789,-5.439],sure=1/(1+Math.exp(-x.reduce((s,q,i)=>s+q*w[i],0)));
+    const w=[3.936,-.24,-.851,-2.603,-.269,-.362,1.939,2.845,-1.543,.789,-5.439],like=1/(1+Math.exp(-x.reduce((s,q,i)=>s+q*w[i],0))),sure=sym<.84?Math.min(like,.5):like;      // round things look the same left and right, but for a handle
     const y=top+.7*R,to=(a,b)=>[(cx+(a+off)*u[0]+b*v[0]+.5)/k*width/wide,(cy+(a+off)*u[1]+b*v[1]+.5)/k*width/wide];
     // A clean half ellipse at the top is the rim of a cup, whatever a handle does to the rest. No box, shoe or book out of
     // 240 had one. It also shows the lean better than the bottom does.
@@ -904,7 +904,7 @@
       }
       if(room&&!room.rough){
         // The outline shows best where something round is, the room how far it has turned.
-        const strayed=this.strayed(room);if(this.weighed!==this.anchor.n&&this.anchor.fixed){this.weighed=this.anchor.n;this.astray=strayed?(this.astray||0)+1:0;}if(strayed&&this.astray>1){const state=turnedLike(strayed.state,room.surface.kind==='cylinder'?room.state:strayed.state);if(!room.hidden)return this.answer(state,'tracking',{surface:strayed.surface},'nearby');}
+        const strayed=this.strayed(room);if(this.weighed!==this.anchor.n&&this.anchor.fixed){this.weighed=this.anchor.n;this.astray=strayed?(this.astray||0)+1:0;}if(strayed&&this.astray>(this.follower.agree<.7?0:1)){const state=turnedLike(strayed.state,room.surface.kind==='cylinder'?room.state:strayed.state);if(!room.hidden)return this.answer(state,'tracking',{surface:strayed.surface},'nearby');}
         if(room.hidden)return this.answer(null,'turned-away',room);
         return this.answer(room.state,'tracking',room,'room');
       }
@@ -921,7 +921,7 @@
     }
     /** Where the newest outline has a round thing, when that is somewhere else than `board` says. Else null. */
     strayed(board){
-      if(!board.state||!this.body||!this.anchor.fixed||this.follower.sees()>=60||this.follower.n-this.anchor.n>40)return null;
+      if(!board.state||!this.body||!this.anchor.fixed||this.follower.sees()>=60&&this.follower.agree>.8||this.follower.n-this.anchor.n>40)return null;
       const at=this.standing();if(!at)return null;
       // Compare the middle of the object at the height that was tapped.
       const spot=({surface,state:s})=>{const g=Surface.fromSpec(surface),h=g.lift(...this.outline.point,g.start)?.[1]||0,z=s[7]*h+s[11];return {x:g.f*(s[1]*h+s[9])/z,y:g.f*(s[4]*h+s[10])/z,r:g.f*g.radius/z};};

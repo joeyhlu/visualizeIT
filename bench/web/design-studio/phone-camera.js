@@ -5,7 +5,7 @@
     constructor(){this.worker=null;this.pending=null;this.serial=0;this.ready=false;}
     initialize(epoch){this.close();this.worker=new Worker('phone-segment-worker.js');const worker=this.worker;worker.onmessage=({data})=>{if(this.worker!==worker)return;const pending=this.pending;if(!pending||data.id!==pending.id||data.epoch!==pending.epoch)return;clearTimeout(pending.timer);this.pending=null;if(data.type==='error')pending.reject(Error(data.error));else{if(data.type==='ready')this.ready=true;pending.resolve(data);}};worker.onerror=()=>{if(this.worker===worker)this.fail(Error('The local selection worker could not run.'));};return this.request('initialize',{epoch},60000);}
     request(type,payload,timeout=20000,transfer=[]){if(!this.worker)return Promise.reject(Error('Automatic selection is unavailable.'));if(this.pending)return Promise.reject(Error('A selection request is already running.'));return new Promise((resolve,reject)=>{const id=++this.serial;const timer=setTimeout(()=>this.fail(Error('Local selection timed out. Clear the selection to retry.')),timeout);this.pending={id,epoch:payload.epoch,timer,resolve,reject};try{this.worker.postMessage({id,type,...payload},transfer);}catch(error){this.fail(error);}});}
-    process(image,tag,strokes){return this.request('process',{image,tag,epoch:tag.epoch,strokes},20000,[image]);}
+    process(image,tag,strokes,tap=false){return this.request('process',{image,tag,tap,epoch:tag.epoch,strokes},20000,[image]);}
     reset(epoch){this.close();return this.initialize(epoch);}
     fail(error){const pending=this.pending;this.pending=null;if(pending){clearTimeout(pending.timer);pending.reject(error);}this.worker?.terminate();this.worker=null;this.ready=false;}
     close(){this.fail(Error('Selection cancelled.'));}
@@ -450,7 +450,7 @@
       if(!painter||painter.lost)dress();
       // The shape is measured better as more sides are seen.
       if(!placed||placed.outline.key!==state.frame.frameId||(placed.surface.spec!==shape&&JSON.stringify(placed.surface.spec)!==JSON.stringify(shape)))
-        {if(placed?.outline.key!==state.frame.frameId)settle=new Overlay.Settle();placed=new Overlay.Placement(root.PhoneSurface.fromSpec(shape),{...trackingResult.outline,key:state.frame.frameId});placed.serial=++placedSerial;}
+        {if(placed?.outline.key!==state.frame.frameId)settle=new Overlay.Settle();const before=confirmed&&placed?.outline.key===state.frame.frameId?placed:null;placed=new Overlay.Placement(root.PhoneSurface.fromSpec(shape),{...trackingResult.outline,key:state.frame.frameId},before);placed.serial=++placedSerial;}
       painter.begin(scene.width,scene.height);if(lamp?.relief)painter.under(scene);
       if(confirmed&&appliedByUser)painter.draw('design',settle.ease(Overlay.designMesh(placed,where,w,h,placement,artBounds),`${placed.serial}|${trackingResult.corrected}`,performance.now(),trackingResult.flow,[w,h]),{mask:'mask',light:gain,lean,scene:lamp,opacity:placement.opacity/100});
       else painter.draw('outline',Overlay.outlineMesh(placed,where,w,h));
@@ -534,6 +534,14 @@
     }catch(error){if(generation!==cameraGeneration)return;cancel('error');status(error.name==='NotAllowedError'?'Camera permission denied.':'Camera could not open.',true);captureError={stage:'open',name:error.name};}
   }
   function rejectTap(kind,reason,detail){segmentation.state='rejected';segmentation.reason=reason;if(tapMarker)tapMarker.state='rejected';setIssue(kind,reason,detail);ui();}
+  /** The tapped point, or the place on the object next to it when the finger landed just beside. */
+  function onto(mask,width,height,point){
+    const at=p=>mask[Math.min(height-1,Math.floor(p.y*height))*width+Math.min(width-1,Math.floor(p.x*width))];if(at(point))return point;
+    let n=0,x=0,y=0;for(let i=0;i<mask.length;i++)if(mask[i]){n++;x+=i%width;y+=Math.floor(i/width);}if(!n)return point;
+    const dx=x/n/width-point.x,dy=y/n/height-point.y,step=.004/Math.max(1e-6,Math.hypot(dx,dy)),go=k=>({x:point.x+k*dx,y:point.y+k*dy});
+    for(let k=0;k<1;k+=step)if(at(go(k))){const deeper=go(Math.min(1,k+10*step));return at(deeper)?deeper:go(k);}
+    return point;
+  }
   async function select(point){
     if(state.phase!=='live'||surface!=='camera')return;
     // Acknowledge the request immediately with a labelled marker (never an object outline).
@@ -563,7 +571,7 @@
       if(reuse){await outlining;await client.request('reset',{epoch:tag.epoch});}else await client.initialize(tag.epoch);
       if(!state.accepts(tag))return;
       image=await createImageBitmap(snapshot);if(!state.accepts(tag)){image.close();image=null;return;}
-      const result=await client.process(image,tag,state.strokes);image=null;
+      const result=await client.process(image,tag,state.strokes,true);image=null;
       if(!state.accepts(tag)||!PhoneSelection.sameFrame(result.tag,tag))return;
       const mask=new Uint8Array(result.mask);
       if(mask.length!==tag.width*tag.height)throw Error('The local mask dimensions are invalid.');
@@ -572,7 +580,7 @@
       trace('mask',{ms:segmentation.latencyMs,px:pixels});
       if(!pixels){rejectTap('segmentation','empty-mask','The tap produced an empty outline.');return;}
       // Announce nothing until the tracker has taken this outline for the tapped frame.
-      const taken=await tracker.setMask({mask,width:tag.width,height:tag.height,point});
+      const taken=await tracker.setMask({mask,width:tag.width,height:tag.height,point:onto(mask,tag.width,tag.height,point)});
       if(!taken||!state.accept(tag,mask))return;
       segmentation.state='nonempty';trackingResult=taken;trace('set-mask',{valid:!!taken.valid,reason:taken.reason});
       if(FATAL.has(taken.reason)){segmentation.reason=`tracker-rejected:${taken.reason}`;if(tapMarker)tapMarker.state='rejected';loseTracking(taken.reason,`An outline was found, but it cannot be followed: ${humanReason(taken.reason)}.`);return;}

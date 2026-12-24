@@ -138,7 +138,7 @@
       else if(jump&&this.last&&flow){
         // Measured again: stay where it was, and let the picture say the rest.
         const v=view(out.surface,out.state,SAME),[x,y]=this.spot,d=.4*this.reach,from=[],to=[];if(v)for(const [a,b] of [[-d,-d],[d,-d],[d,d],[-d,d],[0,0]]){const p=v.to(x+a,y+b),q=this.last.to(x+a,y+b);if(p&&q){from.push(p);to.push(at(flow,q[0],q[1]));}}
-        const m=from.length>3&&through(from,to);if(m)this.fix=m;
+        const m=from.length>3&&through(from,to);if(m)this.fix=this.nearer(image,out,m);
       }
       let v=view(out.surface,out.state,this.fix),got=null,moved=0;const bend=v&&this.bend(v);let centre=v&&v.to(...this.spot);
       if(v&&bend&&centre&&this.looks.length){
@@ -152,9 +152,16 @@
         const good=got&&got.n>=10&&got.n>.5*got.of&&got.off<.8;this.want=!!good&&key===null&&order[0].d>OTHER;
         if(good&&v&&centre&&key!==null&&order[0].d>OTHER){const l=this.look(image,v,key);if(l&&l.spots.length>=LEAST){this.looks.push(l);if(this.looks.length>LOOKS)this.looks.splice(1,1)[0].image.mat.delete();}else l?.image.mat.delete();}
       }
-      this.lately=got?8:Math.max(0,(this.lately||0)-1);if(got)this.held=Math.min(30,this.held+1);else{this.held=0;this.fix=this.fix.map((q,i)=>SAME[i]+(q-SAME[i])*FAST);v=view(out.surface,out.state,this.fix);}
+      this.lately=got?8:Math.max(0,(this.lately||0)-1);if(got)this.held=Math.min(30,this.held+1);else{this.held=0;this.fix=this.fix.map((q,i)=>SAME[i]+(q-SAME[i])*FAST);if(this.shift()>.08*this.reach&&this.nearer(image,out,this.fix)===SAME)this.fix=SAME;v=view(out.surface,out.state,this.fix);}
       this.last=v;this.info={n:got?.n||0,off:got?.off||0,moved,looks:this.looks.length,calm:this.calm,pairs:this.matches.length};
       return {state:out.surface.kind==='plane'?Surface.multiply([...this.fix,0,0,1],out.state):[...out.state.slice(0,12),...this.fix],sure:!!got,moved,off:this.shift()};
+    }
+    /** Which correction the marks bear out after the shape or the room was measured again: `stay`, which keeps the design
+     *  where the picture around it went, or none. In a quick turn few things around are followed, and `stay` can be far out. */
+    nearer(image,out,stay){
+      const found=fix=>{const v=view(out.surface,out.state,fix),bend=v&&this.bend(v);if(!bend||!this.looks.length)return {n:0,p:null};const look=this.looks.map(l=>({l,d:this.unlike(l.bend,bend)})).sort((a,b)=>a.d-b.d)[0].l;return {n:this.compare(look,image,v,false).length,p:v.to(...this.spot)};};
+      const a=found(stay),b=found(SAME);if(!b.p||!a.p||Math.hypot(a.p[0]-b.p[0],a.p[1]-b.p[1])<.04*this.reach)return stay;
+      return a.n>=Math.max(1,b.n)||!b.n?stay:SAME;
     }
     /** How far the correction moves the spot. */
     shift(){const b=this.last&&undo(this.fix),p=b&&this.last.to(...this.spot),q=p&&at(b,...p);return q?Math.hypot(p[0]-q[0],p[1]-q[1]):0;}
