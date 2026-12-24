@@ -12,8 +12,10 @@ precision highp float;
 precision mediump float;
 #endif
 uniform sampler2D picture;uniform sampler2D mask;uniform float light;uniform float opacity;uniform float lit;
+uniform sampler2D below;uniform vec2 frame;uniform float relief;
 uniform vec3 white;uniform vec3 black;uniform float dull;uniform vec4 box;uniform vec4 bend;uniform vec2 twist;uniform vec2 lean;
 varying vec2 a;varying vec2 s;varying float f;
+vec3 under(float soft){return pow(texture2D(below,gl_FragCoord.xy/frame,soft).rgb,vec3(2.2));}
 void main(){
   vec4 c=texture2D(picture,a);float m=texture2D(mask,s).a,k=opacity*m*clamp(f,0.,1.);
   if(lit<.5){gl_FragColor=vec4(min(c.rgb*light,vec3(c.a)),c.a)*k;return;}
@@ -21,6 +23,13 @@ void main(){
   vec2 q=clamp((s-box.xy)/box.zw,-1.2,1.2);
   float fall=clamp(dot(bend,vec4(q,q*q))+twist.x*q.x*q.y-twist.y,-.9,.5)+clamp(dot(lean,q),-.6,.6);
   p*=white*exp(fall)*pow(light,2.2);
+  if(relief>0.){
+    // Folds, dents and shine of the object itself: where it is lighter or darker than just around, in the same colour.
+    // Its own print mostly changes colour too, so that part is left out.
+    vec3 near=under(.5),wide=under(4.5),w=vec3(.2126,.7152,.0722);float ln=dot(near,w)+.012,lw=dot(wide,w)+.012;
+    float other=length(near/ln-wide/lw),d=log(ln/lw)*relief*exp(-other*other/.05);
+    p*=exp(d<0.?-.75*(1.-exp(d/.75)):.6*(1.-exp(-d/.6)));
+  }
   p=mix(p,1.-.2*exp(-(p-.8)/.2),step(.8,p));
   gl_FragColor=vec4(pow(p,vec3(1./2.2))*c.a,c.a)*k;
 }`;
@@ -143,6 +152,11 @@ void main(){
       gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,square?gl.LINEAR_MIPMAP_LINEAR:gl.LINEAR);
       for(const k of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T])gl.texParameteri(gl.TEXTURE_2D,k,gl.CLAMP_TO_EDGE);
     }
+    /** The camera picture that the next designs are drawn over. */
+    under(source){
+      const c=this.small||(this.small=document.createElement('canvas'));if(c.width!==512)c.width=c.height=512;c.getContext('2d',{alpha:false}).drawImage(source,0,0,512,512);
+      const gl=this.gl;gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true);this.picture('below',c);gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);
+    }
     get lost(){return this.gl.isContextLost();}
     begin(width,height){const c=this.canvas,gl=this.gl;if(c.width!==width||c.height!==height){c.width=width;c.height=height;}gl.viewport(0,0,width,height);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);}
     draw(name,vertices,{mask='solid',light=1,opacity=1,scene=null,lean=null}={}){
@@ -151,8 +165,22 @@ void main(){
       gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,this.textures[mask]);gl.uniform1i(at('mask'),1);
       gl.activeTexture(gl.TEXTURE0);gl.uniform1f(at('light'),light);gl.uniform1f(at('opacity'),opacity);gl.uniform1f(at('lit'),scene?1:0);
       if(scene){const b=scene.sheet;gl.uniform3fv(at('white'),scene.white);gl.uniform3fv(at('black'),scene.black);gl.uniform1f(at('dull'),scene.dull||0);gl.uniform4f(at('box'),...scene.centre,...scene.half);gl.uniform4f(at('bend'),b[0],b[1],b[2],b[3]);gl.uniform2f(at('twist'),b[4],scene.middle);gl.uniform2fv(at('lean'),lean||[0,0]);}
+      const relief=scene&&this.textures.below?scene.relief||0:0;gl.uniform1f(at('relief'),relief);gl.uniform1i(at('below'),2);gl.uniform2f(at('frame'),this.canvas.width,this.canvas.height);
+      gl.activeTexture(gl.TEXTURE2);gl.bindTexture(gl.TEXTURE_2D,this.textures.below||this.textures.solid);gl.activeTexture(gl.TEXTURE0);
       gl.bufferData(gl.ARRAY_BUFFER,vertices,gl.DYNAMIC_DRAW);gl.drawArrays(gl.TRIANGLES,0,vertices.length/7);
     }
   }
-  return {Placement,Painter,Settle,content,designMesh,outlineMesh,proportion};
+  /** The part of the picture a design may cover. Outlines of a box or a book often miss a piece of the print. When what
+   *  is left is nearly the full simple shape, the bites are filled; handles, necks and sleeves leave it as it is. */
+  function whole(mask,width,height){
+    const ends=[];let area=0;
+    for(let y=0;y<height;y++){let a=-1,b=-1;for(let x=0;x<width;x++)if(mask[y*width+x]>0){if(a<0)a=x;b=x;area++;}if(a>=0)ends.push([a,b,y]);}
+    if(ends.length<3)return mask;
+    const side=(k,way)=>{const h=[];for(const e of ends){const p=[e[k],e[2]];while(h.length>1&&way*((h.at(-1)[0]-h.at(-2)[0])*(p[1]-h.at(-2)[1])-(h.at(-1)[1]-h.at(-2)[1])*(p[0]-h.at(-2)[0]))<=0)h.pop();h.push(p);}
+      const at=new Float32Array(height).fill(-1);for(let i=0;i<h.length;i++){const p=h[i],q=h[i+1]||p;for(let y=p[1];y<=q[1];y++)at[y]=p[0]+(q[0]-p[0])*(y-p[1])/Math.max(1,q[1]-p[1]);}return at;};
+    const left=side(0,-1),right=side(1,1),out=new Uint8Array(mask.length);let full=0;
+    for(let y=ends[0][2];y<=ends.at(-1)[2];y++)for(let x=Math.ceil(left[y]);x<=right[y];x++){out[y*width+x]=255;full++;}
+    return area>.92*full?out:mask;
+  }
+  return {whole,Placement,Painter,Settle,content,designMesh,outlineMesh,proportion};
 });

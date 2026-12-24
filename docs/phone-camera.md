@@ -87,10 +87,17 @@ How the design is made to look right:
 - **The scene's light.** `phone-light.js` reads the tapped picture for the colour of
   the light, how it falls off across the object, and the darkest and richest
   colours around, and `phone-overlay.js` draws with them.
+- **Folds and shine.** The shader compares the live picture under the design with its
+  surroundings and lets folds, dents and shine through (`relief`). Where the object
+  has strong print of its own this is switched off, so that the print cannot show
+  through. The design is otherwise opaque by default.
+- **No holes.** Outlines of boxes and books often miss a piece of the print. When the
+  rest is nearly the full simple shape, the bites are filled (`whole`).
 - **No jumps.** When a better measurement moves the design, that correction alone is
   eased in (`Settle`). The camera's own movement always shows at once.
 - **Short losses.** For up to two seconds the design moves on with the picture
-  around it (`coast`), then the object is looked for by its outline.
+  around it (`coast`), then the object is looked for by its outline. The same bridges
+  a doubtful picture or two while the shape is still being measured.
 
 Things to keep when changing this:
 
@@ -169,8 +176,9 @@ With the fitting and light described above, 41 more clips from many phones were
 tried. About 27 held properly on the first try. The faults found there were then
 fixed, and about 33 held, but those 41 are no longer unseen. On 20 iPhone clips the
 design held all the way on 12, against 10 before, and was on the right spot 86% of
-the time, against 81% (runs vary by about 4 points). Still weak: plain white cups seen close up, clear glasses cut
-off by the picture, and clothes on a chair whose outline takes in the chair.
+the time, against 81% (runs vary by about 4 points; three later runs held 13, 10 and 12). Still weak: plain cups on shiny
+floors, where the design does not turn with the cup, plain white cups seen close up,
+clear glasses cut off by the picture, and clothes on a chair whose outline takes in the chair.
 
 The first row was measured before the changes for other lenses and
 exposure, and the 41 iPhone clips used while building scored the same after them

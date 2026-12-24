@@ -478,7 +478,7 @@
     constructor(cv,send){this.cv=cv;this.send=send;this.print=new PhoneTracker.Tracker(cv);this.follower=null;this.reset();}
     reset(){this.follower?.close();this.follower=null;this.print.reset();this.map=null;this.clear();this.send({type:'reset'});}
     /** Forget the object, not the room. */
-    clear(){Object.assign(this,{outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,apart:0,moved:false,gain:1,lean:[0,0],before:null,fit:null,body:null,drum:null,kept:null,where:null});}
+    clear(){Object.assign(this,{outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,apart:0,moved:false,gain:1,lean:[0,0],before:null,fit:null,body:null,drum:null,kept:null,where:null,doubt:0});}
     close(){this.follower?.close();this.follower=null;this.print.close();}
     /** Drop the object but stay in the room. */
     forget(){if(!this.follower)return this.reset();this.print.reset();this.clear();if(this.map)this.map.shape=null;this.send({type:'forget'});}
@@ -568,8 +568,10 @@
       }
       if(r?.valid&&!(this.body&&r.surface.kind==='plane'))return {...r,by:'print'};
       const board=this.map&&(!this.map.shape||this.map.shape.rough)&&this.follower.camera?this.guess():null;
-      if(board?.state&&!this.strays(board))return this.answer(board.state,'tracking',board,'guess');
-      const on=!this.follower.camera&&this.coast();if(on)return this.answer(on.state,'tracking',on,'coast');
+      if(board?.state&&!this.strays(board)){this.doubt=0;return this.answer(board.state,'tracking',board,'guess');}
+      // One doubtful picture must not throw a design about that has been standing well.
+      const shaken=this.out?.valid&&(this.out.by==='guess'||this.doubt)&&(this.doubt=(this.doubt||0)+1)<8;
+      const on=(shaken||!this.follower.camera)&&this.coast();if(on)return this.answer(on.state,'tracking',on,'coast');
       const m=(!this.map?.shape||this.map.shape.rough||!this.follower.camera)&&this.carry();if(m){this.where=m;const drum=this.barrel(),state=drum&&rolled(drum,m,this.size);return state?this.answer(state,'tracking',{surface:drum.spec},'nearby'):this.answer([...m,0,0,1],'tracking',{surface:{kind:'plane',...this.size}},'nearby');}
       if(room?.state)return this.answer(room.state,'tracking',room,'rough');
       if(r?.valid)return {...r,by:'print'};

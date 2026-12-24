@@ -42,6 +42,20 @@ function light(){
   assert(Math.max(...plain.sheet.map(Math.abs))<.05,'even light has no slope');assert(lamp.sheet[0]<-.05,'the design gets darker on the far side of the lamp');
 }
 
+function relief(){
+  // Folds in one colour show through the design, the object's own print does not.
+  const read=(ink)=>{const d=new Uint8ClampedArray(W*H*4);for(let y=0;y<H;y++)for(let x=0;x<W;x++)for(let c=0;c<3;c++)d[(y*W+x)*4+c]=ink(x,y)[c];return Light.measure(d,W,H,box,W,H).relief;};
+  const folds=read(x=>{const g=120*(1+.12*Math.sin(x/9));return [g,g*.9,g*.8];}),print=read((x,y)=>(x>>3)+(y>>3)&1?[230,220,60]:[20,40,120]);
+  assert(folds>.8,`folds show: ${folds}`);assert.equal(print,0,'print does not');
+}
+
+function cover(){
+  // The outline of a printed box often misses a piece of its picture. The design must not get a hole there.
+  const {whole}=require(path.join(web,'phone-overlay.js')),bitten=box.slice();for(let y=310;y<360;y++)for(let x=160;x<185;x++)bitten[y*W+x]=0;
+  const full=whole(bitten,W,H),count=m=>m.reduce((n,v)=>n+(v>0),0);assert(Math.abs(count(full)-count(box))<.01*count(box),'a bite out of a box is filled, and nothing outside it');
+  assert(whole(bottle,W,H)===bottle,'the space beside the neck of a bottle is not the bottle');
+}
+
 function glide(){
   // The camera moves the design by 2 a picture. In picture 3 a better measurement puts it 40 to the right.
   const {Settle}=require(path.join(web,'phone-overlay.js')),settle=new Settle(),seen=[];
@@ -54,6 +68,6 @@ function glide(){
 async function main(){
   if(!fs.existsSync(file)){console.log('NOT tested: run python -m tools.phone_runtime --prepare');process.exitCode=1;return;}
   const cv=require(file);if(!cv.Mat)await new Promise(done=>{cv.onRuntimeInitialized=done;});
-  outlines(cv);flat();light();glide();console.log('Look of the design: outlines, place, light and corrections passed.');
+  outlines(cv);flat();light();relief();cover();glide();console.log('Look of the design: outlines, place, light, folds, cover and corrections passed.');
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});

@@ -11,7 +11,7 @@
   const share=(list,p)=>{const s=Float64Array.from(list).sort();return s.length?s[Math.min(s.length-1,Math.floor(p*s.length))]:0;};
   /** How colourful a linear colour is, from 0 for grey to 1. */
   const richness=(r,g,b)=>{const top=Math.max(r,g,b);return (top-Math.min(r,g,b))/Math.max(top,.02)*Math.min(top/.1,1);};
-  const PLAIN=Object.freeze({white:[1,1,1],black:[0,0,0],rich:1,sheet:[0,0,0,0,0],middle:0,centre:[.5,.5],half:[1,1]});
+  const PLAIN=Object.freeze({white:[1,1,1],black:[0,0,0],rich:1,relief:0,sheet:[0,0,0,0,0],middle:0,centre:[.5,.5],half:[1,1]});
 
   /** `data` is RGBA, `mask` covers the same picture at mw by mh and is above 0 on the object. */
   function measure(data,width,height,mask,mw,mh){
@@ -32,7 +32,7 @@
     const most=Array.from({length:n},(_,i)=>Math.max(lin[i*3],lin[i*3+1],lin[i*3+2])),low=share(most,.01),dark=[0,0,0];let count=0;for(let i=0;i<n;i++)if(most[i]<=low){count++;for(let c=0;c<3;c++)dark[c]+=lin[i*3+c];}
     const white=tint.map(v=>top*v),floor=dark.map((v,c)=>v/count/white[c]),grey=luma(...floor),black=floor.map(v=>clamp(.5*v+.5*grey,0,.04));
     const rich=share(near.map(i=>richness(lin[i*3]/tint[0],lin[i*3+1]/tint[1],lin[i*3+2]/tint[2])),.97);
-    return {white,black,rich,...falloff(level,on,width,height,[x0,y0,x1,y1])};
+    return {white,black,rich,relief:relief(lin,level,on,width,height),...falloff(level,on,width,height,[x0,y0,x1,y1])};
   }
   /** Colour of the light, at a brightness of 1. White and grey things show it, but a coloured light also colours
    *  them, so bright pixels vote for the colour most of them agree on, among colours that lamps and daylight have. */
@@ -47,6 +47,17 @@
     for(let i=0;i<B;i++)for(let j=0;j<B;j++){const u=-R+(i+.5)*2*R/B,v=-R+(j+.5)*2*R/B,s=(soft[i*B+j]/total+2e-4)*Math.exp(-.5*((((v-u)/Math.SQRT2)/.42)**2+(((v+u)/Math.SQRT2)/.16)**2));if(s>best){best=s;at=[u,v];}}
     let w=0,a=0,b=0;for(const [u,v,k] of pixels){const q=k*Math.exp(-.5*((u-at[0])**2+(v-at[1])**2)/.01);w+=q;a+=q*u;b+=q*v;}
     if(!(w>0))return [1,1,1];const c=[Math.exp(b/w),1,Math.exp(a/w)],l=luma(...c);return c.map(v=>v/l);
+  }
+  /** How far the object's own small light and dark can be trusted to be folds and shine, from 0 to 1. Strong steps and
+   *  changes of colour mean print, which must not show through the design. */
+  function relief(lin,level,on,width,height){
+    const r=Math.max(3,Math.round(Math.max(width,height)/28)),steps=[],tones=[];
+    for(let y=r;y<height-r;y+=2)for(let x=r;x<width-r;x+=2){
+      const i=y*width+x;if(!on[i]||!on[i-r]||!on[i+r]||!on[i-r*width]||!on[i+r*width])continue;let s=0,n=0,c=[0,0,0];
+      for(let b=-r;b<=r;b+=2)for(let a=-r;a<=r;a+=2){const j=i+b*width+a;if(on[j]){s+=level[j];n++;for(let k=0;k<3;k++)c[k]+=lin[j*3+k];}}
+      const own=level[i]+.012,all=s/n+.012;steps.push(Math.abs(Math.log(own/all)));tones.push(Math.hypot(...c.map((v,k)=>lin[i*3+k]/own-v/n/all)));
+    }
+    if(steps.length<40)return 0;const print=Math.max(share(steps,.85)/.55,share(tones,.85)/.3);return print>1.3?0:clamp(1.5-print,.25,1);
   }
   /** The gentle change of light across the object. Print changes brightness in sharp steps and light does not, so a
    *  curved sheet is fitted to the gentle slopes alone: x, y, x², y², xy, over the object's box. */

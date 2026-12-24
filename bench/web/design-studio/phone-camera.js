@@ -52,7 +52,7 @@
   // In-memory only, numeric/short-state entries. No images, masks, device IDs, storage or network.
   const traceLog=[];
   const inspector={open:false,mode:'rotate',rotationX:0,rotationY:0,scale:1,panX:0,panY:0},pointers=new Map();
-  let recipe={...DesignEngine.DEFAULT,colors:[...DesignEngine.DEFAULT.colors]},placement={x:0,y:0,scale:100,rotation:0,opacity:92};
+  let recipe={...DesignEngine.DEFAULT,colors:[...DesignEngine.DEFAULT.colors]},placement={x:0,y:0,scale:100,rotation:0,opacity:100};
   const imports=new G.ImportGate(new G.WorkToken(),{document});
   const animator=new G.EntranceAnimator($('artwork-entrance'),{window:root,onSettled:()=>ui()});
   let releaseKeyboard=G.bindKeyboardInset(root,document.documentElement);
@@ -441,7 +441,7 @@
       // The shape is measured better as more sides are seen.
       if(!placed||placed.outline.key!==state.frame.frameId||(placed.surface.spec!==shape&&JSON.stringify(placed.surface.spec)!==JSON.stringify(shape)))
         {if(placed?.outline.key!==state.frame.frameId)settle=new Overlay.Settle();placed=new Overlay.Placement(root.PhoneSurface.fromSpec(shape),{...trackingResult.outline,key:state.frame.frameId});placed.serial=++placedSerial;}
-      painter.begin(scene.width,scene.height);
+      painter.begin(scene.width,scene.height);if(lamp?.relief)painter.under(scene);
       if(confirmed&&appliedByUser)painter.draw('design',settle.ease(Overlay.designMesh(placed,where,w,h,placement,artBounds),placed.serial),{mask:'mask',light:gain,lean,scene:lamp,opacity:placement.opacity/100});
       else painter.draw('outline',Overlay.outlineMesh(placed,where,w,h));
       ctx.drawImage(painter.canvas,0,0);
@@ -466,8 +466,8 @@
       else if(v===2){d[j]=6;d[j+1]=14;d[j+2]=12;d[j+3]=150;}
       else if(v===1){d[j]=214;d[j+1]=246;d[j+2]=228;d[j+3]=34;}}
     c.putImageData(image,0,0);
-    maskCanvas.width=width;maskCanvas.height=height;const m=maskCanvas.getContext('2d'),shape=m.createImageData(width,height);
-    for(let i=0;i<mask.length;i++)shape.data[i*4+3]=mask[i];m.putImageData(shape,0,0);
+    maskCanvas.width=width;maskCanvas.height=height;const m=maskCanvas.getContext('2d'),shape=m.createImageData(width,height),cover=Overlay.whole(mask,width,height);
+    for(let i=0;i<cover.length;i++)shape.data[i*4+3]=cover[i];m.putImageData(shape,0,0);
     lamp=root.PhoneLight?root.PhoneLight.read(snapshot,mask,width,height):null;matchDesign();
     placed=null;candidateReady=true;if(painter&&!painter.lost){painter.picture('outline',candidate);painter.picture('mask',maskCanvas);}
   }
@@ -863,7 +863,7 @@
   };
   function placementControls(){for(const key of ['x','y','scale','rotation','opacity']){$(`placement-${key}`).value=placement[key];$(`placement-${key}-value`).textContent=`${Math.round(placement[key])}${key==='rotation'?'°':'%'}`;}render();}
   for(const key of ['x','y','scale','rotation','opacity'])$(`placement-${key}`).oninput=event=>{placement[key]=Number(event.target.value);placementControls();};
-  $('center-artwork').onclick=()=>{placement={x:0,y:0,scale:100,rotation:0,opacity:92};placementControls();};
+  $('center-artwork').onclick=()=>{placement={x:0,y:0,scale:100,rotation:0,opacity:100};placementControls();};
   function download(canvas,name){canvas.toBlob(blob=>{if(!blob){status('PNG export is unavailable.',true);return;}const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),30000);},'image/png');}
   $('export-artwork').onclick=()=>download(artwork,'visualizeit-artwork.png');
   $('back-to-studio').onclick=event=>{
