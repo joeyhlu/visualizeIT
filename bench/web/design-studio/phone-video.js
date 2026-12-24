@@ -64,7 +64,7 @@
   }
 
   const job={id:'phone',state:'ready',step:'',done:0,frames:1,seconds:0,solved:true,error:null,warning:null,version:0};
-  const segmenter=new Segmenter(),tracker=new root.PhoneTrackerClient();
+  const segmenter=new Segmenter(),tracker=new root.PhoneTrackerClient({alone:true});
   let clip=null,spot=null,serial=0,painter=null,result=null,handed=null,awake=null,making=null;
 
   // ---------------------------------------------------------------- the clip
@@ -314,12 +314,12 @@ return Math.sqrt(Math.abs(ux*vy-uy*vx));
     if(!painter||painter.lost)painter=new Overlay.Painter();
     painter.picture('design',art.canvas);painter.picture('mask',mine.mask);
   }
-  function paint(mine,n,target,art,{scale,rotate}){
+  function paint(mine,n,target,art,{scale,rotate,moved=[0,0]}){
     const s=mine.states[n];if(!s||s.lost)return;
     const key=JSON.stringify(s.surface);let place=mine.place||mine.places.get(key);
     if(!place)mine.places.set(key,place=new Overlay.Placement(Surface.fromSpec(s.surface),s.outline));
     const {width,height}=target.canvas;painter.begin(width,height);
-    painter.draw('design',Overlay.designMesh(place,s.state,mine.first.width,mine.first.height,{x:0,y:0,scale:scale*125,rotation:rotate},art.bounds),{mask:'mask',light:s.gain,opacity:.96});
+    painter.draw('design',Overlay.designMesh(place,s.state,mine.first.width,mine.first.height,{x:moved[0],y:moved[1],scale:scale*125,rotation:rotate},art.bounds),{mask:'mask',light:s.gain,opacity:.96});
     target.drawImage(painter.canvas,0,0);
   }
   async function preview(wish){
@@ -375,7 +375,11 @@ return Math.sqrt(Math.abs(ux*vy-uy*vx));
   // ---------------------------------------------------------------- the requests video.js makes
   async function call(path,body){
     const what=path.split('/')[2]||'';
-    if(!path)return {max_seconds:MAX_SECONDS,studio_design:!!handed};
+    if(!path){
+      // The design that was last made or chosen, on whichever page.
+      const design=await root.PhoneLink?.design();if(design&&!handed)handed=URL.createObjectURL(design.blob);
+      return {max_seconds:MAX_SECONDS,studio_design:!!handed};
+    }
     if(what==='outline')return outline(body);
     if(what==='preview')return preview(body);
     if(what==='start'){
@@ -398,7 +402,5 @@ return Math.sqrt(Math.abs(ux*vy-uy*vx));
     return best.map(([x,y])=>[(x-1)*step/width,(y-1)*step/height]);
   }
 
-  // The camera page leaves its current design here.
-  try{handed=sessionStorage.getItem('visualizeit_video_design');}catch(error){/* private browsing */}
   root.PhoneVideo={open,call,frame:async n=>(await still(n,TAP_EDGE)).toDataURL('image/jpeg',.9),result:()=>result,states:()=>spot?.states,spot:()=>spot};
 })(globalThis);

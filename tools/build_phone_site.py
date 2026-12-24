@@ -32,11 +32,13 @@ def replaced(page, changes):
 def video_page():
     """The upload page with phone-video.js in place of the computer."""
     scripts = b''.join(b'<script src="%s" defer></script>\n' % name for name in
-                       (b'phone-surface.js', b'phone-overlay.js', b'phone-track-client.js', b'phone-scene.js', b'phone-video.js', b'video.js'))
+                       (b'phone-surface.js', b'phone-overlay.js', b'phone-track-client.js', b'phone-scene.js', b'phone-video.js', b'phone-link.js', b'video.js'))
     return replaced((VIDEO / 'index.html').read_bytes(), [
         (b'"/video/video.css"', b'"video.css"'),
         (b'<script src="/video/video.js" defer></script>\n', scripts),
-        (b'<header><strong>VisualizeIT</strong>', b'<header><a class="quiet" href="./">Camera</a>')])
+        (b'<header><strong>VisualizeIT</strong>', b'<header><a class="quiet" href="./">Camera</a>'),
+        (b'    <p class="note" id="limits">', b'    <button id="continue" class="plain" hidden>Continue with your last video</button>\n    <p class="note" id="limits">'),
+        (b'accept="image/png,image/jpeg,image/webp"></label>\n', b'accept="image/png,image/jpeg,image/webp"></label>\n        <button id="create" type="button">Create</button>\n')])
 
 
 def build(output):
@@ -56,9 +58,11 @@ def build(output):
         (back, b'<a id="video-link" class="menu-link" href="video.html">Use a recorded video</a>' + back)])
     script = b'<script src="phone-ai.js"'
     files['index.html'] = replaced(files['index.html'], [(script, b'<script src="phone-ai-local.js" defer></script>' + script)])
+    last = b'<script src="phone-pipeline.js" defer></script>'
+    files['index.html'] = replaced(files['index.html'], [(last, last + b'<script src="phone-link.js" defer></script>')])
     files['phone-ai-local.js'] = (SOURCE / 'phone-ai-local.js').read_bytes()
     files.update({'video.html': video_page()}, **{name: (SOURCE / name).read_bytes() for name in
-                                                 ('phone-video.js', 'phone-scene.js', 'phone-scene-worker.js')},
+                                                 ('phone-video.js', 'phone-link.js', 'phone-scene-worker.js')},
                  **{name: (VIDEO / name).read_bytes() for name in ('video.css', 'video.js')})
     manifest = json.loads(files['phone.webmanifest'])
     manifest.update(id='./', start_url='./')

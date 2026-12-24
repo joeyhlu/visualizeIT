@@ -701,7 +701,7 @@
     $('result-title').textContent=title||(artworkSource==='raster'?'Design uploaded':'Design generated');
     setSurface('result');resetPreview();ui();if(animate)animator.play();
     $('preview-status').textContent=note;$('preview-status').classList.remove('error');
-    $('preview-gesture').focus({preventScroll:true});
+    $('preview-gesture').focus({preventScroll:true});document.dispatchEvent(new Event('visualizeit-design'));
   }
   function generate(event,animate=true){
     event?.preventDefault();
@@ -886,14 +886,32 @@
   if(G.shouldShowHomeScreenHint(root))$('home-screen-help').hidden=false;
 
   // Built by tools/build_phone_site.py: keep the files on the phone.
-  if($('video-link'))$('video-link').onclick=()=>{try{sessionStorage.setItem('visualizeit_video_design',artwork.toDataURL('image/png'));}catch(error){/* too large: the video page has its own sample */}};
+  // All that phone-link.js needs to share the design with the video page.
+  const link=Object.freeze({
+    design:()=>({canvas:artwork,name:rasterName,recipe:artworkSource==='recipe'?JSON.parse(JSON.stringify(recipe)):null,prompt:recipePrompt}),
+    adopt(image,{name='',recipe:pattern=null,prompt=''}){
+      if(pattern){recipe=DesignEngine.normalizeRecipe(pattern);DesignEngine.draw(artwork,recipe);recipePrompt=String(prompt||'').slice(0,500);artworkSource='recipe';rasterName='';}
+      else{const s=1024/Math.max(image.naturalWidth,image.naturalHeight),w=image.naturalWidth*s,h=image.naturalHeight*s,a=artwork.getContext('2d');artwork.width=artwork.height=1024;a.drawImage(image,(1024-w)/2,(1024-h)/2,w,h);artworkSource='raster';rasterName=name;}
+      pendingRevision=++revisionSerial;commitArtwork();cacheArtwork();ui();
+    },
+    placement:()=>({...placement}),
+    /** The place on the object that the design belongs to, right now, as shares of the camera picture.
+     *  `moved` is how far the design was dragged from there. */
+    spot(){
+      if(!attached()||!placed||!freshResult())return null;
+      const uv=placed.at(0,0),p=uv&&placed.surface.project(uv,trackingResult.state);if(!p)return null;
+      const x=p[0]/tracking.width,y=p[1]/tracking.height;return x>0&&x<1&&y>0&&y<1?{x,y,moved:[placement.x,placement.y],scale:placement.scale,rotation:placement.rotation}:null;
+    },
+    status,
+  });
   if(body.classList.contains('hosted'))navigator.serviceWorker?.register('phone-offline.js').catch(()=>{});
 
-  // Only an explicitly transferred artwork recipe crosses pages. Camera pixels,
-  // masks and imported images are kept in memory, never in storage or requests.
+  // On a computer only an explicitly transferred artwork recipe crosses pages. Camera pixels, masks and
+  // imported images are kept in memory. The phone-only build also keeps the design and a recording
+  // in the browser's storage (phone-link.js). Nothing of this is ever in a request.
   let imported=false;
   try{const handoff=sessionStorage.getItem('visualizeit_camera_recipe_v1');if(handoff){sessionStorage.removeItem('visualizeit_camera_recipe_v1');const transfer=JSON.parse(handoff);recipe=DesignEngine.normalizeRecipe(transfer.recipe||transfer);DesignEngine.draw(artwork,recipe);imported=true;$('phone-prompt').value=typeof transfer.prompt==='string'&&transfer.prompt.length<=500?transfer.prompt:`${recipe.pattern} ${recipe.colors.join(' and ')} scale ${recipe.scale} rotation ${recipe.rotation_deg} seed ${recipe.seed}${recipe.text?` text ${recipe.text}`:''}`;recipePrompt=$('phone-prompt').value;promptStatus('Studio artwork transferred on this device.');}}catch(error){promptStatus(`Artwork transfer unavailable: ${error.message}`,true);}
-  root.PhoneCamera={initialize:start,process:select,select,confirmSelection,importFile,reset:cancel,close:cancel,selection:state,tracker,diagnostics,copyDiagnostics,
+  root.PhoneCamera={link,initialize:start,process:select,select,confirmSelection,importFile,reset:cancel,close:cancel,selection:state,tracker,diagnostics,copyDiagnostics,
     openSurface,closeSurface,surface:()=>surface,serverKey:()=>serverKey,workbenchArtwork,
     analyze:Object.freeze({press:()=>pressAnalyze('api'),release:releaseAnalyze,held:()=>analyzeHeld}),
     ideaHelper:Object.freeze({respond,brief:()=>JSON.parse(JSON.stringify(brief)),briefText,messages:()=>chatMessages.map(m=>({...m}))}),

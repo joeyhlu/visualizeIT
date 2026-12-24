@@ -149,6 +149,9 @@ class PhoneStaticTests(unittest.TestCase):
         self.assertLess(page.index('phone-ai-local.js'), page.index('"phone-ai.js"'), 'It must be there first')
         video = (site / 'video.html').read_text('utf-8')
         self.assertIn('phone-video.js', video)
+        for built in (page, video):
+            self.assertIn('"phone-link.js"', built, 'Both pages share the design and the video')
+        self.assertIn('id="continue"', video)
         for link in re.findall(r'(?:src|href)="([^"#]+)"', page + video):
             if link != './' and not link.startswith('data:'):
                 self.assertFalse(link.startswith('/'), link)

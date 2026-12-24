@@ -2,6 +2,7 @@
 // Upload, tap, wait, save. The computer that serves this page does the work, or the phone itself
 // when phone-video.js is on the page (the phone-only build).
 const local = window.PhoneVideo;
+const link = window.PhoneLink;   // shares the design and the video with the camera page
 const $ = id => document.getElementById(id);
 // The phone's camera page keeps the key from the QR code under the same name.
 const key = new URLSearchParams(location.hash.slice(1)).get('key') || localStorage.getItem('visualizeit_server_key') || '';
@@ -49,15 +50,10 @@ $('video').addEventListener('change', event => {
   const file = event.target.files[0];
   event.target.value = '';
   if (!file) return;
+  if (local) return openHere(file);
   problem('');
   show('send');
   bar('sent', 0);
-  if (local) {
-    $('sending').textContent = 'Opening';
-    $('cancelSend').hidden = true;
-    local.open(file, text => { $('sentNote').textContent = text; }).then(open, error => { show('pick'); problem(error.message); });
-    return;
-  }
   $('sentNote').textContent = 'Starting';
   const request = upload = new XMLHttpRequest();
   request.open('POST', '/api/video');
@@ -83,13 +79,28 @@ $('video').addEventListener('change', event => {
 });
 $('cancelSend').onclick = () => upload && upload.abort();
 
-function open(data) {
+/** Open a video on the phone itself, and put the design back where `place` says it was. */
+async function openHere(file, place) {
+  problem('');
+  show('send');
+  bar('sent', 0);
+  $('sending').textContent = 'Opening';
+  $('cancelSend').hidden = true;
+  // Kept for when the person leaves to make a design and comes back.
+  if (!place) link?.saveVideo(file);
+  try { open(await local.open(file, text => { $('sentNote').textContent = text; }), place); }
+  catch (error) { link?.dropVideo(); $('continue').hidden = true; show('pick'); problem(error.message); }
+}
+
+function open(data, place) {
   job = data;
   spot = early = picture = null;
   $('finding').hidden = true;
   $('moment').max = job.frames - 1;
-  $('moment').value = 0;
-  level($('moment'));
+  $('moment').value = place?.spot ? (place.spot.frame < 0 ? job.frames - 1 : place.spot.frame) : 0;
+  if (place) { $('scale').value = place.scale ?? 80; $('rotate').value = place.rotate ?? 0; early = place.spot || null; }
+  moved = place?.moved || [0, 0];
+  for (const id in read) level($(id));
   show('place');
   ready();
   frame();
@@ -112,6 +123,7 @@ async function getReady() {
 // ---------------------------------------------------------- moment and object
 
 let shown = 0, early = null;   // the moment on screen, and a tap made before there was one
+let moved = [0, 0];   // how far the design was dragged from the middle in the camera page, in percent
 async function frame() {
   const turn = ++loading, n = +$('moment').value;
   const image = new Image();
@@ -142,6 +154,7 @@ $('view').addEventListener('click', event => {
   const box = $('view').getBoundingClientRect();
   const at = {x: Math.min(.9999, Math.max(0, (event.clientX - box.left) / box.width)),
               y: Math.min(.9999, Math.max(0, (event.clientY - box.top) / box.height))};
+  moved = [0, 0];
   if (picture) return tap(at);
   early = at;
   $('finding').hidden = false;
@@ -166,6 +179,12 @@ async function tap(point) {
   $('finding').hidden = true;
   ready(); draw(); renew();
   if (local && spot) { job.solved = false; getReady(); }
+  remember();
+}
+
+/** Keep where the design is, so that it is still there after a visit to the camera page. */
+function remember() {
+  return link?.savePlace({spot: spot && {x: spot.x, y: spot.y, frame: spot.frame}, scale: +$('scale').value, rotate: +$('rotate').value, moved});
 }
 
 function ready() {
@@ -221,17 +240,18 @@ function level(slider) {
 for (const id in read) { $(id).addEventListener('input', () => level($(id))); level($(id)); }
 $('scale').addEventListener('input', renew);
 $('rotate').addEventListener('input', renew);
+for (const id of ['scale', 'rotate']) $(id).addEventListener('change', remember);
 
 // ------------------------------------------------------------------- design
 
 function choose(name) {
   design = name;
-  for (const b of document.querySelectorAll('#designs button')) b.setAttribute('aria-pressed', b.dataset.design === name);
+  for (const b of document.querySelectorAll('#designs [data-design]')) b.setAttribute('aria-pressed', b.dataset.design === name);
   $('ownLabel').classList.toggle('on', name === 'own');
   ready(); renew();
 }
 $('designs').addEventListener('click', event => {
-  const button = event.target.closest('button');
+  const button = event.target.closest('[data-design]');
   if (button) choose(button.dataset.design);
 });
 $('own').addEventListener('change', async event => {
@@ -245,6 +265,7 @@ $('own').addEventListener('change', async event => {
   own = image; ownBytes = png(image);
   $('ownPicture').src = image.src; $('ownPicture').hidden = false; $('ownGlyph').hidden = true;
   choose('own');
+  link?.saveDesign({name: file.name, blob: await (await fetch('data:image/png;base64,' + ownBytes)).blob()});
 });
 const png = art => {
   const s = Math.min(1, 1600 / Math.max(art.naturalWidth, art.naturalHeight)), c = document.createElement('canvas');
@@ -273,6 +294,7 @@ const sample = badge(800).toDataURL('image/png').split(',')[1];
 let ownBytes = '';
 function wish() {
   const body = {x: spot.x, y: spot.y, frame: spot.frame, scale: $('scale').value / 100, rotate: +$('rotate').value};
+  if (local) body.moved = moved;
   if (design === 'studio') body.design = 'studio';
   else body.design_b64 = design === 'own' ? ownBytes : sample;
   return body;
@@ -331,14 +353,20 @@ $('save').onclick = async () => {
   link.href = local ? url : url + '&download'; link.download = 'visualizeit.mp4'; link.click();
 };
 $('again').onclick = () => { show('place'); ready(); draw(); getReady(); };
-$('restart').onclick = () => { asked++; loading++; if (job) call(`/${job.id}/stop`, {}).catch(() => {}); job = spot = picture = preview = null; problem(''); $('result').removeAttribute('src'); show('pick'); };
+$('restart').onclick = () => { asked++; loading++; if (job) call(`/${job.id}/stop`, {}).catch(() => {}); job = spot = picture = preview = null; problem(''); $('result').removeAttribute('src'); link?.dropVideo(); if (local) $('continue').hidden = true; show('pick'); };
 
-call('').then(about => {
+call('').then(async about => {
   $('limits').textContent = `Up to ${about.max_seconds} seconds.`;
-  document.querySelector('[data-design=studio]').hidden = !about.studio_design;
-  if (local) {
-    $('wait').textContent = 'Keep this page open. Nothing leaves your phone.';
-    document.querySelector('[data-design=studio]').textContent = 'Camera';
-    if (about.studio_design) choose('studio');
-  }
+  const mine = document.querySelector('[data-design=studio]');
+  mine.hidden = !about.studio_design;
+  if (!local) return;
+  $('wait').textContent = 'Keep this page open. Nothing leaves your phone.';
+  mine.textContent = 'My design';
+  if (about.studio_design) { document.querySelector('[data-design=sample]').hidden = true; choose('studio'); }
+  $('create').onclick = async event => { event.preventDefault(); await remember(); location.assign('./#design'); };
+  const kept = await link.video();
+  if (!kept || job) return;
+  $('continue').onclick = () => openHere(kept.file, kept.place);
+  $('continue').hidden = false;
+  if (location.hash === '#continue') { history.replaceState(null, '', location.pathname); $('continue').onclick(); }
 }).catch(error => problem(error.message));

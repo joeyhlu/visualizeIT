@@ -8,6 +8,7 @@ behind it. Build it with `python -m tools.build_phone_site` and see
 |---|---|
 | Camera, tapping an object, tracking | Works |
 | Patterns, colours, text and imported pictures | Works |
+| Recording in the camera page and carrying on with that clip | Works, up to 90 seconds, no sound |
 | Design on a recorded video | Works, up to 90 seconds, sound kept |
 | AI drawing | Built, with the person's own OpenAI key. Not yet tried against OpenAI |
 | Opening again without a connection | Works after the first visit, except AI drawing |
@@ -19,6 +20,36 @@ To try it on a phone before it is hosted, run `python scripts/run_phone.py
 --phone-only`. The computer only hands out the files, over Wi-Fi. Reopening without a
 connection cannot be tried this way, because phones refuse to store pages from a
 self-made certificate; `--tunnel --phone-only` avoids that.
+
+## From camera to finished video
+
+`phone-link.js` joins the two pages. It is only in this build. The pages stay separate,
+so that a phone frees the camera page's memory before it works on a video.
+
+- **One design.** The newest design, whether a pattern, an AI drawing or a picture, is used
+  in both pages. A picture uploaded in the video page is there in the camera too.
+- **Record.** The camera page records what the camera sees, without the design. The
+  video page opens the clip and puts the same design on the same place, with the size,
+  turn and position it had. The design is then worked out again from the whole
+  clip, so it does not depend on how well live tracking did. A design that was put on
+  during the recording is looked for in the last frame.
+- **Create.** The video page can send the person to the camera page to make a design, and
+  "Back to my video" returns to the same video and place.
+- **Continue with your last video** opens the last clip again.
+
+The clip and the design are kept in the browser's own storage (IndexedDB
+`visualizeit-link`). The clip is removed when another is chosen, with "New video", or when the
+page looks for it after a day. Private browsing on iPhones cannot store files, so clips up to
+200 MB are kept as plain bytes there. Without any storage the pages still work, each on its own.
+
+The recording has the size of the live camera picture, usually 720p. A video from the
+phone's own camera app is sharper. The microphone is not used.
+
+The camera page is reached only through `PhoneCamera.link` (`design`, `adopt`, `placement`,
+`spot`, `status`), so live tracking can change without touching this.
+
+Checked from start to finish in Chromium with a clip as its camera, and in WebKit. In
+WebKit the design was not tapped on in the live camera before recording.
 
 ## Recorded video
 
@@ -130,8 +161,8 @@ On GitHub Pages every project of one owner shares an address.
 
 ## Left to do
 
-1. Try it on real iPhone and Android phones: camera permission, speed, heat and
-   HDR colours.
+1. Try it on real iPhone and Android phones: camera permission, recording, speed, heat
+   and HDR colours.
 2. One real AI drawing with a real key.
 3. Hosting, after the owner's go-ahead.
 4. A smaller OpenCV build with only the functions `phone-tracker.js` uses.

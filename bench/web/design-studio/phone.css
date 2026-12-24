@@ -347,3 +347,8 @@ body[data-surface="chooser"] .camera-topbar,body[data-surface="generate"] .camer
 .phone-only #back-to-studio,.phone-only #open-pipeline{display:none}
 /* Hosted as plain files by tools/build_phone_site.py: hide what needs a computer. */
 .hosted .server-only{display:none}
+/* The phone-only build joins the camera and the video page (phone-link.js). */
+.record-core{width:16px;height:16px;border-radius:8px;background:#ff453a;transition:border-radius .2s,transform .2s}
+#record.on .record-core{border-radius:4px;transform:scale(.85)}
+#record.on .dock-label{font-variant-numeric:tabular-nums}
+#result-video{width:calc(100% + 8px);margin:4px -4px -4px}
