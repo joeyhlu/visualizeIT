@@ -39,6 +39,13 @@ function slides(cv,PhoneGrip){
   assert(off(out,N)<1,`no correction that the object itself does not bear out: ${off(out,N).toFixed(1)} px`);g.close();
 }
 
+/** The room is suddenly wrong by more than the marks can bridge: the spot is looked for around there. */
+function found(cv,PhoneGrip){
+  const {seen,grip}=scene(cv,PhoneGrip),g=grip(),M=[1.02,.05,-6,-.04,.98,9,0,0,1];let out;
+  for(let i=0;i<8;i++){const image=seen(M);out=g.hold(image,plane(i<3?M:shifted(M,34,-20)),1,null);image.mat.delete();}
+  assert(off(out,M)<1,`a lost spot is found again: ${off(out,M).toFixed(1)} px`);g.close();
+}
+
 function stays(){
   const outline={box:[100,120,260,400],quad:null,point:[...SPOT],left:[100,240],right:[260,240],axis:[0,1],round:false},seen=(p,a,b)=>p.surface.project(p.at(a,b),p.surface.start);
   const drum=S.cylinderFrom({width:W,height:H,left:[100,240],right:[260,240],axis:[0,1],tilt:.2}),first=new O.Placement(S.fromSpec({...drum.spec,band:[-1.2*drum.radius,.6*drum.radius]}),outline);
@@ -59,6 +66,6 @@ function uneven(cv){
 async function main(){
   if(!fs.existsSync(file)){console.log('NOT tested: run python -m tools.phone_runtime --prepare');process.exitCode=1;return;}
   const cv=require(file);if(!cv.Mat)await new Promise(done=>{cv.onRuntimeInitialized=done;});
-  bent();stays();slides(cv,require(path.join(web,'phone-grip.js')));uneven(cv);console.log('Grip: slides, quick turns, bent sides and a design that stays put passed.');
+  bent();stays();const grip=require(path.join(web,'phone-grip.js'));slides(cv,grip);found(cv,grip);uneven(cv);console.log('Grip: slides, quick turns, a lost spot, bent sides and a design that stays put passed.');
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});
