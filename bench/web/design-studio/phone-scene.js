@@ -25,7 +25,7 @@
   class Scene {
     constructor(cv,{width,height}){
       Object.assign(this,{cv,width,height,cx:width/2,cy:height/2,long:Math.max(width,height),f:Surface.FOCAL*Math.max(width,height),
-        belief:1,frames:[],keys:[],tracks:[],live:[],last:null,cameras:null});   // belief: how firmly to expect a usual lens
+        belief:1,slip:REACH,frames:[],keys:[],tracks:[],live:[],last:null,cameras:null});   // belief: how firmly to expect a usual lens
       this.window=new cv.Size(17,17);this.none=new cv.Mat();
       this.criteria=new cv.TermCriteria(cv.TermCriteria_EPS+cv.TermCriteria_COUNT,20,.02);
       this.orb=new cv.ORB(900,1.25,6,15,0,2,cv.ORB_HARRIS_SCORE,31,10);this.matcher=new cv.BFMatcher(cv.NORM_HAMMING,false);
@@ -99,7 +99,7 @@
       for(let next;(next=this.next());)next.camera=next.found;
       this.cameras=this.frames.map((_,n)=>this.place(n));
       bridgeGaps(this.cameras);
-      const off=[];for(const t of this.tracks)if(t.X)for(const [k,p] of t.seen)if(this.keys[k].camera){const e=this.error(this.keys[k].camera,t.X,p);if(e<REACH)off.push(e);}
+      const off=[];for(const t of this.tracks)if(t.X)for(const [k,p] of t.seen)if(this.keys[k].camera){const e=this.error(this.keys[k].camera,t.X,p);if(e<this.slip)off.push(e);}
       return {placed:this.cameras.filter(Boolean).length,frames:this.frames.length,keys:this.keys.length,points:this.tracks.filter(t=>t.X).length,error:median(off),f:this.f/this.long};
     }
     /** Add key frames one at a time to the ones that are placed. */
@@ -233,13 +233,13 @@
         // One bad sighting should not cost the whole point.
         for(let tries=0;tries<3&&rays.length>1;tries++){
           const X=meet(rays);if(!X)break;const off=rays.map(([c,,p])=>this.error(c,X,p)),most=Math.max(...off);
-          if(most<REACH+slack*4){t.X=X;if(this.angle(t)<(slack?.008:.025))t.X=null;break;}
+          if(most<this.slip+slack*4){t.X=X;if(this.angle(t)<(slack?.008:.025))t.X=null;break;}
           if(rays.length<4)break;rays.splice(off.indexOf(most),1);
         }
       }
     }
-    prune(){for(const t of this.tracks)if(t.X){for(const [k,p] of t.seen){const c=this.keys[k].camera;if(c&&this.error(c,t.X,p)>2*REACH)t.seen.delete(k);}
-      const good=[...t.seen].filter(([k,p])=>this.keys[k].camera&&this.error(this.keys[k].camera,t.X,p)<REACH).length;if(good<2)t.X=null;}}
+    prune(){for(const t of this.tracks)if(t.X){for(const [k,p] of t.seen){const c=this.keys[k].camera;if(c&&this.error(c,t.X,p)>2*this.slip)t.seen.delete(k);}
+      const good=[...t.seen].filter(([k,p])=>this.keys[k].camera&&this.error(this.keys[k].camera,t.X,p)<this.slip).length;if(good<2)t.X=null;}}
     /** The key frame that already sees most placed points. */
     next(){
       const order=this.keys.map((key,k)=>({key,k,...(key.camera?{X:[]}:this.seen(k))})).filter(o=>!o.key.camera&&o.X.length>=LEAST).sort((a,b)=>b.X.length-a.X.length);
@@ -252,11 +252,11 @@
     /** Camera from points and where they are seen, or null when too few agree. */
     pose({X,p},start,least=LEAST){
       if(X.length<least)return null;
-      const good=c=>{let n=0;for(let i=0;i<X.length;i++)if(this.error(c,X[i],p[i])<REACH)n++;return n;};
-      let c=start&&this.polish(X,p,start,[30,12,6,4,3]),n=c?good(c):0;
+      const wide=this.slip/REACH,good=c=>{let n=0;for(let i=0;i<X.length;i++)if(this.error(c,X[i],p[i])<this.slip)n++;return n;};
+      let c=start&&this.polish(X,p,start,[30,12,6,4,3].map(v=>v*wide)),n=c?good(c):0;
       if(n<.6*X.length){
         const cv=this.cv,A=cv.matFromArray(X.length,1,cv.CV_32FC3,X.flat()),B=cv.matFromArray(X.length,1,cv.CV_32FC2,p.flatMap(q=>[q[0],q[1]])),K=cv.matFromArray(3,3,cv.CV_64F,[this.f,0,this.cx,0,this.f,this.cy,0,0,1]),D=new cv.Mat(),r=new cv.Mat(),t=new cv.Mat(),l=new cv.Mat();
-        try{if(cv.solvePnPRansac(A,B,K,D,r,t,false,300,5,.99,l,cv.SOLVEPNP_EPNP)){const d=this.polish(X,p,[...rotation(Array.from(r.data64F)),...t.data64F],[12,6,4,3]),m=d?good(d):0;if(m>n){c=d;n=m;}}}catch(error){/* degenerate points */}
+        try{if(cv.solvePnPRansac(A,B,K,D,r,t,false,300,5,.99,l,cv.SOLVEPNP_EPNP)){const d=this.polish(X,p,[...rotation(Array.from(r.data64F)),...t.data64F],[12,6,4,3].map(v=>v*wide)),m=d?good(d):0;if(m>n){c=d;n=m;}}}catch(error){/* degenerate points */}
         for(const o of [A,B,K,D,r,t,l])o.delete();
       }
       return n>=Math.max(least,.3*X.length)?c:null;
@@ -279,14 +279,14 @@
     adjust(rounds,focal=true){
       const cams=[];this.keys.forEach((k,i)=>{if(k.camera)cams.push(i);});if(cams.length<2)return;
       // Runs beside the camera on phones, so everything sits in flat arrays that are used again each round.
-      const slot=new Map(cams.map((k,i)=>[k,i])),C=cams.length,m=C*6+1,F=m-1,points=this.tracks.filter(t=>t.X),N=points.length,at=new Int32Array(N+1),who=[],px=[],py=[],{cx,cy}=this;
+      const slot=new Map(cams.map((k,i)=>[k,i])),C=cams.length,m=C*6+1,F=m-1,points=this.tracks.filter(t=>t.X),N=points.length,soft=4*(this.slip/REACH)**2,at=new Int32Array(N+1),who=[],px=[],py=[],{cx,cy}=this;
       points.forEach((t,i)=>{for(const [k,p] of t.seen){const c=slot.get(k);if(c!==undefined){who.push(c);px.push(p[0]);py.push(p[1]);}}at[i+1]=who.length;});
       const O=who.length,L=new Float64Array(O*18),l=new Float64Array(O*3),V=new Float64Array(N*9),h=new Float64Array(N*3),Q=new Float64Array(N*9),fine=new Uint8Array(N),ok=new Uint8Array(O),S=new Float64Array(m*m),g=new Float64Array(m),M=new Float64Array(m*m),b=new Float64Array(m),u=new Float64Array(6),v=new Float64Array(6),A=new Float64Array(3),B=new Float64Array(3),y=new Float64Array(18),lf=new Float64Array(3);
       let cs=Float64Array.from(cams.flatMap(k=>this.keys[k].camera)),Xs=Float64Array.from(points.flatMap(t=>t.X)),nX=new Float64Array(N*3),f=this.f,lambda=1e-4;
       const total=(cs,Xs,f)=>{
         let s=0;for(let i=0;i<N;i++){const X=Xs[i*3],Y=Xs[i*3+1],Z=Xs[i*3+2];for(let j=at[i];j<at[i+1];j++){
-          const c=who[j]*12,z=cs[c+6]*X+cs[c+7]*Y+cs[c+8]*Z+cs[c+11];if(z<1e-3){s+=4;continue;}
-          const a=f*(cs[c]*X+cs[c+1]*Y+cs[c+2]*Z+cs[c+9])/z+cx-px[j],b=f*(cs[c+3]*X+cs[c+4]*Y+cs[c+5]*Z+cs[c+10])/z+cy-py[j],e=a*a+b*b;s+=e/(1+e/4);}}
+          const c=who[j]*12,z=cs[c+6]*X+cs[c+7]*Y+cs[c+8]*Z+cs[c+11];if(z<1e-3){s+=soft;continue;}
+          const a=f*(cs[c]*X+cs[c+1]*Y+cs[c+2]*Z+cs[c+9])/z+cx-px[j],b=f*(cs[c+3]*X+cs[c+4]*Y+cs[c+5]*Z+cs[c+10])/z+cy-py[j],e=a*a+b*b;s+=e/(1+e/soft);}}
         return s+PRIOR(f,this.long,N*this.belief);
       };
       let now=total(cs,Xs,f);
@@ -294,7 +294,7 @@
         S.fill(0);g.fill(0);L.fill(0);l.fill(0);V.fill(0);h.fill(0);ok.fill(0);
         for(let i=0;i<N;i++){const X=Xs[i*3],Y=Xs[i*3+1],Z=Xs[i*3+2],i3=i*3,i9=i*9;for(let j=at[i];j<at[i+1];j++){
           const c=who[j]*12,z=cs[c+6]*X+cs[c+7]*Y+cs[c+8]*Z+cs[c+11];if(z<1e-3)continue;ok[j]=1;
-          const x=cs[c]*X+cs[c+1]*Y+cs[c+2]*Z+cs[c+9],w1=cs[c+3]*X+cs[c+4]*Y+cs[c+5]*Z+cs[c+10],iz=1/z,uf=x*iz,vf=w1*iz,ex=px[j]-f*uf-cx,ey=py[j]-f*vf-cy,q=1+(ex*ex+ey*ey)/4,w=1/(q*q),o=who[j]*6;
+          const x=cs[c]*X+cs[c+1]*Y+cs[c+2]*Z+cs[c+9],w1=cs[c+3]*X+cs[c+4]*Y+cs[c+5]*Z+cs[c+10],iz=1/z,uf=x*iz,vf=w1*iz,ex=px[j]-f*uf-cx,ey=py[j]-f*vf-cy,q=1+(ex*ex+ey*ey)/soft,w=1/(q*q),o=who[j]*6;
           u[0]=-f*uf*vf;u[1]=f*(1+uf*uf);u[2]=-f*vf;u[3]=f*iz;u[4]=0;u[5]=-f*uf*iz;v[0]=-f*(1+vf*vf);v[1]=f*uf*vf;v[2]=f*uf;v[3]=0;v[4]=f*iz;v[5]=-f*vf*iz;
           for(let k=0;k<3;k++){A[k]=f*iz*(cs[c+k]-uf*cs[c+6+k]);B[k]=f*iz*(cs[c+3+k]-vf*cs[c+6+k]);}
           for(let r=0;r<6;r++){const a=w*u[r],b=w*v[r],row=(o+r)*m+o;for(let k=r;k<6;k++)S[row+k]+=a*u[k]+b*v[k];S[(o+r)*m+F]+=a*uf+b*vf;g[o+r]+=a*ex+b*ey;for(let k=0;k<3;k++)L[j*18+r*3+k]=a*A[k]+b*B[k];}
