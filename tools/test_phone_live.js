@@ -59,12 +59,41 @@ function play(cv,{Live,Mapper},{f,frames,at,light=()=>v=>v}){
 }
 const share=(e,most)=>e.filter(v=>v!==null&&v<most).length/e.length;
 
+/** The outline of a cup seen from above: rim `rx` by `ry`, foot of half width `base`, with or without a handle. */
+function cup({rx=60,ry=24,base=48,tall=120,handle=true}={}){
+  const m=new Uint8Array(W*H),x0=180,y0=160;
+  for(let y=0;y<H;y++)for(let x=0;x<W;x++){
+    const u=x-x0,v=y-y0,k=v/tall,r=rx+(base-rx)*Math.max(0,Math.min(1,k)),q=ry*base/rx,h=Math.hypot((u-rx-6)/26,(v-tall*.45)/36);
+    if((u/rx)**2+(v/ry)**2<1||v>=0&&v<=tall&&Math.abs(u)<r||v>tall&&(u/base)**2+((v-tall)/q)**2<1||handle&&u>0&&h<1&&h>.6)m[y*W+x]=1;
+  }
+  return m;
+}
+function shapes({rimOf,turnedLike}){
+  for(const handle of [false,true]){
+    const rim=rimOf(cup({handle}),W,[0,1],W);assert(rim?.sure,'a cup is known by its rim, with a handle and without');
+    assert(Math.abs(rim.axis[0])<.06,'the handle does not tip the cup');assert(Math.abs(rim.at[1]-184)<10&&Math.abs(rim.at[0]-180)<8,'the near side of the rim is found');
+    assert(Math.abs(rim.deep-.4)<.1,'how far it leans is read from the rim');assert(rim.foot[1]>270,'the design may use the side down to the foot');
+  }
+  assert(!rimOf(cup({base:26,tall:50,handle:false}),W,[0,1],W)?.sure,'a bowl is not a cup');
+  const box=new Uint8Array(W*H);for(let y=140;y<300;y++)box.fill(1,y*W+120,y*W+240);assert(!rimOf(box,W,[0,1],W)?.sure,'a box is not a cup');
+
+  // An outline says where a cup is, the room how far it has turned.
+  const spin=a=>[Math.cos(a),0,Math.sin(a),0,1,0,-Math.sin(a),0,Math.cos(a),0,0,5],seen=turnedLike(spin(0),spin(.7));seen.forEach((v,i)=>assert(Math.abs(v-spin(.7)[i])<1e-9));
+
+  // A chair: its whole outline is nearly a rectangle, but the design was put near the top and stays there.
+  const size={width:W,height:H,focal:380},n=unit([.5,.2,.84]),spot=[180,170],lay=stay=>S.layOn(n,size,{point:spot,box:[120,140,240,300],stay},box,W);
+  assert(Math.hypot(lay(false).at[0]-spot[0],lay(false).at[1]-spot[1])>30);assert(Math.hypot(lay(true).at[0]-spot[0],lay(true).at[1]-spot[1])<16&&lay(true).size>0,'a design on show does not wander to the middle');
+  console.log('Cups, bowls and places on the object passed.');
+}
+
 if(process.env.SEED)seed=Number(process.env.SEED);
 async function main(){
   if(!fs.existsSync(file)){console.log('NOT tested: run python -m tools.phone_runtime --prepare');process.exitCode=1;return;}
   const cv=require(file);if(!cv.Mat)await new Promise(done=>{cv.onRuntimeInitialized=done;});
   const L=require(path.join(web,'phone-live.js')),walk=(i,f)=>[-.45+.0085*i,f];
   const say=(name,e)=>console.log(name,`within 12 px ${(100*share(e,12)).toFixed(0)}%, hidden ${e.filter(v=>v===null).length} of ${e.length}, at the end ${e.at(-1)?.toFixed(1)} px`);
+
+  shapes(L);
 
   const usual=play(cv,L,{f:.8*H,frames:110,at:walk});say('A usual lens:',usual);
   assert(share(usual,12)>.85,'a plain board keeps its design while the camera walks round it');assert(usual.at(-1)<8);

@@ -956,5 +956,5 @@
     let c=0,s=0,n=0;pairs.forEach((q,i)=>{const x=q.a[0]-ax,y=q.a[1]-ay,u=q.b[0]-bx,v=q.b[1]-by;c+=w[i]*(x*u+y*v);s+=w[i]*(x*v-y*u);n+=w[i]*(x*x+y*y);});if(!(n>1e-6))return null;c/=n;s/=n;
     return [c,-s,bx-c*ax+s*ay,s,c,by-s*ax-c*ay];
   }
-  return {Follower,Mapper,Live,place,roundness,rimOf,turnedLike,rolled};
+  return {Follower,Mapper,Live,place,roundness,rimOf,turnedLike};
 });

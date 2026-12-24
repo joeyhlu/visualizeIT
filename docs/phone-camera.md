@@ -98,6 +98,17 @@ How the design is made to look right:
 - **Short losses.** For up to two seconds the design moves on with the picture
   around it (`coast`), then the object is looked for by its outline. The same bridges
   a doubtful picture or two while the shape is still being measured.
+- **Cups.** `rimOf` finds the rim: the outline ends in half an ellipse. That tells a
+  cup from a bowl or a box even with a handle, gives its lean, and keeps the design
+  between the near side of the rim and the foot.
+- **Plain things on a shiny table.** Highlights and a shadow stay with the light, not
+  with the cup, and can outvote the room. The mapper then takes the camera from the flat
+  table alone (`table`). While few corners back the map (`sees`), the newest
+  outline may correct the place of a round thing (`strayed`), the room its turn.
+- **No hop when the print is lost.** The places where the print had the design
+  (`trace`) set how far away the object is and how far it leans, until its shape
+  has been measured. A design that is on show stays on its spot when the
+  angle of a flat side becomes known (`stay` in `layOn`).
 
 Things to keep when changing this:
 
@@ -108,8 +119,9 @@ Things to keep when changing this:
 - After a loss, a few chance matches must not place the camera (`enough`,
   `near`), or the design comes back in the wrong place.
 
-The room must have something to follow. A plain object on a plain, glossy table
-filling the picture is still lost, and the object must stand still unless it has
+The room must have something to follow. Still weak: cups filmed from almost
+straight above, strongly curved seats, and clear glasses on a plain cloth, where the
+design may not turn with the glass. Also the object must stand still unless it has
 print of its own.
 
 ## Start on a phone
