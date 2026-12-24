@@ -24,7 +24,7 @@ self.onmessage=({data})=>{
   if(tracker)handle(data);else waiting.push(data);
 };
 try{
-  importScripts('phone-runtime/opencv.js','phone-surface.js','phone-tracker.js','phone-scene.js','phone-live.js');
+  importScripts('phone-runtime/opencv.js','phone-surface.js','phone-tracker.js','phone-scene.js','phone-grip.js','phone-live.js');
   const ready=()=>{
     // Without a second worker the print alone is followed.
     tracker=port?live=new PhoneLive.Live(self.cv,m=>port.postMessage(m)):new PhoneTracker.Tracker(self.cv);

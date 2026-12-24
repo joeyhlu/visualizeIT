@@ -4,7 +4,8 @@
  * Surface coordinates: a plane uses pixels of the tapped frame; a cylinder uses
  * (angle around the axis, height along it), with the tapped side at angle 0.
  * A state places the surface in one frame: a 3x3 homography from the tapped
- * frame for a plane, or [rotation 9, translation 3] for a cylinder. */
+ * frame for a plane, or [rotation 9, translation 3] for a cylinder, which may end in a last correction in the
+ * picture: x' = s12 x + s13 y + s14, y' = s15 x + s16 y + s17. */
 (function(root,factory){const api=factory();if(typeof module==='object'&&module.exports)module.exports=api;else root.PhoneSurface=api;})(typeof globalThis!=='undefined'?globalThis:this,function(){
   'use strict';
   const FOCAL=.8;                       // focal length as a share of the long side: a typical phone main camera
@@ -59,7 +60,8 @@
       const x=s[0]*X[0]+s[1]*X[1]+s[2]*X[2]+s[9],y=s[3]*X[0]+s[4]*X[1]+s[5]*X[2]+s[10],z=s[6]*X[0]+s[7]*X[1]+s[8]*X[2]+s[11];
       if(z<1e-3)return null;
       const nx=s[0]*n[0]+s[1]*n[1]+s[2]*n[2],ny=s[3]*n[0]+s[4]*n[1]+s[5]*n[2],nz=s[6]*n[0]+s[7]*n[1]+s[8]*n[2];
-      return [this.f*x/z+this.cx,this.f*y/z+this.cy,-(nx*x+ny*y+nz*z)/Math.hypot(x,y,z)/Math.hypot(1,this.taper)];
+      const u=this.f*x/z+this.cx,v=this.f*y/z+this.cy,fixed=s.length>12;
+      return [fixed?s[12]*u+s[13]*v+s[14]:u,fixed?s[15]*u+s[16]*v+s[17]:v,-(nx*x+ny*y+nz*z)/Math.hypot(x,y,z)/Math.hypot(1,this.taper)];
     }
     /** Radians between the directions two frames see the object from. */
     turned(a,b){
@@ -70,11 +72,42 @@
       // The camera centre and a ray in object space, met with x² + z² = (r + taper·y)².
       const back=(a,b,c)=>[s[0]*a+s[3]*b+s[6]*c,s[1]*a+s[4]*b+s[7]*c,s[2]*a+s[5]*b+s[8]*c];
       const o=scale(back(s[9],s[10],s[11]),-1),g=this.taper,e=this.radius+g*o[1],k=o[0]*o[0]+o[2]*o[2]-e*e;
+      const D=s.length>12?s[12]*s[16]-s[13]*s[15]:0;
       return (x,y)=>{
+        if(D){const a=x-s[14],b=y-s[17];x=(s[16]*a-s[13]*b)/D;y=(s[12]*b-s[15]*a)/D;}
         const d=back((x-this.cx)/this.f,(y-this.cy)/this.f,1),a=d[0]*d[0]+d[2]*d[2]-g*g*d[1]*d[1],b=o[0]*d[0]+o[2]*d[2]-g*e*d[1],q=b*b-a*k;
         if(q<0||a<1e-9)return null;
         const t=(-b-Math.sqrt(q))/a;if(t<=0)return null;
         return [Math.atan2(o[0]+t*d[0],-(o[2]+t*d[2])),o[1]+t*d[1]];
+      };
+    }
+    lift(x,y,s){return this.lifter(s)(x,y);}
+  }
+
+  /** Any gently bent side. Like a plane it uses pixels of the tapped frame, and `bend` says how far away it is there: one over
+   *  the distance, against the middle `at`, is 1 + b0 u + b1 v + b2 u² + b3 uv + b4 v², with u, v in steps of `reach` pixels.
+   *  Farther out than it was measured it goes on straight. A state is the camera against the tapped one:
+   *  [rotation 9, translation 3 in distances of the middle], and may end in a correction like a cylinder's. */
+  class Sheet {
+    constructor(spec){this.spec=spec;this.kind='sheet';this.f=spec.focal;this.cx=spec.width/2;this.cy=spec.height/2;this.start=[1,0,0,0,1,0,0,0,1,0,0,0];}
+    near(x,y){
+      const {at,reach,bend:b}=this.spec;let u=(x-at[0])/reach,v=(y-at[1])/reach,k=1;const l=Math.hypot(u,v);if(l>1.3)k=1.3/l;const p=u*k,q=v*k,o=1/k;
+      const line=b[0]*p+b[1]*q,curve=b[2]*p*p+b[3]*p*q+b[4]*q*q;return Math.max(.2,1+line*o+curve*(2*o-1));
+    }
+    project([x,y],s){
+      const w=this.near(x,y),a=(x-this.cx)/this.f,b=(y-this.cy)/this.f,X=s[0]*a+s[1]*b+s[2]+s[9]*w,Y=s[3]*a+s[4]*b+s[5]+s[10]*w,Z=s[6]*a+s[7]*b+s[8]+s[11]*w;if(!(Z>1e-3))return null;
+      const u=this.f*X/Z+this.cx,v=this.f*Y/Z+this.cy;return s.length>12?[s[12]*u+s[13]*v+s[14],s[15]*u+s[16]*v+s[17],1]:[u,v,1];
+    }
+    /** The flat side that touches it at a spot, as a homography. */
+    flat(s,[x,y]=this.spec.at){
+      const {f,cx,cy}=this,w=this.near(x,y),g=[(this.near(x+1,y)-this.near(x-1,y))/2*f,(this.near(x,y+1)-this.near(x,y-1))/2*f],n=[g[0],g[1],w-g[0]*(x-cx)/f-g[1]*(y-cy)/f],M=[0,1,2,3,4,5,6,7,8].map(i=>s[i]+s[9+(i/3|0)]*n[i%3]);
+      const H=multiply(multiply([f,0,cx,0,f,cy,0,0,1],M),[1/f,0,-cx/f,0,1/f,-cy/f,0,0,1]);return s.length>12?multiply([...s.slice(12,18),0,0,1],H):H;
+    }
+    lifter(s){
+      const back=invert(this.flat(s));if(!back)return ()=>null;
+      return (x,y)=>{
+        const to=apply(back,x,y);let q=to;if(!q)return null;for(let i=0;i<6;i++){const p=this.project(q,s),r=p&&apply(back,p[0],p[1]);if(!r)return null;const dx=to[0]-r[0],dy=to[1]-r[1];q=[q[0]+dx,q[1]+dy];if(Math.abs(dx)+Math.abs(dy)<.02)return q;}
+        const p=this.project(q,s);return p&&Math.hypot(p[0]-x,p[1]-y)<1?q:null;
       };
     }
     lift(x,y,s){return this.lifter(s)(x,y);}
@@ -125,15 +158,17 @@
         return {right:R,down:B,at,size:.82*Math.min(best.w,best.h)/q[2]};
       }
     }
-    // Any other shape: the largest square that lies inside the outline, near the tap.
+    // Any other shape: a square inside the outline where the tap was. It moves only as far as it takes to have room, because
+    // what lies farther off, such as the seat of a chair, is often another side.
     const on=(u,v)=>{const q=add(p,add(scale(right,u),scale(down,v)));if(q[2]<1e-4)return 0;const x=Math.round((f*q[0]/q[2]+width/2)/k),y=Math.round((f*q[1]/q[2]+height/2)/k);return x<0||y<0||x>=wide||y>=tall?0:mask[y*wide+x]>0?1:0;};
     let most=0;for(const [u,v] of edge)most=Math.max(most,Math.abs(u),Math.abs(v));if(!most)return {right,down,at:[px,py]};
-    let best=null;const reach=outline.stay?1:6;
+    const spots=[];const reach=outline.stay?1:6;
     for(let i=-reach;i<=reach;i++)for(let j=-reach;j<=reach;j++){
       const u=i*.05*most,v=j*.05*most;if(!on(u,v))continue;let low=0,high=2*most;
       for(let step=0;step<7;step++){const size=(low+high)/2;let n=0;for(let a=-4;a<=4;a++)for(let b=-4;b<=4;b++)n+=on(u+a*size/8,v+b*size/8);if(n>=79)low=size;else high=size;}
-      const score=low*(1-.5*Math.hypot(u,v)/most);if(!best||score>best.score)best={score,size:low,u,v};
+      spots.push({size:low,u,v});
     }
+    const roomy=.6*Math.max(0,...spots.map(q=>q.size));let best=null;for(const q of spots){q.score=Math.min(q.size,roomy)*1.5+.1*q.size-Math.hypot(q.u,q.v);if(!best||q.score>best.score)best=q;}
     if(!best||!(best.size>0))return {right,down,at:[px,py]};
     const q=add(p,add(scale(right,best.u),scale(down,best.v)));return {right,down,at:[f*q[0]/q[2]+width/2,f*q[1]/q[2]+height/2],size:.94*best.size/q[2]};
   }
@@ -147,7 +182,7 @@
     return [...half(p),...half(p.reverse())];
   }
   const span=p=>Math.abs(p.reduce((s,a,i)=>{const b=p[(i+1)%p.length];return s+a[0]*b[1]-b[0]*a[1];},0))/2;
-  const fromSpec=spec=>spec.kind==='cylinder'?new Cylinder(spec):new Plane(spec);
+  const fromSpec=spec=>spec.kind==='cylinder'?new Cylinder(spec):spec.kind==='sheet'?new Sheet(spec):new Plane(spec);
 
   /** Least-squares cylinder pose from surface points and pixels, ignoring outliers.
    *  `steps` lists the pixel error at which a point stops counting, in turn. */

@@ -90,7 +90,7 @@ void main(){
   }
   /** Homography that carries the tapped outline to the current frame. */
   function carry(placement,state){
-    const s=placement.surface;if(s.kind==='plane')return state;
+    const s=placement.surface;if(s.kind==='plane')return state;if(s.kind==='sheet')return s.flat(state);
     const r=s.radius,a=edges(s,s.start,-r,r),b=edges(s,state,-r,r);return a&&b&&Surface.quadMap(a,b);
   }
 
@@ -106,7 +106,7 @@ void main(){
     const s=placement.surface,turn=rotation*Math.PI/180,c=Math.cos(turn),n=Math.sin(turn);
     return grid((u,v)=>{
       const a=(u-art.x)/art.size*scale/100,b=(v-art.y)/art.size*scale/100,uv=placement.at(a*c-b*n+x/100,a*n+b*c+y/100),at=uv&&s.project(uv,state),seen=uv&&s.project(uv,s.start);
-      return at&&seen&&[at[0]/width*2-1,1-at[1]/height*2,u,v,seen[0]/width,seen[1]/height,s.kind==='plane'?1:Math.min(1,(at[2]-.14)*7)];
+      return at&&seen&&[at[0]/width*2-1,1-at[1]/height*2,u,v,seen[0]/width,seen[1]/height,s.kind!=='cylinder'?1:Math.min(1,(at[2]-.14)*7)];
     });
   }
   /** Triangles for a picture the size of the tapped frame, such as its outline. */

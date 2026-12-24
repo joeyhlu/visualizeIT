@@ -9,9 +9,9 @@
  * its place almost at once. phone-tracker.js leads until the map is ready, and whenever the object itself is moved.
  * Positions are measured in every frame and never averaged over time. */
 (function(root,factory){
-  const node=typeof module==='object'&&module.exports,api=node?factory(require('./phone-surface.js'),require('./phone-scene.js'),require('./phone-tracker.js')):factory(root.PhoneSurface,root.PhoneScene,root.PhoneTracker);
+  const node=typeof module==='object'&&module.exports,api=node?factory(require('./phone-surface.js'),require('./phone-scene.js'),require('./phone-tracker.js'),require('./phone-grip.js')):factory(root.PhoneSurface,root.PhoneScene,root.PhoneTracker,root.PhoneGrip);
   if(node)module.exports=api;else root.PhoneLive=api;
-})(typeof globalThis!=='undefined'?globalThis:this,function(Surface,PhoneScene,PhoneTracker){
+})(typeof globalThis!=='undefined'?globalThis:this,function(Surface,PhoneScene,PhoneTracker,PhoneGrip){
   'use strict';
   const {Scene,see,eye,spot,beam,roundShape,roundStates,flatShape,flatStates}=PhoneScene,{dot,unit}=Surface;
   const LEAST=14;                             // corners needed to place the camera
@@ -26,13 +26,14 @@
   const ASTRAY=.15;                           // how far, as a share of its size, a guess may be from where the object was last outlined
   const CHECK=15;                             // frames between outlines that check where a round thing is once the room carries it
   const ROUND=.6;                             // how sure the outline must be before a thing is taken for round at once
+  const BENT=.012;                            // how strongly a side that looks flat may turn out bent across the design, as a share of its distance
   const median=a=>{const s=Array.from(a).sort((x,y)=>x-y);return s.length?s[s.length>>1]:0;};
   const gap=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1],a[2]-b[2]);
 
   /** The picture less its local brightness. Phones change the exposure all the time, and on plain things that
    *  moves the brightness more than the texture itself, so corners are followed in this. */
-  function even(cv,gray,width,height){
-    const image=new cv.Mat(height,width,cv.CV_8UC1),soft=new cv.Mat();image.data.set(gray);cv.blur(image,soft,new cv.Size(31,31));cv.addWeighted(image,1.5,soft,-1.5,128,image);soft.delete();return image;
+  function even(cv,gray,width,height,k=1){const box=2*Math.round(15.5*k-.5)+1;
+    const image=new cv.Mat(height,width,cv.CV_8UC1),soft=new cv.Mat();image.data.set(gray);cv.blur(image,soft,new cv.Size(box,box));cv.addWeighted(image,1.5,soft,-1.5,128,image);soft.delete();return image;
   }
 
   /** Runs on every frame. */
@@ -618,6 +619,11 @@
   }
   /** The surface and its state in one frame, in the terms of phone-surface.js. */
   function place(size,shape,c0,camera){
+    if(shape.kind==='sheet'){
+      const {at,bend,reach,far,normal,middle}=shape.data,R=Surface.multiply(camera,[c0[0],c0[3],c0[6],c0[1],c0[4],c0[7],c0[2],c0[5],c0[8]]),t=[0,1,2].map(i=>(camera[9+i]-(R[i*3]*c0[9]+R[i*3+1]*c0[10]+R[i*3+2]*c0[11]))/far);
+      const surface={kind:'sheet',width:size.width,height:size.height,focal:size.f,at,bend,reach},g=Surface.fromSpec(surface),state=[...R,...t],e=eye(camera),way=unit(e.map((v,i)=>v-middle[i]));
+      return {surface,state:dot(way,normal)>.1&&g.project(at,state)?state:null,start:g.start};
+    }
     const made=shape.kind==='round'?roundStates(size,[c0,camera],0,shape.data,shape.axis):flatStates(size,[c0,camera],0,shape.data,shape.corners);
     return made&&made.states[0]&&{surface:made.surface,state:made.states[1],start:made.states[0]};
   }
@@ -628,8 +634,8 @@
     constructor(cv,send){this.cv=cv;this.send=send;this.print=new PhoneTracker.Tracker(cv);this.follower=null;this.corrected=0;this.based=null;this.reset();}
     reset(){this.follower?.close();this.follower=null;this.print.reset();this.map=null;this.clear();this.send({type:'reset'});}
     /** Forget the object, not the room. */
-    clear(){Object.assign(this,{outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,apart:0,moved:false,gain:1,lean:[0,0],before:null,fit:null,body:null,drum:null,kept:null,where:null,doubt:0,steps:null,mean:null,left:false,tremble:0,trembles:false});}
-    close(){this.follower?.close();this.follower=null;this.print.close();}
+    clear(){this.grip?.close();this.tapped?.mat.delete();for(const q of this.film||[])q.image.mat.delete();Object.assign(this,{grip:null,tapped:null,film:null,stage:null,better:null,bends:false,outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,apart:0,moved:false,gain:1,lean:[0,0],before:null,fit:null,body:null,drum:null,kept:null,where:null,doubt:0,steps:null,mean:null,left:false,tremble:0,trembles:false});}
+    close(){this.clear();this.sharper({});this.follower?.close();this.follower=null;this.print.close();}
     /** Drop the object but stay in the room. */
     forget(){if(!this.follower)return this.reset();this.print.reset();this.clear();if(this.map)this.map.shape=null;this.send({type:'forget'});}
     get lost(){return !this.out?.valid;}
@@ -642,9 +648,12 @@
       this.reset();this.size={width,height};this.follower=new Follower(this.cv,this.size);this.send({type:'begin',width,height});
     }
     start(frame){
-      const {gray,width,height}=frame;this.room(width,height);this.print.reset();this.clear();if(this.map)this.map.shape=null;this.send({type:'forget'});
-      this.before=gray.slice();this.print.start(frame);this.follower.hold=null;this.step(gray,true);this.home=this.follower.hold=this.follower.n;this.stood=this.follower.camera&&{camera:this.follower.camera,serial:this.map.serial};return this.out=this.answer(null,'awaiting-mask');
+      const {gray,width,height}=frame;this.room(width,height);this.sharper(frame);this.print.reset();this.clear();if(this.map)this.map.shape=null;this.send({type:'forget'});
+      this.before=gray.slice();this.print.start(frame);this.follower.hold=null;this.step(gray,true);this.tapped=this.fine||this.whole();this.fine=null;this.home=this.follower.hold=this.follower.n;this.film=[];this.stage=new Map(this.follower.live.map(l=>[l.id,l.at]));this.stood=this.follower.camera&&{camera:this.follower.camera,serial:this.map.serial};return this.out=this.answer(null,'awaiting-mask');
     }
+    /** The sharper part of the picture that came with a frame, {gray,width,height,x,y,k}, less its local brightness. */
+    sharper({fine}){this.fine?.mat.delete();this.fine=fine?{mat:even(this.cv,fine.gray,fine.width,fine.height,fine.k),x:fine.x,y:fine.y,k:fine.k}:null;}
+    whole(){return {mat:PhoneGrip.copy(this.cv,this.follower.last),x:0,y:0,k:1};}
     step(gray,wanted=false){
       // Corners on and beside the object are not on the table.
       if(this.map?.slab&&this.outline){const m=this.carry(),[a,b,c,d]=this.outline.box,p=.12*Math.max(c-a,d-b);if(m){const q=[[a-p,b-p],[c+p,b-p],[c+p,d+p],[a-p,d+p]].map(([x,y])=>[m[0]*x+m[1]*y+m[2],m[3]*x+m[4]*y+m[5]]),x=q.map(v=>v[0]),y=q.map(v=>v[1]);this.follower.veil=[Math.min(...x),Math.min(...y),Math.max(...x),Math.max(...y)];}}
@@ -661,19 +670,74 @@
       // A design belongs on the side of a cup, not over its opening.
       const cup=this.body||this.maybe,rim=cup?.rim;this.rim=rim||null;
       if(this.rim&&!this.body){const [x,y]=rim.at,[a,b]=rim.axis,k=data.width/this.size.width,side=data.mask.slice();for(let i=0;i<side.length;i++)if((i%data.width/k-x)*a+(Math.floor(i/data.width)/k-y)*b<0)side[i]=0;this.mask.side=side;}
-      this.send({type:'tap',n:this.home,mask:data.mask,wide:data.width,outline:r.outline});return this.out=this.fitted(this.choose(r));
+      this.send({type:'tap',n:this.home,mask:data.mask,wide:data.width,outline:r.outline});const out=this.fitted(this.choose(r));this.replay(out);return this.out=out;
     }
     update(frame){
       if(!this.follower||this.home===null||frame.width!==this.size.width||frame.height!==this.size.height)return this.out=this.print.update(frame);
-      this.step(frame.gray);
-      if(!this.outline){this.print.update(frame);return this.out=this.answer(null,'awaiting-mask');}
+      this.sharper(frame);this.step(frame.gray,!!this.grip?.want);
+      if(!this.outline){this.film?.push({image:this.fine||this.whole(),live:this.follower.live.map(l=>({id:l.id,at:l.at})),key:this.keyed});this.fine=null;if(this.film?.length>24)this.film=this.film.filter((q,i)=>{if(i%2||q.key!==null)return true;q.image.mat.delete();return false;});this.print.update(frame);return this.out=this.answer(null,'awaiting-mask');}
       // Once the room carries the design, the print is only looked at now and then.
       const sure=this.scene();let r=null;
       if(!sure&&!(this.print.lost&&this.follower.map&&this.follower.n%3)||!this.print.lost&&this.print.state)r=this.print.update(frame);
       if(r?.valid&&this.keyed!==null){const tap=this.at(r,this.outline.point);if(tap)this.send({type:'spot',n:this.keyed,tap});}
       const chosen=this.choose(r,sure);if(chosen.valid&&['room','guess','nearby'].includes(chosen.by))this.keep(chosen);const out=this.out=this.fitted(chosen);out.key=this.keyed;
       // Tells the drawing apart from the camera's movement when the place itself was corrected.
-      const base=`${out.by}|${this.map?.serial}`;if(out.valid&&(this.based?.base!==base||this.based.map!==this.map||this.based.fit!==this.fit)){this.based={base,map:this.map,fit:this.fit};this.corrected++;out.flow=this.passed(out);}out.corrected=this.corrected;if(out.valid){out.gain=this.light(frame.gray,out);out.lean=this.lean;}return out;
+      const base=`${out.by}|${this.map?.serial}`;const changed=out.valid&&(this.based?.base!==base||this.based.map!==this.map||this.based.fit!==this.fit),flow=changed||this.grip?this.passed(out):null;if(changed){this.based={base,map:this.map,fit:this.fit};this.corrected++;out.flow=flow;}
+      this.tighten(out,flow);out.corrected=this.corrected;if(out.valid){out.gain=this.light(frame.gray,out);out.lean=this.lean;}return out;
+    }
+    /** Take out what is left of a slide, by the look of the object itself under the design. */
+    tighten(out,flow){
+      if(!this.grip)return;if(!out.valid||!out.surface)return this.grip.skip();
+      const got=this.grip.hold(this.fine||{mat:this.follower.last,x:0,y:0,k:1},out,this.corrected,flow,this.keyed);out.state=got.state;out.grip=got.sure;if(got.moved>2&&!out.flow){this.corrected++;out.flow=flow;this.grip.base=this.corrected;}
+    }
+    /** How far from its middle a design reaches in the tapped picture. What lies farther off is often another part of the
+     *  object, nearer or farther away. */
+    span(out){
+      const all=.5*Math.sqrt(this.first.area),e=this.fit?.extra;let half=0;if(e?.lay?.size)half=.5*e.focal*e.lay.size;else if(out.surface?.kind==='cylinder'){const g=Surface.fromSpec(out.surface),r=g.f*g.radius/g.start[11];half=e?.band?Math.min(r,.5*(e.band[1]-e.band[0])*g.f/g.start[11]):r;}
+      return Math.min(all,Math.max(.045*Math.max(this.size.width,this.size.height),1.25*half||.6*all));
+    }
+    /** Follow the tapped spot through the pictures that came while its outline was being found. */
+    replay(out){
+      const film=this.film||[];this.film=null;if(!this.first)return;
+      this.grip=new PhoneGrip.Grip(this.cv,this.size);this.grip.start(this.tapped,{n:this.home,mask:this.mask.mask,wide:this.mask.width,spot:this.spot||this.pin?.at||this.outline.point,reach:this.span(out)});
+      const flat={kind:'plane',...this.size},still={surface:flat,state:[1,0,0,0,1,0,0,0,1]};let before=this.stage;
+      for(const q of film){
+        const c=[0,1,2,3].map(i=>{const b=this.outline.box;return this.grip.last?.to(b[i%3?2:0],b[i>1?3:1]);}).filter(Boolean),box=c.length>2&&[Math.min(...c.map(p=>p[0])),Math.min(...c.map(p=>p[1])),Math.max(...c.map(p=>p[0])),Math.max(...c.map(p=>p[1]))];
+        const flow=box&&this.drift(before,box,q.live);if(flow){this.grip.fix=PhoneGrip.after(flow,this.grip.fix);this.grip.hold(q.image,still,0,flow,q.key);before=new Map(q.live.map(l=>[l.id,l.at]));}q.image.mat.delete();
+      }
+      this.stage=null;this.based=null;
+    }
+    /** A gently bent side `far` away at the design, see phone-surface.js. */
+    sheet(s,far,bend){
+      const c=s.camera,f=this.map.f,e=eye(c),g=this.grip,[x,y]=g.spot,a=(x-this.size.width/2)/f,b=(y-this.size.height/2)/f;if(!(far>0)||!Number.isFinite(far))return null;
+      const k=f/g.reach,m=[bend[0]*k,bend[1]*k],q=[m[0],m[1],1-m[0]*a-m[1]*b],l=-Math.hypot(...q),turn=q=>[0,1,2].map(i=>c[i]*q[0]+c[3+i]*q[1]+c[6+i]*q[2]);
+      return {...s,kind:'sheet',data:{at:[x,y],reach:g.reach,bend,far,normal:turn(q).map(v=>v/l),middle:turn([a*far,b*far,far]).map((v,i)=>e[i]+v)}};
+    }
+    /** The shape as the marks on the object have it, seen from many sides: a side that is taken for nearer or farther than
+     *  it is, or for less tilted, slides with every step the person takes. */
+    improve(s){
+      const g=this.grip;if(!g||!s||!this.map)return s;const was=this.better;if(was?.from===s&&was.map===this.map&&was.count===g.count)return was.made;
+      const size={...this.size,f:this.map.f},c0=s.camera,e=eye(c0),cams=new Map(this.follower.keys.filter(k=>k.camera).map(k=>[k.n,k.camera])),[x,y]=g.spot;cams.set(this.home,c0);
+      const seen=(shape,n)=>{const c=cams.get(n),r=c&&place(size,shape,c0,c);return r?.state?r:null;};let make,spread;
+      if(s.kind==='flat'){
+        // One over the distance, at the spot and how it changes to the right and down.
+        const {n,d}=s.data,m=[0,1,2].map(i=>c0[i*3]*n[0]+c0[i*3+1]*n[1]+c0[i*3+2]*n[2]),D=d+m[0]*c0[9]+m[1]*c0[10]+m[2]*c0[11];if(Math.abs(D)<1e-9)return s;
+        const [B,C,A]=m.map(v=>v/D),k=g.reach/size.f,z=A+B*(x-size.width/2)/size.f+C*(y-size.height/2)/size.f;if(!(z>0))return s;
+        spread=[.12,.25*k/.12,.25*k/.12,BENT,BENT,BENT];make=t=>this.sheet(s,1/(z*(1+t[0])),[B*k/z+t[1],C*k/z+t[2],...t.slice(3)]);
+      }else{
+        // How far away, how far it leans, and how strongly it is bent with its front where it is.
+        const {P,d,r}=s.data,away=P.map((v,i)=>v-e[i]),far=Math.hypot(...away),side=unit(Surface.cross(d,away)),out=unit(away.map((v,i)=>v-dot(away,d)*d[i]));spread=[.1,.12,.15];
+        make=([p,q,b])=>{const k=Math.exp(p),R=r*k*Math.exp(b),c=Math.cos(q),t=Math.sin(q),turned=d.map((v,i)=>v*c+(side[(i+1)%3]*d[(i+2)%3]-side[(i+2)%3]*d[(i+1)%3])*t);return {...s,data:{...s.data,P:away.map((v,i)=>e[i]+v*k+out[i]*(R-r*k)),d:turned,r:R}};};
+      }
+      let got=g.measure(make,spread,seen);
+      if(s.kind==='round'){
+        // Something that only looks round, such as the toe of a shoe, is measured far better as a bent side.
+        const {P,d,r}=s.data,v=beam(size,c0,[x,y]),hit=front(s.data,e,v);if(hit&&got&&got.n>=40&&got.now>(this.bends?.5:.8)*got.n){
+          const far=f0(c0,v,gap(hit,e)),foot=dot(hit.map((q,i)=>q-P[i]),d),out=unit(hit.map((q,i)=>q-P[i]-d[i]*foot)),m=[0,1,2].map(i=>c0[i*3]*out[0]+c0[i*3+1]*out[1]+c0[i*3+2]*out[2]),q=[(x-size.width/2)/size.f,(y-size.height/2)/size.f,1],D=dot(m,q),k=g.reach/size.f,wide=[.12,.5*k/.12,.5*k/.12,4*BENT,4*BENT,4*BENT];
+          const bent=t=>this.sheet(s,far/(1+t[0]),[m[0]/D*k+t[1],m[1]/D*k+t[2],...t.slice(3)]),other=g.measure(bent,wide,seen);if(other&&other.now<(this.bends?1.2:.7)*got.now){this.bends=true;got=other;make=bent;}else this.bends=false;
+        }
+      }
+      const made=got?make(got.t):s;g.calm=!!got&&got.off<1.5&&got.pairs>1;this.better={from:s,map:this.map,count:g.count,made,got};g.settle(n=>seen(made,n));return made;
     }
     /** Whether the print, taken over some frames, has the tapped spot somewhere else than `other`. Trembling print is
      *  still right on average, and a first guess that is far from it is worse. */
@@ -737,7 +801,7 @@
     /** Where the room says the design is, or null. */
     scene(){
       const s=this.map?.shape,c=this.follower.camera;if(!s||!c||this.moved)return null;
-      const made=place({...this.size,f:this.map.f},this.settled(s),s.camera,c);if(!made)return null;
+      const made=place({...this.size,f:this.map.f},this.improve(this.settled(s)),s.camera,c);if(!made)return null;
       // Few sides seen: a body that leans quite another way than all else says is not measured yet.
       const lean=this.body?.stood?this.body.tilt:this.leant,odd=s.kind==='round'&&s.views<5&&lean!=null&&made.start&&Math.abs(Math.asin(Math.max(-1,Math.min(1,made.start[7])))-lean)>.3;
       return {...made,rough:s.rough||odd,hidden:!made.state};
@@ -788,7 +852,7 @@
       const at=this.standing();if(!at)return null;
       // Compare the middle of the object at the height that was tapped.
       const spot=({surface,state:s})=>{const g=Surface.fromSpec(surface),h=g.lift(...this.outline.point,g.start)?.[1]||0,z=s[7]*h+s[11];return {x:g.f*(s[1]*h+s[9])/z,y:g.f*(s[4]*h+s[10])/z,r:g.f*g.radius/z};};
-      const side=board.surface.kind==='plane',flat=side&&this.at(board,this.outline.point);if(side&&!flat)return null;
+      const side=board.surface.kind!=='cylinder',flat=side&&this.at(board,this.outline.point);if(side&&!flat)return null;
       const a=spot(at),b=side?{x:flat[0]-this.size.width/2,y:flat[1]-this.size.height/2,r:a.r}:spot(board),d=at.state,x=a.x-b.x,y=a.y-b.y,l=Math.hypot(d[1],d[4]),u=[d[1]/l,d[4]/l];
       return Math.abs(x*u[1]-y*u[0])>(side?1.2:.45)*a.r||Math.abs(x*u[0]+y*u[1])>(side?1.2:.6)*a.r||b.r>1.5*a.r||b.r<.65*a.r?at:null;
     }
@@ -893,12 +957,12 @@
           }
           // Looked for once. Trying again with every map would bend the design to and fro.
           this.leant??=known??this.body.tilt;
-          return off>ASTRAY?null:place(size,this.board,c,this.follower.camera);
+          return off>ASTRAY?null:place(size,this.improve(this.board),c,this.follower.camera);
         }
         this.board={kind:'flat',leans:!!this.map.shape,off,serial,map:this.map,few:all.length<30,from:this.anchor.n,camera:c,axis:o.axis,data:{n,d:dot(n,v.map((q,i)=>e[i]+q*depth))},corners:[[b[0],b[1]],[b[2],b[1]],[b[2],b[3]],[b[0],b[3]]].map(([x,y])=>[.85*x+.15*(b[0]+b[2])/2,.85*y+.15*(b[1]+b[3])/2])};
       }
       // The newest outline shows it somewhere else altogether: the map is not good enough yet.
-      return this.board.off>ASTRAY?null:place(size,this.board,this.board.camera,this.follower.camera);
+      return this.board.off>ASTRAY?null:place(size,this.improve(this.board),this.board.camera,this.follower.camera);
     }
     /** Notice when the object itself is picked up: its print then goes somewhere else than its place in the room. */
     watchHand(r,room){
@@ -914,8 +978,8 @@
         else{
           // Until the side's own angle is known: the one its lines give, or facing the person.
           const o=this.outline,c=shape?.camera,n=shape?.data.n,focal=this.map?.f||Surface.FOCAL*Math.max(this.size.width,this.size.height),size={...this.size,focal};
-          const normal=shape?[0,1,2].map(i=>c[i*3]*n[0]+c[i*3+1]*n[1]+c[i*3+2]*n[2]):o.across&&Math.abs(unit(Surface.cross(o.across.right,o.across.down))[2])>.54?Surface.cross(o.across.right,o.across.down):[0,0,1];
-          if(!o.quad||shape&&!Surface.squared(normal,o.quad,size)){const put=stay=>Surface.layOn(normal,size,this.spot?{...o,point:this.spot,stay}:o,this.mask.side||mask,width);let lay=put(false);
+          const lean=spec.kind==='sheet'&&[spec.bend[0]*spec.focal/spec.reach,spec.bend[1]*spec.focal/spec.reach],known=!!shape||!!lean,normal=lean?[...lean,1-lean[0]*(spec.at[0]-spec.width/2)/spec.focal-lean[1]*(spec.at[1]-spec.height/2)/spec.focal]:shape?[0,1,2].map(i=>c[i*3]*n[0]+c[i*3+1]*n[1]+c[i*3+2]*n[2]):o.across&&Math.abs(unit(Surface.cross(o.across.right,o.across.down))[2])>.54?Surface.cross(o.across.right,o.across.down):[0,0,1];
+          if(!o.quad||known&&!Surface.squared(normal,o.quad,size)){const put=stay=>Surface.layOn(normal,size,this.spot?{...o,point:this.spot,stay}:o,this.mask.side||mask,width);let lay=put(false);
             // A design that is on show stays there. Only the angle and the size may still change.
             if(this.spot&&lay&&Math.hypot(lay.at[0]-this.spot[0],lay.at[1]-this.spot[1])>.08*Math.sqrt(this.first?.area||0))lay=put(true);this.fit.extra={focal,lay};if(lay?.size)this.spot||=lay.at;}
         }
@@ -974,6 +1038,7 @@
       if(this.body&&this.anchor.fixed&&this.anchor.n>k.n){const s=this.standing();if(s)return {...s,state:k.surface.kind==='cylinder'?turnedLike(s.state,k.state):s.state};}
       if(f.n-k.n>COAST)return null;const m=this.drift(k.from,k.box,f.live);if(!m)return null;
       const grown=Math.hypot(m[0],m[3]);if(grown<.5||grown>2)return null;
+      if(k.surface.kind==='sheet')return {surface:k.surface,state:[...k.state.slice(0,12),...m]};
       if(k.surface.kind==='cylinder'){const g=Surface.fromSpec(k.surface);return {surface:k.surface,state:rolled(g,m,this.size,k.state)};}
       return {surface:k.surface,state:Surface.multiply([...m,0,0,1],k.state)};
     }
