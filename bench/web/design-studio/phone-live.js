@@ -656,7 +656,7 @@
       if(round?.sure>ROUND&&!round.rim?.sure&&!Surface.bandOf(Surface.cylinderFrom({...this.size,...round}),data.mask,data.width))round={...round,sure:.5};
       const likely=round?.sure>ROUND?round.tilt:null;this.maybe=null;this.votes=0;
       const r=this.print.setMask({...data,likely});if(!r.outline)return this.out=r;
-      this.outline=r.outline;this.outline.sure=round?round.sure:null;this.outline.stands=round&&[round.axis[0]*Math.cos(round.tilt),round.axis[1]*Math.cos(round.tilt),Math.sin(round.tilt)];this.body=likely!==null&&!r.outline.quad?round:null;if(!this.body&&round&&round.sure>.1&&!r.outline.quad&&Surface.bandOf(Surface.cylinderFrom({...this.size,...round}),data.mask,data.width))this.maybe=round;this.anchor={n:this.home,m:[1,0,0,0,1,0]};this.pin=this.spot=null;this.first=this.heft(data);this.mask={mask:data.mask,width:data.width};
+      this.outline=r.outline;this.outline.sure=round?round.sure:null;this.outline.stands=round&&[round.axis[0]*Math.cos(round.tilt),round.axis[1]*Math.cos(round.tilt),Math.sin(round.tilt)];this.body=likely!==null&&!r.outline.quad?round:null;if(!this.body&&round&&round.sure>.1&&!r.outline.quad&&Surface.bandOf(Surface.cylinderFrom({...this.size,...round}),data.mask,data.width))this.maybe=round;this.anchor={n:this.home,m:[1,0,0,0,1,0]};this.traced=[];this.scale=null;this.pin=this.spot=null;this.first=this.heft(data);this.mask={mask:data.mask,width:data.width};
       // A design belongs on the side of a cup, not over its opening.
       const cup=this.body||this.maybe,rim=cup?.rim;this.rim=rim||null;
       if(this.rim&&!this.body){const [x,y]=rim.at,[a,b]=rim.axis,k=data.width/this.size.width,side=data.mask.slice();for(let i=0;i<side.length;i++)if((i%data.width/k-x)*a+(Math.floor(i/data.width)/k-y)*b<0)side[i]=0;this.mask.side=side;}
@@ -718,7 +718,7 @@
       const made=place({...this.size,f:this.map.f},s,s.camera,c);return made?{...made,rough:s.rough,hidden:!made.state}:null;
     }
     choose(r,room=this.scene()){
-      this.watchHand(r,room);if(this.moved)return r?.valid?{...r,by:'print'}:this.answer(null,'searching');
+      this.watchHand(r,room);this.trace(r);if(this.moved)return r?.valid?{...r,by:'print'}:this.answer(null,'searching');
       if(room&&!room.rough&&r?.valid&&this.agreed<AGREED&&this.map.shape.views<5&&!this.map.shape.sure){
         // The print is right while it lasts. The room takes over once both say the same,
         // or once the object's shape is known from many sides.
@@ -782,9 +782,18 @@
       const s=this.map.shape;if(!this.body||s?.kind!=='flat'||!(s.notes.inside>=30&&s.notes.known&&s.notes.flat>.5))return null;
       const n=s.data.n,[x,y,z]=[0,1,2].map(i=>c[i*3]*n[0]+c[i*3+1]*n[1]+c[i*3+2]*n[2]),[a,b]=this.body.axis;return Math.abs(z)<.3?null:Math.max(0,Math.min(1.02,Math.atan(-(a*x+b*y)/z)));
     }
-    /** Correct how far away the object is: at the right distance it moves with the newest outline of it. */
+    /** Remember where the print had the tapped spot, for when the print is lost. */
+    trace(r){
+      const f=this.follower;if(!r?.valid||!f||this.traced.at(-1)?.n===f.n)return;
+      const at=this.at(r,this.outline.point);if(at)this.traced=[...this.traced,{n:f.n,at,map:this.map,serial:this.map?.serial,camera:f.camera}].slice(-90);
+    }
+    /** Correct how far away the object is: at the right distance it moves with its print, as long as that was seen,
+     *  and with the newest outline of it. */
     nearer(c,depth){
-      const {n,m}=this.anchor,to=n!==this.home&&this.follower.keys.find(k=>k.n===n)?.camera;if(!to)return {depth,off:0};
+      const {n,m}=this.anchor,to=n!==this.home&&this.follower.keys.find(k=>k.n===n)?.camera,seen=this.traced.map(q=>({at:q.at,camera:this.follower.keys.find(k=>k.n===q.n)?.camera||(q.map===this.map?q.camera:null)})).filter(q=>q.camera),serial=this.map.serial;
+      if(seen.length>3){const d=this.traceable(c,depth,seen);this.scale={serial,by:d/depth};return {depth:d,off:0,traced:true};}
+      if(this.scale?.serial===serial){depth*=this.scale.by;if(!to)return {depth,off:0,traced:true};}
+      if(!to)return {depth,off:0};
       const {area,x,y}=this.first,size={...this.size,f:this.map.f},e=eye(c),v=beam(size,c,[x,y]),at=[m[0]*x+m[1]*y+m[2],m[3]*x+m[4]*y+m[5]],grown=Math.log(Math.hypot(m[0],m[3])),span=Math.sqrt(area);let best=1/0,out={depth,off:0};
       for(let i=-14;i<=14;i++){
         const far=depth*Math.exp(i*.05),X=v.map((q,i)=>e[i]+q*far),p=spot(size,to,X);if(!p)continue;
@@ -792,19 +801,34 @@
       }
       return out;
     }
+    traceable(c,depth,seen){
+      const size={...this.size,f:this.map.f},e=eye(c),v=beam(size,c,this.outline.point),span=.03*Math.sqrt(this.first.area);let best=1/0,out=depth;
+      for(let i=-24;i<=24;i++){
+        const far=depth*Math.exp(i*.03),X=v.map((q,j)=>e[j]+q*far);let off=(i*.03/.5)**2;for(const q of seen){const p=spot(size,q.camera,X);off+=p?Math.min(9,((p[0]-q.at[0])**2+(p[1]-q.at[1])**2)/span**2):9;}
+        if(off<best){best=off;out=far;}
+      }
+      return out;
+    }
     /** Until the shape is measured: a board that faces the person, as far away as the points on the object. */
     guess(){
       const {serial}=this.map,size={...this.size,f:this.map.f};
-      if(this.board?.serial!==serial||this.board.leans!==!!this.map.shape||this.board.map!==this.map&&this.board.few||this.board.from!==this.anchor.n){
+      if(this.board?.serial!==serial||this.board.leans!==!!this.map.shape||this.board.map!==this.map&&(this.board.few||this.traced.length)||this.board.from!==this.anchor.n){
         const c=this.follower.keys.find(k=>k.n===this.home)?.camera||(this.stood?.serial===serial?this.stood.camera:null);if(!c)return null;
         const {mask,width}=this.mask,o=this.outline,e=eye(c),k=width/size.width,tall=mask.length/width,all=[],inside=[];
         for(const X of this.map.X.values()){const p=spot(size,c,X);if(!p||p[0]<0||p[1]<0||p[0]>=size.width||p[1]>=size.height)continue;all.push([p,X]);const i=Math.round(p[1]*k),j=Math.round(p[0]*k);if(i<tall&&j<width&&mask[i*width+j]>0)inside.push([p,X]);}
-        const {depth:found,sharp}=distance(all,inside,o,X=>gap(X,e));if(!found)return null;const near=this.nearer(c,found),off=near.off,depth=sharp?found:near.depth,v=beam(size,c,o.point),n=[c[6],c[7],c[8]],b=o.box;
-        const drum=this.barrel(this.leaning(c));
+        const {depth:found,sharp}=distance(all,inside,o,X=>gap(X,e));if(!found)return null;const near=this.nearer(c,found);const off=near.off,depth=sharp&&!near.traced?found:near.depth,v=beam(size,c,o.point),n=[c[6],c[7],c[8]],b=o.box;
+        const known=this.leaning(c),drum=this.barrel(known);
         if(drum){
           // The same, for something that looks round: its body at that distance.
-          const s=drum.start,far=depth/(1-drum.radius),turn=q=>[0,1,2].map(i=>c[i]*q[0]+c[3+i]*q[1]+c[6+i]*q[2]),P=turn([s[9],s[10],s[11]]).map((v,i)=>e[i]+v*far);
-          this.board={kind:'round',leans:!!this.map.shape,off,serial,map:this.map,few:all.length<30,from:this.anchor.n,camera:c,axis:this.body.axis,data:{P,d:turn([s[1],s[4],s[7]]),r:drum.radius*far,k:0}};return off>ASTRAY?null:place(size,this.board,c,this.follower.camera);
+          const turn=q=>[0,1,2].map(i=>c[i]*q[0]+c[3+i]*q[1]+c[6+i]*q[2]);
+          const stand=drum=>{const s=drum.start,far=depth/(1-drum.radius);return {kind:'round',leans:!!this.map.shape,off,serial,map:this.map,few:all.length<30,from:this.anchor.n,camera:c,axis:this.body.axis,data:{P:turn([s[9],s[10],s[11]]).map((v,i)=>e[i]+v*far),d:turn([s[1],s[4],s[7]]),r:drum.radius*far,k:0}};};
+          this.board=stand(drum);
+          // One outline says little about how far it leans. The way its print went says more, when that is clear.
+          const seen=known===null?this.traced.filter(q=>q.camera&&q.serial===serial):[];if(seen.length>2){
+            const miss=b=>median(seen.map(q=>{const r=place(size,b,c,q.camera),p=r?.state&&this.at(r,o.point);return p?Math.hypot(p[0]-q.at[0],p[1]-q.at[1]):1e3;}));let best=miss(this.board);best=best>.06*Math.sqrt(this.first.area)?.35*best:0;
+            for(let i=0;i<=5;i++){const b=stand(this.barrel(i*.2)),d=miss(b);if(d<best){best=d;this.board=b;}}
+          }
+          return off>ASTRAY?null:place(size,this.board,c,this.follower.camera);
         }
         this.board={kind:'flat',leans:!!this.map.shape,off,serial,map:this.map,few:all.length<30,from:this.anchor.n,camera:c,axis:o.axis,data:{n,d:dot(n,v.map((q,i)=>e[i]+q*depth))},corners:[[b[0],b[1]],[b[2],b[1]],[b[2],b[3]],[b[0],b[3]]].map(([x,y])=>[.85*x+.15*(b[0]+b[2])/2,.85*y+.15*(b[1]+b[3])/2])};
       }
