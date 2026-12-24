@@ -134,7 +134,7 @@
     /** Correct where `out` has the design in this picture. `base` changes when the shape or the map was measured again,
      *  `flow` is how the picture around the design moved since the frame before, `key` the number of a key frame. */
     hold(image,out,base,flow,key=null){
-      const jump=this.base!==null&&this.base!==base;this.base=base;
+      const jump=this.base!==null&&this.base!==base,before=this.held>0?this.last:null;this.base=base;
       if(jump&&!this.lately)this.fix=SAME;
       else if(jump&&this.last&&flow){
         // Measured again: stay where it was, and let the picture say the rest.
@@ -157,8 +157,10 @@
       this.lately=got?8:Math.max(0,(this.lately||0)-1);if(got)this.held=Math.min(30,this.held+1);else{this.held=0;this.fix=this.fix.map((q,i)=>SAME[i]+(q-SAME[i])*FAST);if(this.shift()>.08*this.reach&&this.nearer(image,out,this.fix)===SAME)this.fix=SAME;v=view(out.surface,out.state,this.fix);}
       if(got)this.gone=0;
       if(got&&v)this.bent=this.bend(v)||this.bent;
+      // Held in both pictures: this is how the object itself moved, better than what is around it can tell.
+      let own=null;if(got&&before&&v){const [x,y]=this.spot,d=.5*this.reach,from=[],to=[];for(const [a,b] of [[-d,-d],[d,-d],[d,d],[-d,d],[0,0]]){const p=before.to(x+a,y+b),q=v.to(x+a,y+b);if(p&&q){from.push(p);to.push(q);}}own=from.length>3?through(from,to):null;}
       this.last=v;this.info={n:got?.n||0,off:got?.off||0,moved,looks:this.looks.length,calm:this.calm,pairs:this.matches.length};
-      return {state:out.surface.kind==='plane'?Surface.multiply([...this.fix,0,0,1],out.state):[...out.state.slice(0,12),...this.fix],sure:!!got,moved,off:this.shift()};
+      return {state:out.surface.kind==='plane'?Surface.multiply([...this.fix,0,0,1],out.state):[...out.state.slice(0,12),...this.fix],sure:!!got,moved,flow:own,off:this.shift()};
     }
     /** The marks are lost: look for the whole spot around where it should be, small and soft, turned and stretched as the shape
      *  says or as it was last seen. {fix,got,moved} or null. */

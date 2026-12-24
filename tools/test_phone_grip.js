@@ -33,9 +33,12 @@ function slides(cv,PhoneGrip){
     // The room says where the object is, but ever more to the side: the object is not as far away as was thought.
     M=[1-.004*i,.003*i,2*i,-.002*i,1+.002*i,-i,0,0,1];const image=seen(M),out=g.hold(image,plane(shifted(M,.6*i,-.4*i)),1,null);image.mat.delete();far=Math.max(far,off(out,M));
   }
+  // What the drawing is told about the object's own movement, so that no correction shows as a wobble.
+  const M2=shifted(M,14,-9),pic=seen(M2),next=g.hold(pic,plane(shifted(M2,16,5)),2,null,null),at=S.apply([...next.flow,0,0,1],...S.apply(M,...SPOT));pic.mat.delete();
+  assert(gap(at,S.apply(M2,...SPOT))<1,`the drawing goes with the object itself: ${gap(at,S.apply(M2,...SPOT)).toFixed(1)} px`);M=M2;
   assert(far<.6,`a slow slide is taken out in the same frame: ${far.toFixed(2)} px`);
   // A new map in the middle of a quick turn, when what is around the object seems to have gone somewhere else.
-  const N=shifted(M,30,12),image=seen(N),out=g.hold(image,plane(N),2,[.68,-.2,95,.2,.75,70]);image.mat.delete();
+  const N=shifted(M,30,12),image=seen(N),out=g.hold(image,plane(N),3,[.68,-.2,95,.2,.75,70]);image.mat.delete();
   assert(off(out,N)<1,`no correction that the object itself does not bear out: ${off(out,N).toFixed(1)} px`);g.close();
 }
 

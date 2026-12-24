@@ -751,7 +751,7 @@
       if(out.by==='print'&&!got.sure&&!this.grip.blind&&this.first&&!this.body){
         const m=this.carry(),[x,y]=this.outline.point,p=m&&this.at(out,[x,y]);if(p)this.wayward=Math.hypot(p[0]-m[0]*x-m[1]*y-m[2],p[1]-m[3]*x-m[4]*y-m[5])>.08*Math.sqrt(this.first.area)?this.wayward+1:Math.max(0,this.wayward-1);
       }
-      if(got.moved>2&&!out.flow){this.corrected++;out.flow=flow;this.grip.base=this.corrected;}
+      if(got.flow)out.flow=got.flow;else if(got.moved>2&&!out.flow){this.corrected++;out.flow=flow;this.grip.base=this.corrected;}
     }
     /** How far from its middle a design reaches in the tapped picture. What lies farther off is often another part of the
      *  object, nearer or farther away. */
