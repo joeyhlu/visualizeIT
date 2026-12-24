@@ -813,7 +813,9 @@
       // What a shiny side shows is not on it: seen from several places it fits no shape at all, or one far from the outline's.
       // Much print that holds together from picture to picture and still fits no shape is on the object: then it is the
       // room that is measured badly. And a reflection never seems nearer than the side it is seen in.
-      if(got){const torn=got.share<(g.blind?.85:.7);g.adrift=torn&&got.pairs>1&&got.n>=15*got.pairs;g.blind=torn?got.pairs>1&&!g.adrift:got.far>(firm?g.blind?1.5:2.5:5)&&(firm||got.t[0]<0||got.n<20);}
+      if(got){const torn=got.share<(g.blind?.85:.7);g.adrift=torn&&got.pairs>1&&got.n>=15*got.pairs;g.blind=torn?got.pairs>1&&!g.adrift:got.far>(firm?g.blind?1.5:2.5:5)&&(firm||got.t[0]<0||got.n<20);
+        // A plain side with all the marks beyond its edge, such as a dark screen above a keyboard: they are on another side.
+        if(s.kind==='flat'&&got.aside>(g.blind?.55:.65)){g.blind=true;g.adrift=false;}}
       const made=got&&!g.blind&&!g.adrift&&got.share>=.5?make(got.t):s;g.calm=!!got&&!g.adrift&&got.off<1.5&&got.pairs>1;this.better={from:s,map:this.map,count:g.count,made,got};g.settle(n=>seen(made,n));return made;
     }
     /** Whether the print, taken over some frames, has the tapped spot somewhere else than `other`. Trembling print is

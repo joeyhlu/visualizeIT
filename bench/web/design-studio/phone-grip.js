@@ -231,7 +231,10 @@
         let better=false;for(let k=0;k<4&&!better;k++){const d=Surface.solve(M.map((m,j)=>m.map((v,i)=>i===j?v*(1+lambda):v)));if(!d||!d.every(Number.isFinite)){lambda*=8;continue;}const q=t.map((v,i)=>v+Math.max(-.25,Math.min(.25,d[i]))),f=run(q),c=f?cost(f,q):Infinity;if(c<now){better=now-c>1e-3*now;t=q;e=f;now=c;lambda/=5;if(!better)round=99;break;}lambda*=8;}
         if(!better)break;
       }
-      const off=e.filter(Boolean).map(d=>Math.hypot(...d)).sort((a,b)=>a-b);return {t,far:Math.max(...t.map((v,i)=>Math.abs(v)/spread[i])),share:e.filter((d,i)=>d&&Math.hypot(...d)<1.5).length/rows.length,off:off[off.length>>1],n:off.length,pairs:use.length,before,now};
+      const off=e.filter(Boolean).map(d=>Math.hypot(...d)).sort((a,b)=>a-b);
+      // How far to one side of the spot the marks lie on the whole, as a share of the reach.
+      const first=make(none),on=rows.map(q=>{const r=seen(first,q.a);return view(r.surface,r.state,SAME)?.from(...q.from);}).filter(Boolean),aside=on.length?Math.hypot(...[0,1].map(i=>on.reduce((s,p)=>s+p[i]-this.spot[i],0)/on.length))/this.reach:0;
+      return {aside,t,far:Math.max(...t.map((v,i)=>Math.abs(v)/spread[i])),share:e.filter((d,i)=>d&&Math.hypot(...d)<1.5).length/rows.length,off:off[off.length>>1],n:off.length,pairs:use.length,before,now};
     }
     /** The shape was measured again: say anew where each earlier picture has the spot. */
     settle(seen){
