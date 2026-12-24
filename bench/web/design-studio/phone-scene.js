@@ -30,7 +30,9 @@
       this.criteria=new cv.TermCriteria(cv.TermCriteria_EPS+cv.TermCriteria_COUNT,20,.02);
       this.orb=new cv.ORB(900,1.25,6,15,0,2,cv.ORB_HARRIS_SCORE,31,10);this.matcher=new cv.BFMatcher(cv.NORM_HAMMING,false);
     }
-    close(){this.last?.delete();for(const k of this.keys){k.image.delete();k.descriptors.delete();}for(const o of [this.none,this.orb,this.matcher])o.delete();this.keys=[];this.last=null;}
+    /** Lets go of a key frame's pictures. */
+    release(k){k.image.delete();k.descriptors.delete();for(const s of k.small||[])s.image.delete();k.small=null;}
+    close(){this.last?.delete();for(const k of this.keys)this.release(k);for(const o of [this.none,this.orb,this.matcher])o.delete();this.keys=[];this.last=null;}
 
     // ------------------------------------------------------------ following corners
     /** Frames must come in order. */
@@ -120,7 +122,7 @@
     thin(){
       while(this.keys.length>MOST_KEYS){
         const keep=this.keys.map((k,i)=>i%2===0),to=[];let c=0;keep.forEach((v,i)=>{to[i]=v?c++:-1;});
-        this.keys=this.keys.filter((k,i)=>{if(!keep[i]){k.image.delete();k.descriptors.delete();}return keep[i];});
+        this.keys=this.keys.filter((k,i)=>{if(!keep[i])this.release(k);return keep[i];});
         for(const t of this.tracks)t.seen=new Map([...t.seen].filter(([k])=>keep[k]).map(([k,p])=>[to[k],p]));
       }
     }

@@ -63,10 +63,10 @@
       for(const l of this.live){const w=this.where(l.id);if(w){X.push(w);p.push(l.at);who.push(l);}}
       let c=null;
       if(X.length>=LEAST)c=this.pose({X,p},this.camera||this.guess,LEAST);
-      if(c&&this.lost&&!this.near(c,X)&&X.filter((w,i)=>this.error(c,w,p[i])<this.slip).length<this.enough(X))c=null;
+      if(c&&this.lost&&!this.near(c,X)){const n=X.filter((w,i)=>this.error(c,w,p[i])<this.slip).length;if(n<this.enough(X)||!this.confirmed(c,null,n,X.length))c=null;}
       if(c){let n=0;who.forEach((l,i)=>{const off=this.error(c,X[i],p[i]);if(off<this.slip)n++;l.off=off<this.slip?0:(l.off||0)+(off<2*this.slip?.4:1);});if(who.some(l=>l.off>4))this.live=this.live.filter(l=>!(l.off>4));this.agree=n/X.length;}
       // One search a frame, and fewer after a while: slow frames would only make the next jump bigger.
-      if(!c&&(this.lost<12||this.lost%3===0))c=this.lost%2===0?this.reach():this.recognise();
+      if(!c&&(this.lost<12||this.lost%3===0||this.lost<75&&this.lost%3===1))c=this.lost%2===0?this.reach():this.recognise();
       if(c){this.camera=c;this.guess=c;this.lost=0;}else{this.camera=null;this.lost++;}
     }
     /** After a loss a few chance matches must not decide where the camera is: everything after would build on it. */
@@ -91,20 +91,54 @@
         if(rays.length<2)continue;const v=PhoneScene.locate({width:this.width,height:this.height,f:this.f},rays);if(v&&v.off<1.5&&v.angle>.02)this.own.set(id,v.X);
       }
     }
+    /** A camera found after a longer loss, with few or loosely fitting corners, must also be right about another key
+     *  frame: from a wrong place its corners are not where this camera expects them. */
+    confirmed(c,from,n,all){
+      if(this.lost<=15||n>=40&&n>=.6*all)return true;
+      const e=eye(c),others=this.keys.filter(k=>k.camera&&k!==from).sort((a,b)=>gap(eye(a.camera),e)-gap(eye(b.camera),e));let tried=0;
+      for(const k of others){
+        const at=[],to=[];k.ids.forEach((id,i)=>{const w=this.where(id),p=w&&this.project(c,w);if(p&&p[0]>8&&p[1]>8&&p[0]<this.width-8&&p[1]<this.height-8){at.push(k.at[i]);to.push(p);}});if(at.length<30)continue;
+        const there=this.flow(k.image,this.last,at,to.map(p=>p.slice())),back=this.flow(this.last,k.image,there.to,at);let good=0,right=0;
+        at.forEach((p,i)=>{if(there.ok[i]&&back.ok[i]&&Math.hypot(back.to[i][0]-p[0],back.to[i][1]-p[1])<.7){good++;if(Math.hypot(there.to[i][0]-to[i][0],there.to[i][1]-to[i][1])<2*this.slip)right++;}});
+        if(right>=16&&right>=.4*good)return true;if(++tried===3)return false;
+      }
+      return false;
+    }
+    /** The key frame that looks most like the picture when both are small and soft, {k,to} with `to` taking its pixels
+     *  to those of the picture, or null. Things with little print or with the same print all over are found again this way. */
+    resembles(placed){
+      const cv=this.cv,S=10,w=Math.round(this.width/S),h=Math.round(this.height/S),a=Math.round(.2*w),b=Math.round(.2*h),tiny=m=>{const o=new cv.Mat();cv.resize(m,o,new cv.Size(w,h),0,0,cv.INTER_AREA);cv.GaussianBlur(o,o,new cv.Size(5,5),1);return o;};
+      const now=tiny(this.last),wide=new cv.Mat(),fit=new cv.Mat();let best=null;cv.copyMakeBorder(now,wide,2*b,2*b,2*a,2*a,cv.BORDER_REPLICATE);
+      for(const k of placed){
+        if(!k.small){const was=tiny(k.image);k.small=[0,-14,14,-28,28].map(turn=>{const M=cv.getRotationMatrix2D(new cv.Point((w-1)/2,(h-1)/2),turn,1),R=Array.from(M.data64F),r=new cv.Mat();cv.warpAffine(was,r,M,new cv.Size(w,h),cv.INTER_LINEAR,cv.BORDER_REPLICATE);const mid=r.roi(new cv.Rect(a,b,w-2*a,h-2*b)),image=PhoneGrip.copy(cv,mid);for(const o of [M,r,mid])o.delete();return {R,image};});was.delete();}
+        for(const {R,image} of k.small){cv.matchTemplate(wide,image,fit,cv.TM_CCOEFF_NORMED);const m=cv.minMaxLoc(fit);if(!best||m.maxVal>best.sure)best={sure:m.maxVal,k,R,x:m.maxLoc.x-3*a,y:m.maxLoc.y-3*b};}
+      }
+      for(const o of [now,wide,fit])o.delete();if(!best||best.sure<.45)return null;const {R,x,y}=best;
+      return {k:best.k,sure:best.sure,to:([p,q])=>{const u=(p+.5)/S-.5,v=(q+.5)/S-.5;return [(R[0]*u+R[1]*v+R[2]+x+.5)*S-.5,(R[3]*u+R[4]*v+R[5]+y+.5)*S-.5];}};
+    }
     /** After a jerk or a blur corners land too far away to follow. Find roughly where a key frame's corners went in
      *  a small picture first, where a big jump is a small one, and then exactly. */
     reach(){
       const placed=this.keys.filter(k=>k.camera);if(!placed.length)return null;
-      const cv=this.cv,k=placed[placed.length-1-(this.lost/2|0)%Math.min(8,placed.length)],ids=[],from=[],X=[];
+      // The key frame that looks most like this picture as a whole, or else the newest ones in turn.
+      const looks=this.lost%4===0||this.lost>12?this.resembles(placed):null,cv=this.cv,k=looks?.k||placed[placed.length-1-(this.lost/2|0)%Math.min(8,placed.length)],ids=[],from=[],X=[];
       k.ids.forEach((id,i)=>{const w=this.where(id);if(w){ids.push(id);from.push(k.at[i]);X.push(w);}});if(ids.length<LEAST)return null;
       const small=m=>{const o=new cv.Mat();cv.resize(m,o,new cv.Size(Math.round(this.width/4),Math.round(this.height/4)),0,0,cv.INTER_AREA);return o;},a=small(k.image),b=small(this.last);
-      const p=cv.matFromArray(from.length,1,cv.CV_32FC2,from.flatMap(q=>[q[0]/4,q[1]/4])),q=new cv.Mat(),status=new cv.Mat(),err=new cv.Mat();
-      cv.calcOpticalFlowPyrLK(a,b,p,q,status,err,new cv.Size(21,21),2,this.criteria,0,1e-4);
-      const guess=from.map((_,i)=>[q.data32F[i*2]*4,q.data32F[i*2+1]*4]);for(const o of [a,b,p,q,status,err])o.delete();
-      const there=this.flow(k.image,this.last,from,guess),back=this.flow(this.last,k.image,there.to,from),good=ids.map((_,i)=>i).filter(i=>there.ok[i]&&back.ok[i]&&Math.hypot(back.to[i][0]-from[i][0],back.to[i][1]-from[i][1])<.7);
-      if(good.length<LEAST)return null;const c=this.pose({X:good.map(i=>X[i]),p:good.map(i=>there.to[i])},k.camera,LEAST);if(!c)return null;
-      if(!this.near(c,good.map(i=>X[i]))&&good.filter(i=>this.error(c,X[i],there.to[i])<this.slip).length<this.enough(good))return null;
-      const had=new Set(this.live.map(l=>l.id));for(const i of good)if(!had.has(ids[i])&&this.error(c,X[i],there.to[i])<this.slip)this.live.push({id:ids[i],at:there.to[i]});return c;
+      const p=cv.matFromArray(from.length,1,cv.CV_32FC2,from.flatMap(q=>[q[0]/4,q[1]/4])),q=looks?cv.matFromArray(from.length,1,cv.CV_32FC2,from.flatMap(q=>looks.to(q).map(v=>v/4))):new cv.Mat(),status=new cv.Mat(),err=new cv.Mat();
+      cv.calcOpticalFlowPyrLK(a,b,p,q,status,err,new cv.Size(21,21),2,this.criteria,looks?cv.OPTFLOW_USE_INITIAL_FLOW:0,1e-4);
+      let guess=from.map((_,i)=>[q.data32F[i*2]*4,q.data32F[i*2+1]*4]),c=null,good,there;for(const o of [a,b,p,q,status,err])o.delete();
+      const fits=(slip=this.slip)=>good.filter(i=>this.error(c,X[i],there.to[i])<slip).length;
+      for(let round=0;round<2;round++){
+        there=this.flow(k.image,this.last,from,guess);const back=this.flow(this.last,k.image,there.to,from);
+        good=ids.map((_,i)=>i).filter(i=>there.ok[i]&&back.ok[i]&&Math.hypot(back.to[i][0]-from[i][0],back.to[i][1]-from[i][1])<.7);
+        if(good.length<LEAST)return null;c=this.pose({X:good.map(i=>X[i]),p:good.map(i=>there.to[i])},c||k.camera,LEAST);if(!c)return null;
+        // In a room that is only roughly measured so far corners fit loosely: then the whole picture has to look the same too.
+        if(this.near(c,good.map(i=>X[i]))||fits()>=this.enough(good)||looks?.sure>.7&&fits(2*this.slip)>=Math.max(24,.65*good.length))break;
+        // Too few agree. The camera they give says where the others should be: look for all of them once more from there.
+        if(round)return null;guess=X.map(x=>this.project(c,x)||[-99,-99]);
+      }
+      if(!this.confirmed(c,k,fits(),good.length))return null;
+      const had=new Set(this.live.map(l=>l.id));for(const i of good)if(!had.has(ids[i])&&this.error(c,X[i],there.to[i])<2*this.slip)this.live.push({id:ids[i],at:there.to[i]});return c;
     }
     /** Find the camera again from what key frames looked like. */
     recognise(){
@@ -115,7 +149,7 @@
         const order=marks.slice().sort((a,b)=>this.guess?gap(eye(a.camera),eye(this.guess))-gap(eye(b.camera),eye(this.guess)):0),n=order.length,picks=new Set([order[0],order[1+this.lost%Math.max(1,n-1)],order[1+(this.lost*3+1)%Math.max(1,n-1)]]);
         for(const m of picks){
           if(!m)continue;const X=[],p=[];for(const [a,b] of this.pair({descriptors:m.descriptors,spots:m.X},now))if(a){X.push(a);p.push(b);}
-          if(X.length<12)continue;const c=this.pose({X,p},null,Math.max(12,.4*X.length));if(!c)continue;
+          if(X.length<12)continue;const c=this.pose({X,p},null,Math.max(12,.4*X.length));if(!c||!this.confirmed(c,null,X.filter((w,i)=>this.error(c,w,p[i])<this.slip).length,X.length))continue;
           this.live=[];this.recall(c,m);return c;
         }
         return null;
@@ -133,7 +167,7 @@
     }
     mark(image){
       if(this.camera&&this.map)this.recall(this.camera);
-      if(!this.map&&this.keys.length>=UNPLACED){const i=this.keys[0].n===this.hold?1:0,k=this.keys.splice(i,1)[0];k.image.delete();k.descriptors.delete();}
+      if(!this.map&&this.keys.length>=UNPLACED){const i=this.keys[0].n===this.hold?1:0;this.release(this.keys.splice(i,1)[0]);}
       const count=this.keys.length;this.frames={[this.n]:{}};this.key(this.n,image);const k=this.keys[count];
       k.ids=this.live.map(l=>l.id);k.at=this.live.map(l=>l.at);k.camera=this.camera;k.veil=this.veil||null;if(this.camera&&this.map)this.extend();
       // Older key frames are only needed for their pictures: keep those that see the scene from different places.
@@ -145,7 +179,7 @@
       const cv=this.cv,first=!this.map||this.map.serial!==map.serial;if(!map.quick)for(const m of this.map?.marks||[])m.descriptors.delete();
       const marks=map.quick?this.map.marks:map.marks.map(m=>{const d=new cv.Mat(m.descriptors.length/32,32,cv.CV_8UC1);d.data.set(m.descriptors);return {camera:m.camera,X:m.X,descriptors:d};});
       this.map={...map,marks};const at=new Map(map.cameras);
-      this.keys=this.keys.filter((k,i)=>{k.was=k.camera;k.camera=at.get(k.n)||null;if(!k.camera&&i<this.keys.length-12){k.image.delete();k.descriptors.delete();return false;}return true;});
+      this.keys=this.keys.filter((k,i)=>{k.was=k.camera;k.camera=at.get(k.n)||null;if(!k.camera&&i<this.keys.length-12){this.release(k);return false;}return true;});
       this.f=map.f;this.own.clear();
       // Key frames the mapper has not reached yet: where they are in the newer map.
       let near=null;for(const k of this.keys){
@@ -371,7 +405,7 @@
       }
     }
     drop(i){
-      const k=this.keys.splice(i,1)[0];k.image.delete();k.descriptors.delete();
+      const k=this.keys.splice(i,1)[0];this.release(k);
       for(const t of this.tracks)if(t.seen.size){t.seen=new Map([...t.seen].filter(([j])=>j!==i).map(([j,p])=>[j>i?j-1:j,p]));if(!t.seen.size)t.X=null;}
     }
     /** Give distinctive spots their place too, so the follower can recognise the room after looking away. */
@@ -680,7 +714,7 @@
       if(round?.sure>ROUND&&!round.rim?.sure&&!Surface.bandOf(Surface.cylinderFrom({...this.size,...round}),data.mask,data.width))round={...round,sure:.5};
       const stands=round?.sure>ROUND?this.stance(data,round):null;if(stands!==null)round={...round,read:round.tilt,tilt:stands,stood:true};const likely=round?.sure>ROUND?round.tilt:null;this.maybe=null;this.votes=0;
       const r=this.print.setMask({...data,likely});if(!r.outline)return this.out=r;
-      this.outline=r.outline;this.outline.sure=round?round.sure:null;this.outline.stands=round&&[round.axis[0]*Math.cos(round.tilt),round.axis[1]*Math.cos(round.tilt),Math.sin(round.tilt)];this.body=likely!==null&&!r.outline.quad?round:null;if(!this.body&&round&&round.sure>.1&&!r.outline.quad&&Surface.bandOf(Surface.cylinderFrom({...this.size,...round}),data.mask,data.width))this.maybe=round;this.anchor={n:this.home,m:[1,0,0,0,1,0]};this.traced=[];this.scale=this.sat=this.leant=null;this.pin=this.spot=null;this.first=this.heft(data);this.mask={mask:data.mask,width:data.width};
+      this.outline=r.outline;this.outline.sure=round?round.sure:null;this.outline.stands=round&&[round.axis[0]*Math.cos(round.tilt),round.axis[1]*Math.cos(round.tilt),Math.sin(round.tilt)];this.body=likely!==null&&!r.outline.quad?round:null;if(!this.body&&round&&round.sure>.1&&!r.outline.quad&&Surface.bandOf(Surface.cylinderFrom({...this.size,...round}),data.mask,data.width))this.maybe=round;this.anchor={n:this.home,m:[1,0,0,0,1,0]};this.traced=[];this.scale=this.sat=this.leant=null;this.pin=this.spot=null;this.first=this.heft(data);this.tones=this.shades(this.follower.keys.find(k=>k.n===this.home)?.image,data.mask,data.width);this.mask={mask:data.mask,width:data.width};
       // A design belongs on the side of a cup, not over its opening.
       const cup=this.body||this.maybe,rim=cup?.rim;this.rim=rim||null;
       // What was tapped is no opening: the seat of a chair can look like one.
@@ -794,6 +828,18 @@
       const m=this.carry(key.n)||this.where;if(!m)return null;const [x,y]=this.outline.point,p=[(m[0]*x+m[1]*y+m[2])/this.size.width,(m[3]*x+m[4]*y+m[5])/this.size.height];
       if(p.some(v=>v<.06||v>.94))return null;this.asked=key.n;this.asking=true;return {n:key.n,point:{x:p[0],y:p[1]}};
     }
+    /** Whether what was outlined after a loss is as light and dark as the tapped object. Beside it may stand another. */
+    alike(n,mask,wide){
+      const now=this.shades(this.follower.keys.find(k=>k.n===n)?.image,mask,wide);if(!now||!this.tones)return true;
+      const off=this.tones.map((v,i)=>now[i]-v),mid=off.reduce((s,v)=>s+v,0)/off.length;          // the phone may have changed its exposure
+      return Math.abs(mid)<45&&off.reduce((s,v)=>s+Math.abs(v-mid),0)/off.length+.35*Math.abs(mid)<22;
+    }
+    /** Nine steps from the darkest to the lightest grey inside an outline, or null. */
+    shades(image,mask,wide){
+      if(!image)return null;const high=mask.length/wide,v=[],step=Math.max(1,Math.round(Math.sqrt(mask.length/2e4)));
+      for(let y=0;y<high;y+=step)for(let x=0;x<wide;x+=step)if(mask[y*wide+x])v.push(image.ucharPtr(Math.min(image.rows-1,(y+.5)*image.rows/high|0),Math.min(image.cols-1,(x+.5)*image.cols/wide|0))[0]);
+      if(v.length<40)return null;v.sort((a,b)=>a-b);return [.1,.2,.3,.4,.5,.6,.7,.8,.9].map(q=>v[v.length*q|0]);
+    }
     /** The outline asked for. `mask` is null when none was found. */
     outlined({n,mask,wide}){
       this.asking=false;if(!mask||!this.outline)return;
@@ -802,7 +848,7 @@
       const m=this.carry(n)||this.where,sure=!!this.carry(n),now=this.heft({mask,width:wide}),was=this.first;
       if(m&&now&&was){
         // Keep the turn from the surroundings and take size and place from the outline.
-        if(!sure){const s=Math.sqrt(was.area)*Math.hypot(m[0],m[3]),x=m[0]*was.x+m[1]*was.y+m[2],y=m[3]*was.x+m[4]*was.y+m[5];if(Math.hypot(now.x-x,now.y-y)>.8*s||now.cut)return;}
+        if(!sure){const s=Math.sqrt(was.area)*Math.hypot(m[0],m[3]),x=m[0]*was.x+m[1]*was.y+m[2],y=m[3]*was.x+m[4]*was.y+m[5];if(Math.hypot(now.x-x,now.y-y)>.8*s||now.cut||!this.alike(n,mask,wide))return;}
         const newer=n>=this.anchor.n,k=Math.sqrt(now.area/was.area),stands=this.body&&!now.cut&&roundness(this.cv,mask,wide,this.size.width),b=this.body?.axis;
         // Something round shows by itself how it stands. What lies far behind it turns differently.
         const turn=stands?.sure>.4?Math.atan2(b[0]*stands.axis[1]-b[1]*stands.axis[0],b[0]*stands.axis[0]+b[1]*stands.axis[1]):Math.atan2(m[3],m[0]),like=k/Math.hypot(m[0],m[3]);
