@@ -58,11 +58,15 @@ function cover(){
 
 function glide(){
   // The camera moves the design by 2 a picture. In picture 3 a better measurement puts it 40 to the right.
-  const {Settle}=require(path.join(web,'phone-overlay.js')),settle=new Settle(),seen=[];
-  for(let i=0;i<24;i++){const x=2*i+(i>2?40:0);seen.push(settle.ease(Float32Array.from([x,0,0,0,0,0,1]),i>2?'b':'a')[0]);}
+  const {Settle}=require(path.join(web,'phone-overlay.js')),settle=new Settle(),seen=[],N=100;
+  // In a picture 2 wide, 1 step in the drawing is 1 step in the picture.
+  for(let i=0;i<N;i++){const x=2*i+(i>2?40:0);seen.push(settle.ease(Float32Array.from([x,0,0,0,0,0,1]),i>2?'b':'a',null,[1,0,2,0,1,0],[2,2])[0]);}
   assert.deepEqual(seen.slice(0,3),[0,2,4],'the camera shows at once');
-  const steps=seen.slice(1).map((v,i)=>v-seen[i]);assert(Math.max(...steps)<16&&Math.min(...steps)>0,'no jump and no step back');
-  assert(Math.abs(seen.at(-1)-86)<.5,'and it arrives');
+  const steps=seen.slice(1).map((v,i)=>v-seen[i]);
+  assert(Math.abs(steps[2]-2)<.5,'at a correction the design rides along with the camera and does not stand still or jump');
+  assert(Math.max(...steps)<4&&Math.min(...steps)>1.9,'the correction is spread too thin to be seen');
+  assert(Math.max(...steps.slice(1).map((v,i)=>Math.abs(v-steps[i])))<.6,'and starts and ends gently');
+  assert(Math.abs(seen.at(-1)-2*(N-1)-40)<.5,'and it arrives');
 }
 
 async function main(){

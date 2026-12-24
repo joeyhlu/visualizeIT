@@ -22,6 +22,7 @@
   const FEW=130;                              // corners used to find the first cameras
   const VIEWS=8;                              // outlines used for the shape
   const COAST=60;                             // frames a design moves on with the picture around it while the camera's place is lost
+  const TREMBLE=.004;              // how far the print may jump against the picture around it, per frame, in object sizes
   const ASTRAY=.15;                           // how far, as a share of its size, a guess may be from where the object was last outlined
   const CHECK=15;                             // frames between outlines that check where a round thing is once the room carries it
   const ROUND=.6;                             // how sure the outline must be before a thing is taken for round at once
@@ -627,7 +628,7 @@
     constructor(cv,send){this.cv=cv;this.send=send;this.print=new PhoneTracker.Tracker(cv);this.follower=null;this.corrected=0;this.based=null;this.reset();}
     reset(){this.follower?.close();this.follower=null;this.print.reset();this.map=null;this.clear();this.send({type:'reset'});}
     /** Forget the object, not the room. */
-    clear(){Object.assign(this,{outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,apart:0,moved:false,gain:1,lean:[0,0],before:null,fit:null,body:null,drum:null,kept:null,where:null,doubt:0});}
+    clear(){Object.assign(this,{outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,apart:0,moved:false,gain:1,lean:[0,0],before:null,fit:null,body:null,drum:null,kept:null,where:null,doubt:0,steps:null,mean:null,tremble:0,trembles:false});}
     close(){this.follower?.close();this.follower=null;this.print.close();}
     /** Drop the object but stay in the room. */
     forget(){if(!this.follower)return this.reset();this.print.reset();this.clear();if(this.map)this.map.shape=null;this.send({type:'forget'});}
@@ -654,9 +655,9 @@
       let round=roundness(this.cv,data.mask,data.width,this.size.width);
       // Round things have a straight part to put a design on. Without one it is something else, such as a shirt.
       if(round?.sure>ROUND&&!round.rim?.sure&&!Surface.bandOf(Surface.cylinderFrom({...this.size,...round}),data.mask,data.width))round={...round,sure:.5};
-      const likely=round?.sure>ROUND?round.tilt:null;this.maybe=null;this.votes=0;
+      const stands=round?.sure>ROUND?this.stance(data,round):null;if(stands!==null)round={...round,read:round.tilt,tilt:stands,stood:true};const likely=round?.sure>ROUND?round.tilt:null;this.maybe=null;this.votes=0;
       const r=this.print.setMask({...data,likely});if(!r.outline)return this.out=r;
-      this.outline=r.outline;this.outline.sure=round?round.sure:null;this.outline.stands=round&&[round.axis[0]*Math.cos(round.tilt),round.axis[1]*Math.cos(round.tilt),Math.sin(round.tilt)];this.body=likely!==null&&!r.outline.quad?round:null;if(!this.body&&round&&round.sure>.1&&!r.outline.quad&&Surface.bandOf(Surface.cylinderFrom({...this.size,...round}),data.mask,data.width))this.maybe=round;this.anchor={n:this.home,m:[1,0,0,0,1,0]};this.traced=[];this.scale=this.sat=null;this.pin=this.spot=null;this.first=this.heft(data);this.mask={mask:data.mask,width:data.width};
+      this.outline=r.outline;this.outline.sure=round?round.sure:null;this.outline.stands=round&&[round.axis[0]*Math.cos(round.tilt),round.axis[1]*Math.cos(round.tilt),Math.sin(round.tilt)];this.body=likely!==null&&!r.outline.quad?round:null;if(!this.body&&round&&round.sure>.1&&!r.outline.quad&&Surface.bandOf(Surface.cylinderFrom({...this.size,...round}),data.mask,data.width))this.maybe=round;this.anchor={n:this.home,m:[1,0,0,0,1,0]};this.traced=[];this.scale=this.sat=this.leant=null;this.pin=this.spot=null;this.first=this.heft(data);this.mask={mask:data.mask,width:data.width};
       // A design belongs on the side of a cup, not over its opening.
       const cup=this.body||this.maybe,rim=cup?.rim;this.rim=rim||null;
       if(this.rim&&!this.body){const [x,y]=rim.at,[a,b]=rim.axis,k=data.width/this.size.width,side=data.mask.slice();for(let i=0;i<side.length;i++)if((i%data.width/k-x)*a+(Math.floor(i/data.width)/k-y)*b<0)side[i]=0;this.mask.side=side;}
@@ -674,12 +675,27 @@
       // Tells the drawing apart from the camera's movement when the place itself was corrected.
       const base=`${out.by}|${this.map?.serial}`;if(out.valid&&(this.based?.base!==base||this.based.map!==this.map||this.based.fit!==this.fit)){this.based={base,map:this.map,fit:this.fit};this.corrected++;out.flow=this.passed(out);}out.corrected=this.corrected;if(out.valid){out.gain=this.light(frame.gray,out);out.lean=this.lean;}return out;
     }
+    /** Whether the print, taken over some frames, has the tapped spot somewhere else than `other`. Trembling print is
+     *  still right on average, and a first guess that is far from it is worse. */
+    apartFrom(r,other){
+      const p=r?.valid&&this.at(r,this.outline.point),q=p&&this.at(other,this.outline.point);
+      if(q){const d=[p[0]-q[0],p[1]-q[1]],m=this.mean;this.mean=m?m.map((v,i)=>v+(d[i]-v)*.2):d;}
+      return !!this.mean&&!!r?.valid&&Math.hypot(...this.mean)>.06*Math.sqrt(this.first.area);
+    }
+    /** On faint print the print alone trembles. Its place is then compared with how the picture around it moved. */
+    shaky(r){
+      if(!r?.valid){this.steps=null;return this.trembles=this.tremble>(this.trembles?.3:1)*TREMBLE;}
+      const n=this.follower.n,[x0,y0,x1,y1]=this.outline.box,g=Surface.fromSpec(r.surface),at=[[.3,.3],[.7,.3],[.7,.7],[.3,.7]].map(([a,b])=>{const uv=g.lift(x0+a*(x1-x0),y0+b*(y1-y0),g.start),p=uv&&g.project(uv,r.state);return p&&[p[0],p[1]];}),old=this.steps;
+      if(!at.every(Boolean))return this.trembles=this.tremble>(this.trembles?.3:1)*TREMBLE;this.steps={n,at};
+      if(old?.n===n-1){const m=this.passed(r);if(m){const off=Math.max(...at.map((p,i)=>{const [x,y]=old.at[i];return Math.hypot(m[0]*x+m[1]*y+m[2]-p[0],m[3]*x+m[4]*y+m[5]-p[1]);}))/Math.sqrt((x1-x0)*(y1-y0));this.tremble+=(Math.min(.1,off)-this.tremble)*.35;}}
+      return this.trembles=this.tremble>(this.trembles?.3:1)*TREMBLE;
+    }
     /** How the picture around the design was turned, scaled and shifted since the frame before, or null. */
     passed(out){
       const box=this.around(out),f=this.follower;return box&&f?this.drift(new Map(f.live.filter(l=>l.was).map(l=>[l.id,l.was])),box,f.live):null;
     }
     /** A newer map from the mapper. */
-    use(map){if(!this.follower)return;if(map.shape&&map.shape.home!==this.home)map={...map,shape:null,ask:null};this.follower.use(map);if(this.map&&this.map.serial!==map.serial){this.moved=false;this.apart=0;this.agreed=0;}this.map=map;if(map.ask&&this.waiting.length<4)this.waiting.push(map.ask);}
+    use(map){if(!this.follower)return;if(map.shape&&map.shape.home!==this.home)map={...map,shape:null,ask:null};this.follower.use(map);if(this.map&&this.map.serial!==map.serial){this.moved=false;this.apart=0;this.agreed=0;}this.map=map;if(map.ask&&this.waiting.length<4)this.waiting.push(map.ask);this.settleLean();}
     /** The key frame to outline next, {n,point}, or null. Until the shape is known this is the newest one:
      *  its outline shows where a plain object is now, and later gives the shape. Every one must be answered
      *  with outlined() before the next is asked for. */
@@ -707,7 +723,7 @@
         const z=stands?.sure>.6?wide2(stands)/wide2(this.body):0,long=z&&Math.exp(stands.x[6]-this.body.x[6]),fair=z/k>.8&&z/k<1.25&&!was.cut&&long>.6&&long<1.2;    // an outline that takes in the foot of a glass, or half of it, says nothing
         if(fair&&newer){
           const from=both?this.body.rim.at:this.body.low,to=both?stands.rim.at:stands.low,c=z*Math.cos(turn),q=z*Math.sin(turn);
-          this.anchor={n,fixed:true,lean:both?stands.tilt-this.body.tilt:0,m:[c,-q,to[0]-c*from[0]+q*from[1],q,c,to[1]-q*from[0]-c*from[1]]};this.origin=null;
+          this.anchor={n,fixed:true,lean:both?stands.tilt-(this.body.read??this.body.tilt):0,m:[c,-q,to[0]-c*from[0]+q*from[1],q,c,to[1]-q*from[0]-c*from[1]]};this.origin=null;
         }else if(newer&&like>.6&&like<1.6&&!now.cut&&!was.cut){const c=k*Math.cos(turn),q=k*Math.sin(turn);this.anchor={n,m:[c,-q,now.x-c*was.x+q*was.y,q,c,now.y-q*was.x-c*was.y]};this.origin=null;}
         else if(!(like>.5&&like<2)&&!now.cut)return;       // something else was outlined
       }
@@ -736,6 +752,9 @@
     }
     choose(r,room=this.scene()){
       this.watchHand(r,room);this.trace(r);if(this.moved)return r?.valid?{...r,by:'print'}:this.answer(null,'searching');
+      // The print leads from the first moment, when the lean was only a guess. With a better one its surface is wrong.
+      const bent=this.body?.stood&&r?.valid&&r.surface.kind==='cylinder'&&Math.abs(Math.asin(Math.max(-1,Math.min(1,r.surface.start[7])))-this.body.tilt)>.1;
+      if(this.shaky(r)||bent){const other=room?.state&&!room.rough?room:this.map&&this.follower.camera?this.guess():null;if(other?.state&&!this.apartFrom(r,other))r=null;}
       if(room&&!room.rough&&r?.valid&&this.agreed<AGREED&&this.map.shape.views<5&&!this.map.shape.sure){
         // The print is right while it lasts. The room takes over once both say the same,
         // or once the object's shape is known from many sides.
@@ -787,6 +806,30 @@
       if(this.anchor.n!==this.home||!this.first)return false;const m=this.carry(),[x,y]=this.outline.point,p=m&&this.at(board,[x,y]);
       return !!p&&Math.hypot(p[0]-m[0]*x-m[1]*y-m[2],p[1]-m[3]*x-m[4]*y-m[5])>.35*Math.sqrt(this.first.area);
     }
+    /** How far something round leans away in the tapped picture, from the table it stands on, or null. The table is
+     *  often known before the tap. One outline can be 30 degrees out, and the design then starts out squashed. */
+    stance({mask,width},round){
+      const c=this.follower.keys.find(k=>k.n===this.home)?.camera||(this.stood?.serial===this.map?.serial?this.stood?.camera:null);if(!c||!this.map)return null;
+      const size={...this.size,f:this.map.f},k=size.width/width,b=[1e9,1e9,-1e9,-1e9],spots=[],near=[];for(let i=0;i<mask.length;i++)if(mask[i]>0){const x=i%width*k,y=Math.floor(i/width)*k;b[0]=Math.min(b[0],x);b[1]=Math.min(b[1],y);b[2]=Math.max(b[2],x);b[3]=Math.max(b[3],y);}
+      const span=b[2]-b[0],foot=[(b[0]+b[2])/2,b[3]];
+      for(const X of this.map.X.values()){
+        const p=spot(size,c,X);if(!p||p[0]<0||p[1]<0||p[0]>=size.width||p[1]>=size.height)continue;const q=see(c,X);if(p[0]>b[0]-.3*span&&p[0]<b[2]+.3*span&&p[1]>b[1])near.push(q[2]);
+        if(p[1]>b[1]+.5*(b[3]-b[1])&&!(mask[Math.min(mask.length/width-1,Math.round(p[1]/k))*width+Math.min(width-1,Math.round(p[0]/k))]>0))spots.push({q,w:1/(1+((p[0]-foot[0])**2+(p[1]-foot[1])**2)/(1.5*span)**2)});
+      }
+      if(spots.length<25||near.length<5)return null;spots.sort((x,y)=>y.w-x.w).splice(200);
+      // The table is square to the axis, so only its lean and its height are open. Most corners near the foot lie on it.
+      const reach=.02*median(near),[u,v]=round.axis,all=spots.reduce((s,x)=>s+x.w,0),found=[];
+      for(let t=.08;t<1.4;t+=.044){
+        const y=Math.cos(t),z=Math.sin(t),h=spots.map(({q,w})=>[(u*q[0]+v*q[1])*y+q[2]*z,w]).sort((x,y)=>x[0]-y[0]);let most=0,from=0;
+        for(const [d] of h){while(h[from][0]<d-reach)from++;let s=0;for(let i=from;i<h.length&&h[i][0]<d+reach;i++)s+=h[i][1]*(1-((h[i][0]-d)/reach)**2);if(s>most)most=s;}found.push([most/all,t]);
+      }
+      found.sort((x,y)=>y[0]-x[0]);const [best,lean]=found[0],next=found.find(q=>Math.abs(q[1]-lean)>.21)[0];return best>.25&&best>1.5*next?lean:null;
+    }
+    /** Read the lean again from a newer map, until the shape itself is measured. */
+    settleLean(){
+      if(!this.body||!this.mask||this.map.shape&&!this.map.shape.rough||this.body.stood)return;const t=this.stance(this.mask,this.body);if(t===null)return;
+      this.body={...this.body,read:this.body.read??this.body.tilt,tilt:t,stood:true};this.drum=this.board=null;
+    }
     /** The body of something that looks round, as far as one picture shows it, or null. */
     barrel(tilt=null){
       const b=this.body;if(!b)return null;const focal=this.map?.f||Surface.FOCAL*Math.max(this.size.width,this.size.height);
@@ -796,8 +839,8 @@
     /** How far a round thing leans away in the tapped picture, from the flat side that fits its print best. One
      *  outline can be far out: a dark or clear bottom looks more bowed than it is. Null without enough print. */
     leaning(c){
-      const s=this.map.shape;if(!this.body||s?.kind!=='flat'||!(s.notes.inside>=30&&s.notes.known&&s.notes.flat>.5))return null;
-      const n=s.data.n,[x,y,z]=[0,1,2].map(i=>c[i*3]*n[0]+c[i*3+1]*n[1]+c[i*3+2]*n[2]),[a,b]=this.body.axis;return Math.abs(z)<.3?null:Math.max(0,Math.min(1.02,Math.atan(-(a*x+b*y)/z)));
+      if(this.body?.stood)return this.body.tilt;const s=this.map.shape;if(!this.body||s?.kind!=='flat'||!(s.notes.inside>=30&&s.notes.known&&s.notes.flat>.5))return null;
+      const n=s.data.n,[x,y,z]=[0,1,2].map(i=>c[i*3]*n[0]+c[i*3+1]*n[1]+c[i*3+2]*n[2]),[a,b]=this.body.axis;return Math.abs(z)<.3?null:.5*this.body.tilt+.5*Math.max(0,Math.min(1.02,Math.atan(-(a*x+b*y)/z)));
     }
     /** Remember where the print had the tapped spot, for when the print is lost. */
     trace(r){
@@ -834,17 +877,19 @@
         const {mask,width}=this.mask,o=this.outline,e=eye(c),k=width/size.width,tall=mask.length/width,all=[],inside=[];
         for(const X of this.map.X.values()){const p=spot(size,c,X);if(!p||p[0]<0||p[1]<0||p[0]>=size.width||p[1]>=size.height)continue;all.push([p,X]);const i=Math.round(p[1]*k),j=Math.round(p[0]*k);if(i<tall&&j<width&&mask[i*width+j]>0)inside.push([p,X]);}
         const {depth:found,sharp}=distance(all,inside,o,X=>gap(X,e));if(!found)return null;const near=this.nearer(c,found);const off=near.off,depth=sharp&&!near.traced?found:near.depth,v=beam(size,c,o.point),n=[c[6],c[7],c[8]],b=o.box;
-        const known=this.leaning(c),drum=this.barrel(known);
+        const known=this.leaning(c),first=this.leant===null,drum=this.barrel(known??this.leant);
         if(drum){
           // The same, for something that looks round: its body at that distance.
           const turn=q=>[0,1,2].map(i=>c[i]*q[0]+c[3+i]*q[1]+c[6+i]*q[2]);
           const stand=drum=>{const s=drum.start,far=depth/(1-drum.radius);return {kind:'round',leans:!!this.map.shape,off,serial,map:this.map,few:all.length<30,from:this.anchor.n,camera:c,axis:this.body.axis,data:{P:turn([s[9],s[10],s[11]]).map((v,i)=>e[i]+v*far),d:turn([s[1],s[4],s[7]]),r:drum.radius*far,k:0}};};
           this.board=stand(drum);
           // One outline says little about how far it leans. The way its print went says more, when that is clear.
-          const seen=known===null?this.traced.filter(q=>q.camera&&q.serial===serial):[];if(seen.length>2){
+          const seen=known===null&&first?this.traced.filter(q=>q.camera&&q.serial===serial):[];if(seen.length>2){
             const miss=b=>median(seen.map(q=>{const r=place(size,b,c,q.camera),p=r?.state&&this.at(r,o.point);return p?Math.hypot(p[0]-q.at[0],p[1]-q.at[1]):1e3;}));let best=miss(this.board);best=best>.06*Math.sqrt(this.first.area)?.35*best:0;
-            for(let i=0;i<=5;i++){const b=stand(this.barrel(i*.2)),d=miss(b);if(d<best){best=d;this.board=b;}}
+            for(let i=-5;i<=2;i++){const b=stand(this.barrel(Math.max(.1,this.body.tilt+i*.1))),d=miss(b);if(d<best){best=d;this.board=b;this.leant=Math.max(.1,this.body.tilt+i*.1);}}
           }
+          // Looked for once. Trying again with every map would bend the design to and fro.
+          this.leant??=known??this.body.tilt;
           return off>ASTRAY?null:place(size,this.board,c,this.follower.camera);
         }
         this.board={kind:'flat',leans:!!this.map.shape,off,serial,map:this.map,few:all.length<30,from:this.anchor.n,camera:c,axis:o.axis,data:{n,d:dot(n,v.map((q,i)=>e[i]+q*depth))},corners:[[b[0],b[1]],[b[2],b[1]],[b[2],b[3]],[b[0],b[3]]].map(([x,y])=>[.85*x+.15*(b[0]+b[2])/2,.85*y+.15*(b[1]+b[3])/2])};

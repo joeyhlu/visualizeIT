@@ -93,8 +93,10 @@ How the design is made to look right:
   through. The design is otherwise opaque by default.
 - **No holes.** Outlines of boxes and books often miss a piece of the print. When the
   rest is nearly the full simple shape, the bites are filled (`whole`).
-- **No jumps.** When a better measurement moves the design, that correction alone is
-  eased in (`Settle`). The camera's own movement always shows at once.
+- **No wobble.** The map is corrected about once a second. That correction alone glides
+  in over a second or so (`Settle`), and rides along with the picture meanwhile
+  (`flow`). The camera's own movement always shows at once. Print that trembles against
+  the picture around it is not followed (`shaky`).
 - **Short losses.** For up to two seconds the design moves on with the picture
   around it (`coast`), then the object is looked for by its outline. The same bridges
   a doubtful picture or two while the shape is still being measured.
