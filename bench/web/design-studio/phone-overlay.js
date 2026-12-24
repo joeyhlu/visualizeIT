@@ -120,18 +120,38 @@ void main(){
     return new Float32Array(out);
   }
 
-  /** The shape of the object is measured better as more sides are seen. The design then takes its new place within a few
-   *  frames and not in one jump. Only that correction is eased: the camera's own movement always shows at once. */
+  /** The shape of the object is measured better as more sides are seen, about once a second. The design then glides to
+   *  its new place, too slowly to be seen as a wobble, and starts and ends the glide gently. Only that correction is
+   *  eased: the camera's own movement always shows at once. What is left of it sticks to the object meanwhile. */
+  const GLIDE=.075;                // how quickly, per frame of a 30 a second camera
   class Settle {
-    constructor(){this.last=this.off=null;this.key=null;}
-    ease(mesh,key){
-      if(this.key!==null&&this.key!==key&&this.last?.length===mesh.length){
-        const n=mesh.length/7,off=this.off&&this.off.length===2*n?this.off:new Float32Array(2*n);for(let i=0;i<n;i++){off[2*i]=this.last[7*i]-mesh[7*i];off[2*i+1]=this.last[7*i+1]-mesh[7*i+1];}this.off=off;
+    constructor(){this.last=this.raw=this.off=this.speed=this.key=this.time=null;}
+    /** `key` changes whenever the place was corrected. `now` is in milliseconds, or left out for one frame at a time.
+     *  `flow` is how the picture moved since the frame before, for a picture of `size`: without it the design would
+     *  stand still on the screen for one frame at every correction while the camera moves on. */
+    ease(mesh,key,now=null,flow=null,size=[1,1]){
+      const n=mesh.length/7,frames=now===null||this.time===null?1:Math.max(.2,Math.min(4,(now-this.time)*.03)),fits=this.last?.length===mesh.length;this.time=now;
+      if(!fits)this.off=null;
+      if(fits&&this.key!==null&&this.key!==key){
+        this.speed=this.off?this.speed:new Float32Array(2*n);this.off=new Float32Array(2*n);const [w,h]=size,m=flow||[1,0,0,0,1,0];
+        for(let i=0;i<n;i++){const x=(this.last[7*i]+1)/2*w,y=(1-this.last[7*i+1])/2*h;this.off[2*i]=(m[0]*x+m[1]*y+m[2])/w*2-1-mesh[7*i];this.off[2*i+1]=1-(m[3]*x+m[4]*y+m[5])/h*2-mesh[7*i+1];}
+      }else if(this.off){
+        const m=moved(this.raw,mesh);if(m)for(const a of [this.off,this.speed])for(let i=0;i<n;i++){const x=a[2*i],y=a[2*i+1];a[2*i]=m[0]*x+m[1]*y;a[2*i+1]=m[2]*x+m[3]*y;}
       }
-      this.key=key;if(this.off?.length*7!==mesh.length*2)this.off=null;
-      if(this.off){let most=0;for(let i=0;i<this.off.length;i++){this.off[i]*=.72;most=Math.max(most,Math.abs(this.off[i]));}for(let i=0,n=mesh.length/7;i<n;i++){mesh[7*i]+=this.off[2*i];mesh[7*i+1]+=this.off[2*i+1];}if(most<.001)this.off=null;}
+      this.key=key;this.raw=mesh.slice();
+      if(this.off){
+        // A spring that never swings past its rest.
+        const e=Math.exp(-GLIDE*frames);let most=0;for(let i=0;i<2*n;i++){const o=this.off[i],b=this.speed[i]+GLIDE*o;this.off[i]=(o+b*frames)*e;this.speed[i]=(this.speed[i]-GLIDE*b*frames)*e;most=Math.max(most,Math.abs(this.off[i]));}
+        for(let i=0;i<n;i++){mesh[7*i]+=this.off[2*i];mesh[7*i+1]+=this.off[2*i+1];}if(most<.0005)this.off=null;
+      }
       this.last=mesh;return mesh;
     }
+  }
+  /** How the picture of the design was turned and scaled between two frames, as a 2 by 2 matrix, or null. */
+  function moved(from,to){
+    const n=from.length/7;let ax=0,ay=0,bx=0,by=0;for(let i=0;i<n;i++){ax+=from[7*i];ay+=from[7*i+1];bx+=to[7*i];by+=to[7*i+1];}ax/=n;ay/=n;bx/=n;by/=n;
+    let xx=0,xy=0,yy=0,ux=0,uy=0,vx=0,vy=0;for(let i=0;i<n;i++){const x=from[7*i]-ax,y=from[7*i+1]-ay,u=to[7*i]-bx,v=to[7*i+1]-by;xx+=x*x;xy+=x*y;yy+=y*y;ux+=u*x;uy+=u*y;vx+=v*x;vy+=v*y;}
+    const d=xx*yy-xy*xy;if(!(d>1e-3*(xx+yy)**2))return null;const m=[(ux*yy-uy*xy)/d,(uy*xx-ux*xy)/d,(vx*yy-vy*xy)/d,(vy*xx-vx*xy)/d],size=m[0]*m[3]-m[1]*m[2];return size>.7&&size<1.4&&m.every(v=>Math.abs(v)<1.4)?m:null;
   }
   class Painter {
     constructor(){

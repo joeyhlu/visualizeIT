@@ -43,7 +43,7 @@
       const before=this.last;
       if(before&&this.live.length){
         const from=this.live.map(l=>l.at),there=this.flow(before,image,from),back=this.flow(image,before,there.to,from);
-        this.live=this.live.filter((l,i)=>{l.at=there.to[i];return there.ok[i]&&back.ok[i]&&Math.hypot(back.to[i][0]-from[i][0],back.to[i][1]-from[i][1])<.7;});
+        this.live=this.live.filter((l,i)=>{l.was=from[i];l.at=there.to[i];return there.ok[i]&&back.ok[i]&&Math.hypot(back.to[i][0]-from[i][0],back.to[i][1]-from[i][1])<.7;});
       }
       this.last=image;before?.delete();this.locate();
       const key=this.keys.at(-1);let fresh=!key||wanted;
@@ -624,7 +624,7 @@
   /** What the page talks to. Same calls and answers as phone-tracker.js.
    *  `send` hands work to the mapper: {type:'begin'|'forget'|'key'|'spot'|'tap'|'outline'|'reset', ...}. */
   class Live {
-    constructor(cv,send){this.cv=cv;this.send=send;this.print=new PhoneTracker.Tracker(cv);this.follower=null;this.reset();}
+    constructor(cv,send){this.cv=cv;this.send=send;this.print=new PhoneTracker.Tracker(cv);this.follower=null;this.corrected=0;this.based=null;this.reset();}
     reset(){this.follower?.close();this.follower=null;this.print.reset();this.map=null;this.clear();this.send({type:'reset'});}
     /** Forget the object, not the room. */
     clear(){Object.assign(this,{outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,apart:0,moved:false,gain:1,lean:[0,0],before:null,fit:null,body:null,drum:null,kept:null,where:null,doubt:0});}
@@ -670,7 +670,13 @@
       const sure=this.scene();let r=null;
       if(!sure&&!(this.print.lost&&this.follower.map&&this.follower.n%3)||!this.print.lost&&this.print.state)r=this.print.update(frame);
       if(r?.valid&&this.keyed!==null){const tap=this.at(r,this.outline.point);if(tap)this.send({type:'spot',n:this.keyed,tap});}
-      const chosen=this.choose(r,sure);if(chosen.valid&&['room','guess','nearby'].includes(chosen.by))this.keep(chosen);const out=this.out=this.fitted(chosen);out.key=this.keyed;if(out.valid){out.gain=this.light(frame.gray,out);out.lean=this.lean;}return out;
+      const chosen=this.choose(r,sure);if(chosen.valid&&['room','guess','nearby'].includes(chosen.by))this.keep(chosen);const out=this.out=this.fitted(chosen);out.key=this.keyed;
+      // Tells the drawing apart from the camera's movement when the place itself was corrected.
+      const base=`${out.by}|${this.map?.serial}`;if(out.valid&&(this.based?.base!==base||this.based.map!==this.map||this.based.fit!==this.fit)){this.based={base,map:this.map,fit:this.fit};this.corrected++;out.flow=this.passed(out);}out.corrected=this.corrected;if(out.valid){out.gain=this.light(frame.gray,out);out.lean=this.lean;}return out;
+    }
+    /** How the picture around the design was turned, scaled and shifted since the frame before, or null. */
+    passed(out){
+      const box=this.around(out),f=this.follower;return box&&f?this.drift(new Map(f.live.filter(l=>l.was).map(l=>[l.id,l.was])),box,f.live):null;
     }
     /** A newer map from the mapper. */
     use(map){if(!this.follower)return;if(map.shape&&map.shape.home!==this.home)map={...map,shape:null,ask:null};this.follower.use(map);if(this.map&&this.map.serial!==map.serial){this.moved=false;this.apart=0;this.agreed=0;}this.map=map;if(map.ask&&this.waiting.length<4)this.waiting.push(map.ask);}
@@ -925,8 +931,12 @@
     }
     /** Remember where the design is in this frame. */
     keep(out){
-      const f=this.follower;if(f.n-(this.kept?.n??-99)<4||f.live.length<LEAST)return;const g=Surface.fromSpec(out.surface),o=this.outline.box,at=[[0,0],[1,0],[1,1],[0,1]].map(([a,b])=>{const uv=g.lift(o[0]+(.2+.6*a)*(o[2]-o[0]),o[1]+(.2+.6*b)*(o[3]-o[1]),g.start);return uv&&g.project(uv,out.state);}).filter(Boolean);
-      if(at.length<2)return;const x=at.map(p=>p[0]),y=at.map(p=>p[1]);this.kept={n:f.n,surface:out.surface,state:out.state,from:new Map(f.live.map(l=>[l.id,l.at])),box:[Math.min(...x),Math.min(...y),Math.max(...x),Math.max(...y)]};
+      const f=this.follower;if(f.n-(this.kept?.n??-99)<4||f.live.length<LEAST)return;const box=this.around(out);if(box)this.kept={n:f.n,surface:out.surface,state:out.state,from:new Map(f.live.map(l=>[l.id,l.at])),box};
+    }
+    /** The part of the picture where the object is, by the design's place. */
+    around(out){
+      const g=Surface.fromSpec(out.surface),o=this.outline.box,at=[[0,0],[1,0],[1,1],[0,1]].map(([a,b])=>{const uv=g.lift(o[0]+(.2+.6*a)*(o[2]-o[0]),o[1]+(.2+.6*b)*(o[3]-o[1]),g.start);return uv&&g.project(uv,out.state);}).filter(Boolean);
+      if(at.length<2)return null;const x=at.map(p=>p[0]),y=at.map(p=>p[1]);return [Math.min(...x),Math.min(...y),Math.max(...x),Math.max(...y)];
     }
     at(r,[x,y]){const f=Surface.fromSpec(r.surface),uv=f.lift(x,y,f.start),p=uv&&f.project(uv,r.state);return p?[p[0],p[1]]:null;}
     answer(state,reason,room=null,by=null){

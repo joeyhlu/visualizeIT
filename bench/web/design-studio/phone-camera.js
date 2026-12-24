@@ -442,7 +442,7 @@
       if(!placed||placed.outline.key!==state.frame.frameId||(placed.surface.spec!==shape&&JSON.stringify(placed.surface.spec)!==JSON.stringify(shape)))
         {if(placed?.outline.key!==state.frame.frameId)settle=new Overlay.Settle();placed=new Overlay.Placement(root.PhoneSurface.fromSpec(shape),{...trackingResult.outline,key:state.frame.frameId});placed.serial=++placedSerial;}
       painter.begin(scene.width,scene.height);if(lamp?.relief)painter.under(scene);
-      if(confirmed&&appliedByUser)painter.draw('design',settle.ease(Overlay.designMesh(placed,where,w,h,placement,artBounds),placed.serial),{mask:'mask',light:gain,lean,scene:lamp,opacity:placement.opacity/100});
+      if(confirmed&&appliedByUser)painter.draw('design',settle.ease(Overlay.designMesh(placed,where,w,h,placement,artBounds),`${placed.serial}|${trackingResult.corrected}`,performance.now(),trackingResult.flow,[w,h]),{mask:'mask',light:gain,lean,scene:lamp,opacity:placement.opacity/100});
       else painter.draw('outline',Overlay.outlineMesh(placed,where,w,h));
       ctx.drawImage(painter.canvas,0,0);
     }else if(settle)settle.last=null;
