@@ -168,8 +168,8 @@ checks since then use that drawing.
 With the fitting and light described above, 41 more clips from many phones were
 tried. About 27 held properly on the first try. The faults found there were then
 fixed, and about 33 held, but those 41 are no longer unseen. On 20 iPhone clips the
-design held all the way on 12, against 10 before, and was in the wrong place 1% of
-the time, against 2%. Still weak: plain white cups seen close up, clear glasses cut
+design held all the way on 12, against 10 before, and was on the right spot 86% of
+the time, against 81% (runs vary by about 4 points). Still weak: plain white cups seen close up, clear glasses cut
 off by the picture, and clothes on a chair whose outline takes in the chair.
 
 The first row was measured before the changes for other lenses and

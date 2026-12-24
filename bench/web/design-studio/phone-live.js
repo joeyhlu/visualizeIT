@@ -535,7 +535,9 @@
       if(m&&now&&was){
         // Keep the turn from the surroundings and take size and place from the outline.
         if(!sure){const s=Math.sqrt(was.area)*Math.hypot(m[0],m[3]),x=m[0]*was.x+m[1]*was.y+m[2],y=m[3]*was.x+m[4]*was.y+m[5];if(Math.hypot(now.x-x,now.y-y)>.8*s||now.cut)return;}
-        const k=Math.sqrt(now.area/was.area),turn=Math.atan2(m[3],m[0]),like=k/Math.hypot(m[0],m[3]);
+        const k=Math.sqrt(now.area/was.area),stands=this.body&&!now.cut&&roundness(this.cv,mask,wide,this.size.width),b=this.body?.axis;
+        // Something round shows by itself how it stands. What lies far behind it turns differently.
+        const turn=stands?.sure>.4?Math.atan2(b[0]*stands.axis[1]-b[1]*stands.axis[0],b[0]*stands.axis[0]+b[1]*stands.axis[1]):Math.atan2(m[3],m[0]),like=k/Math.hypot(m[0],m[3]);
         if(like>.6&&like<1.6&&!now.cut&&!was.cut){const c=k*Math.cos(turn),q=k*Math.sin(turn);this.anchor={n,m:[c,-q,now.x-c*was.x+q*was.y,q,c,now.y-q*was.x-c*was.y]};this.origin=null;}
         else if(!(like>.5&&like<2)&&!now.cut)return;       // something else was outlined
       }
