@@ -28,7 +28,8 @@
   let held=document.createElement('canvas');          // the frame the tracker is working on
   const trackingContext=tracking.getContext('2d',{willReadFrequently:true});
   const Overlay=root.PhoneOverlay,tracker=root.PhoneTrackerClient?new root.PhoneTrackerClient():null;
-  const DISPLAY_EDGE=960,TRACK_EDGE=480,FRESH_MS=700,HISTORY_LIMIT=6,TRACE_LIMIT=32;
+  const pictures=new Map();let outlining=null;         // small pictures of key frames, for more outlines of the object
+  const DISPLAY_EDGE=960,TRACK_EDGE=480,PICTURE_EDGE=640,PICTURES=24,FRESH_MS=700,HISTORY_LIMIT=6,TRACE_LIMIT=32;
   // Limits reported with diagnostics.
   const QUALITY_GATES=Object.freeze({freshMs:FRESH_MS,sourceMaxEdge:DISPLAY_EDGE,trackerMaxEdge:TRACK_EDGE,startupWatchdogMs:1500,tickIntervalMs:30});
   // The tracker gives up only for these; anything else it recovers from by itself.
@@ -321,7 +322,7 @@
     root.PhonePipeline?.disconnect();
     cameraGeneration++;trace('camera-stop');releaseAnalyze();
     if(animation!==null)cancelAnimationFrame(animation);animation=null;if(decodedCallback!==null)video.cancelVideoFrameCallback?.(decodedCallback);decodedCallback=null;
-    if(discardPreview)cancelReveal();else releasePointers();client.close();tracker?.reset();tracksOff();
+    if(discardPreview)cancelReveal();else releasePointers();client.close();tracker?.reset();pictures.clear();tracksOff();
     state.reset(phase);busy=false;runtime='idle';trackingResult=null;trackingLost=false;searching=false;confirmed=false;appliedByUser=false;menuOpen=false;tapMarker=null;resetSegmentation();clearIssue();failureSnapshot=null;
     ctx.clearRect(0,0,scene.width,scene.height);releaseImages();ui();
   }
@@ -340,9 +341,9 @@
     ui();
   }
   function clearSelection(reload=true,discardPreview=true){
-    if(state.phase!=='live')return;if(discardPreview)cancelReveal();const reuse=client.ready&&!client.pending;if(!reuse)client.close();tracker?.reset();state.reset('live');busy=false;trackingResult=null;trackingLost=false;searching=false;confirmed=false;appliedByUser=false;placed=null;candidateReady=false;tapMarker=null;resetSegmentation();
+    if(state.phase!=='live')return;if(discardPreview)cancelReveal();const reuse=client.ready&&(!client.pending||!!outlining);if(!reuse)client.close();tracker?.forget();state.reset('live');busy=false;trackingResult=null;trackingLost=false;searching=false;confirmed=false;appliedByUser=false;placed=null;candidateReady=false;tapMarker=null;resetSegmentation();
     for(const canvas of [snapshot,maskCanvas,candidate,outline]){canvas.width=1;canvas.height=1;}render();ui();
-    if(reload){if(reuse)client.request('reset',{epoch:state.epoch}).catch(()=>{});else prepare(state.epoch);}
+    if(reload){if(reuse)Promise.resolve(outlining).then(()=>client.request('reset',{epoch:state.epoch})).catch(()=>{});else prepare(state.epoch);}
   }
 
   // ---------------------------------------------------------------- frames, tracking, rendering
@@ -373,7 +374,7 @@
     if(hadSelection)clearSelection(true,false);
     const previous=source;if(from==='held'){source=held;held=previous;}else{source=staging;staging=previous;}
     sourceTimestamp=frame.timestamp;sourceIdentity=frame.identity;sourceOrientation=frame.angle;
-    if(changed){scene.width=frame.width;scene.height=frame.height;const small=PhoneSelection.boundedSize(frame.width,frame.height,TRACK_EDGE);tracking.width=small.width;tracking.height=small.height;}
+    if(changed){pictures.clear();scene.width=frame.width;scene.height=frame.height;const small=PhoneSelection.boundedSize(frame.width,frame.height,TRACK_EDGE);tracking.width=small.width;tracking.height=small.height;}
     if(hadSelection)setIssue('frames','geometry-changed','The camera size or orientation changed, so the selection was cleared.','The view turned. Tap the object again.');
     acceptedFrames++;rejectedFrame=null;setRenderMode('synchronized');
   }
@@ -384,12 +385,38 @@
     for(let i=0,j=0;i<gray.length;i++,j+=4)gray[i]=(rgba[j]*77+rgba[j+1]*150+rgba[j+2]*29)>>8;
     timings.readbackMs=ms(performance.now()-start);return {gray,width,height,timestamp};
   }
+  /** Keep a small picture of a key frame: the tracker may ask for the object's outline in it. */
+  function keep(n,canvas){
+    if(n===null||n===undefined)return;const size=PhoneSelection.boundedSize(canvas.width,canvas.height,PICTURE_EDGE);let small=null;
+    if(pictures.size>=PICTURES){const oldest=pictures.keys().next().value;small=pictures.get(oldest);pictures.delete(oldest);}
+    small||=document.createElement('canvas');if(small.width!==size.width)small.width=size.width;if(small.height!==size.height)small.height=size.height;
+    small.getContext('2d').drawImage(canvas,0,0,size.width,size.height);pictures.set(n,small);
+  }
+  /** Outline the object once more, from another side. This is what tells its shape when it has no print. */
+  function outlineAgain({n,point}){
+    const picture=pictures.get(n),epoch=state.epoch,skip=()=>tracker.outline({n,mask:null}).catch(()=>{});
+    if(!picture||!state.mask||!client.ready||client.pending)return skip();
+    const {width,height}=picture;
+    outlining=(async()=>{
+      let mask=null;
+      try{
+        const image=await createImageBitmap(picture);if(epoch!==state.epoch||client.pending){image.close();return;}
+        const result=await client.process(image,{epoch,width,height},[{points:[point]}]);if(epoch===state.epoch)mask=new Uint8Array(result.mask);
+      }catch(error){trace('no-outline',{n});}
+      finally{outlining=null;if(epoch===state.epoch)tracker.outline({n,mask,wide:width}).catch(()=>{});}
+    })();
+  }
+  if(tracker)tracker.onask=outlineAgain;
+  /** Before a tap: learn the room, so that a tapped object is placed at once. */
+  function watch(frame){
+    const epoch=state.epoch;tracker.watch(trackingFrame(held,frame.timestamp)).then(result=>{if(result&&epoch===state.epoch&&!state.frame)keep(result.key,held);}).catch(()=>{});
+  }
   /** Follow the object into this frame. The frame is shown together with its own answer, so a design never trails its object. */
   function track(frame){
     const epoch=state.epoch;
     tracker.update(trackingFrame(held,frame.timestamp)).then(result=>{
       if(!result||epoch!==state.epoch||state.phase!=='live')return;
-      timings.trackerMs=ms(result.ms);
+      timings.trackerMs=ms(result.ms);keep(result.key,held);
       if(result.valid&&state.mask){if(sourceTimestamp!==frame.timestamp)commit(frame,'held');}
       absorb(result);render();syncLive();
     }).catch(error=>{if(epoch===state.epoch&&state.phase==='live'){runtime='unavailable';selectionError=error.message;setIssue('initialization','tracker-stopped',error.message);ui();}});
@@ -411,7 +438,8 @@
     if(freshResult()&&candidateReady){
       const {surface:shape,state:where,gain}=trackingResult,w=tracking.width,h=tracking.height;
       if(!painter||painter.lost)dress();
-      if(!placed||placed.surface.spec.kind!==shape.kind||placed.surface.spec.tilt!==shape.tilt||placed.outline.key!==state.frame.frameId)
+      // The shape is measured better as more sides are seen.
+      if(!placed||placed.outline.key!==state.frame.frameId||(placed.surface.spec!==shape&&String(Object.values(placed.surface.spec))!==String(Object.values(shape))))
         placed=new Overlay.Placement(root.PhoneSurface.fromSpec(shape),{...trackingResult.outline,key:state.frame.frameId});
       painter.begin(scene.width,scene.height);
       if(confirmed&&appliedByUser)painter.draw('design',Overlay.designMesh(placed,where,w,h,placement,artBounds),{mask:'mask',light:gain,opacity:placement.opacity/100});
@@ -464,10 +492,10 @@
       }else if(runtime==='ready'&&!issue&&statusText==='Waiting for camera frames'){
         status('Tap an object to put a design on it');
       }
-      const send=!!state.frame&&!trackingLost&&!tracker.busy&&sameShape(frame);
+      const send=!!state.frame&&!trackingLost&&!tracker.busy&&sameShape(frame),learn=!state.frame&&runtime==='ready'&&!tracker.busy;
       if(send&&following){const spare=held;held=staging;staging=spare;track(frame);return;}
       commit(frame);
-      if(send){if(held.width!==frame.width)held.width=frame.width;if(held.height!==frame.height)held.height=frame.height;held.getContext('2d').drawImage(source,0,0);track(frame);}
+      if(send||learn){if(held.width!==frame.width)held.width=frame.width;if(held.height!==frame.height)held.height=frame.height;held.getContext('2d').drawImage(source,0,0);if(send)track(frame);else watch(frame);}
       render();syncLive();
     }catch(error){captureError={stage:rejectedFrame==='camera-copy-failed'?'camera-copy':'tracking-or-render',name:error.name,message:String(error.message).slice(0,120)};previewOnly('frame-processing-failed','Camera frame processing failed, so selection is paused.');syncLive();}
   }
@@ -506,7 +534,8 @@
     // Retapping clears any confirmation. A ready, idle worker is reused through its reset
     // protocol; a busy one is terminated. Nothing is queued.
     confirmed=false;appliedByUser=false;searching=false;placed=null;
-    const reuse=client.ready&&!client.pending;
+    // An extra outline of the last object may still be running; it is short, so let it finish.
+    const reuse=client.ready&&(!client.pending||!!outlining);
     if(!reuse)client.close();
     if(!sourceTimestamp||performance.now()-sourceTimestamp>FRESH_MS){if(!readFrame(performance.now())){rejectTap('frames',rejectedFrame||'no-fresh-frame','No fresh camera frame for this tap.');return;}}
     cameraStalled=false;
@@ -518,7 +547,7 @@
     render();ui();status('Outlining…');
     let image=null;
     try{
-      if(reuse)await client.request('reset',{epoch:tag.epoch});else await client.initialize(tag.epoch);
+      if(reuse){await outlining;await client.request('reset',{epoch:tag.epoch});}else await client.initialize(tag.epoch);
       if(!state.accepts(tag))return;
       image=await createImageBitmap(snapshot);if(!state.accepts(tag)){image.close();image=null;return;}
       const result=await client.process(image,tag,state.strokes);image=null;
@@ -557,7 +586,7 @@
     if(analyzeHeld||surface!=='camera')return false;
     analyzeHeld=true;analyzeSource=origin;lastAnalyzePress=performance.now();trace('analyze-hold',{origin:String(origin).slice(0,12)});ui();
     if(state.phase!=='live'){status('Open the camera to analyze.');return true;}
-    if(busy||client.pending){trace('analyze-skipped',{reason:'busy'});return true;}
+    if(busy||(client.pending&&!outlining)){trace('analyze-skipped',{reason:'busy'});return true;}
     select({x:.5,y:.5});return true;
   }
   function releaseAnalyze(){

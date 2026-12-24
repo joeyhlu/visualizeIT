@@ -753,6 +753,7 @@ class Surface:
     For a cylinder, origin lies on the axis, v follows the axis and n points to
     the middle of the selected side. A free surface is a plane with a relief: a
     square grid of heights along n that covers -reach to reach in u and v.
+    Cups taper and bottles bulge, so a cylinder can have a profile of radii.
     """
     shape: str
     origin: np.ndarray
@@ -762,6 +763,9 @@ class Surface:
     support: int
     relief: np.ndarray | None = None
     reach: float = 0.
+    room: np.ndarray | None = None      # square True/False grid over ROOM x size: where the object really is
+    tap: tuple | None = None            # where the object was tapped, in u and v
+    profile: np.ndarray | None = None   # radius of a round side at even steps of v from -reach to reach; None is straight
 
     @property
     def middle(self):
@@ -776,6 +780,16 @@ class Surface:
             x, y = (np.pad(a, (0, pad)).reshape(-1, 256) for a in (x, y))
             return self._read(x, y).ravel()[:x.size - pad]
         return self._read(x, y)
+
+    def width(self, v):
+        """Radius of a cylinder at v, and how fast it changes there."""
+        if self.profile is None:
+            return np.full(np.shape(v), self.radius, np.float32), np.zeros(np.shape(v), np.float32)
+        x = np.clip((np.asarray(v, np.float32) / self.reach + 1) / 2 * (len(self.profile) - 1), 0, len(self.profile) - 1.001)
+        k = x.astype(int)
+        step = self.profile[k + 1] - self.profile[k]
+        return ((self.profile[k] + (x - k) * step).astype(np.float32),
+                (step * (len(self.profile) - 1) / (2 * self.reach)).astype(np.float32))
 
     def _read(self, x, y):
         return cv2.remap(self.relief, x, y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
@@ -989,6 +1003,9 @@ def _fit_cylinder(X, C, d, down, right, depth, standing=None, front_at=None):
 # --------------------------------------------------------------- 4. draw the design
 
 
+ROOM = 1.2                              # how much of a surface's size its room covers
+
+
 @dataclass
 class Placement:
     """Design size as a share of the selected box, with offsets in the same units."""
@@ -1005,6 +1022,59 @@ def _outline(surface, w, h, n=12):
     return np.stack([s.ravel() * w, t.ravel() * h], 1)
 
 
+def fit_room(surface, w, h, rot):
+    """The shift, and the share of the size, that keep a w x h design on the object.
+
+    An outline seldom has the design's own shape: a mug narrows, a shoe bends away
+    and the opening of a cup is not part of its side.
+    """
+    stay = np.zeros(2), 1.
+    if surface.room is None:
+        return stay
+    n, size = len(surface.room), np.array(surface.size)
+    g = np.linspace(-.52, .52, 17)          # with a little margin
+    spots = np.stack([a.ravel() for a in np.meshgrid(g, g)], 1) * [w, h] @ rot.T
+    way = np.linspace(-.35, .35, 15)
+    moves = np.stack([a.ravel() for a in np.meshgrid(way, way)], 1)
+
+    def inside(moves, share):
+        at = np.rint((moves[:, None] + share * spots / size) / ROOM * n + (n - 1) / 2).astype(int)
+        ok = ((at >= 0) & (at < n)).all(-1)
+        at = np.clip(at, 0, n - 1)
+        return (ok & surface.room[at[..., 1], at[..., 0]]).mean(1)
+
+    def towards_tap(shift, share):
+        """A side much longer than the design has room for it where it was tapped."""
+        if surface.tap is None:
+            return shift, share
+        off = (surface.tap - shift) @ rot
+        reach = .3 * share * np.array([w, h])   # as long as the tap is well inside the design, the middle is best
+        move = rot @ (off - np.clip(off, -reach, reach))
+        for k in (1., .8, .6, .4, .2):
+            if inside((shift + k * move)[None] / size, share)[0] > .985:
+                return shift + k * move, share
+        if (np.abs(off) > .5 * share * np.array([w, h])).any():
+            # It would miss the tapped spot, so rather draw it smaller, right there.
+            tap = np.array(surface.tap)
+            for less in np.arange(share, .24, -.04):
+                if inside(tap[None] / size, less)[0] > .985:
+                    return tap, float(less)
+        return shift, share
+
+    if inside(np.zeros((1, 2)), 1.)[0] > .985:
+        return towards_tap(*stay)
+    best = None
+    for share in np.arange(1., .29, -.04):
+        far = np.linalg.norm(moves, axis=1)
+        good = inside(moves, share) > .985
+        if good.any():
+            k = np.where(good, far, 9).argmin()
+            score = share - .8 * far[k]     # rather a little smaller than far from the tap
+            if best is None or score > best[0]:
+                best = score, moves[k] * size, float(share)
+    return towards_tap(*(best[1:] if best else stay))
+
+
 def surface_points(surface, uv):
     """Surface coordinates (scene units) to 3D."""
     uv = np.asarray(uv, float)
@@ -1014,7 +1084,8 @@ def surface_points(surface, uv):
     if surface.shape == 'free':
         return surface.origin + uv[:, :1] * u + uv[:, 1:] * v + surface.height(uv[:, 0], uv[:, 1])[:, None] * n
     a = uv[:, :1] / surface.radius
-    return surface.origin + surface.radius * (np.sin(a) * u + np.cos(a) * n) + uv[:, 1:] * v
+    return (surface.origin + surface.width(uv[:, 1:])[0] * (np.sin(a) * u + np.cos(a) * n)
+            + uv[:, 1:] * v)
 
 
 def surface_normals(surface, uv):
@@ -1028,7 +1099,8 @@ def surface_normals(surface, uv):
         out = n - du[:, None] * u - dv[:, None] * v
         return out / np.linalg.norm(out, axis=1)[:, None]
     a = uv[:, :1] / surface.radius
-    return np.sin(a) * u + np.cos(a) * n
+    slope = surface.width(uv[:, 1:])[1]
+    return (np.sin(a) * u + np.cos(a) * n - slope * v) / np.sqrt(1 + slope ** 2)
 
 
 def _trace(s, c, rx, ry, rz):
@@ -1038,11 +1110,19 @@ def _trace(s, c, rx, ry, rz):
     """
     c0, c1, c2 = map(float, c)
     if s.shape == 'cylinder':
-        A = rx * rx + rz * rz
-        B = rx * c0 + rz * c2
-        D = B * B - A * (c0 * c0 + c2 * c2 - s.radius ** 2)
-        root = np.sqrt(np.maximum(D, 0))
-        m = (-B - root) / A
+        across, ahead, away = rx * rx + rz * rz, rx * c0 + rz * c2, c0 * c0 + c2 * c2
+        y = np.zeros_like(rx)
+        for _ in range(1 if s.profile is None else 5):      # each turn replaces the wall by the cone that touches it
+            r, k = s.width(y)
+            r = r + k * (c1 - y)                            # the cone's radius at the camera's height
+            A = np.maximum(across - k * k * ry * ry, np.float32(1e-9))
+            B = ahead - k * ry * r
+            D = B * B - A * (away - r * r)
+            root = np.sqrt(np.maximum(D, 0))
+            m = (-B - root) / A
+            y = c1 + m * ry
+            if s.profile is not None:
+                y = np.clip(y, -s.reach, s.reach)
         # Fade the last few pixels at the rim to avoid a hard flickering edge.
         return (np.arctan2(c0 + m * rx, c2 + m * rz) * np.float32(s.radius), c1 + m * ry, (D > 0) & (m > 0),
                 np.clip(root / (np.sqrt(A) * s.radius) / .12, 0, 1))
@@ -1094,7 +1174,12 @@ class Painter:
         self.K[1, 2] += (factor[1] - 1) / 2
         self.dist = np.array([scene.k1, 0, 0, 0.])
         dh, dw = design.shape[:2]
-        fit = min(surface.size[0] / dw, surface.size[1] / dh) * placement.scale
+        a = np.radians(placement.rotate_deg)
+        self.rot = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]])
+        fit = min(surface.size[0] / dw, surface.size[1] / dh)
+        # Found at the usual size, so that a chosen size still makes it larger or smaller.
+        shift, share = fit_room(surface, *(np.array([dw, dh]) * fit * Placement.scale), self.rot)
+        fit *= share * placement.scale
         self.w, self.h = dw * fit, dh * fit
         rgba = design.astype(np.float32)
         rgba[..., :3] *= rgba[..., 3:] / 255.
@@ -1102,13 +1187,29 @@ class Painter:
         self.levels = [rgba]
         while min(self.levels[-1].shape[:2]) > 32:
             self.levels.append(cv2.pyrDown(self.levels[-1]))
-        a = np.radians(placement.rotate_deg)
-        self.rot = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]])
-        self.offset = np.array([placement.dx * surface.size[0], placement.dy * surface.size[1]])
+        self.offset = shift + np.array([placement.dx * surface.size[0], placement.dy * surface.size[1]])
 
     def recolour(self, change):
         """Pass the design's premultiplied BGRA pictures through `change`."""
         self.levels = [change(level) for level in self.levels]
+
+    def _sized(self, a, b, valid):
+        """The design at the size it has on screen, so that small print stays smooth.
+
+        Width and height are matched apart: a side seen at an angle is narrow but still tall.
+        """
+        full = self.levels[0].shape
+        k = min(8, max(1, min(a.shape) // 16))      # a few hundred spots are enough to measure this
+        here, right, below = (slice(None, -1, k),) * 2, np.s_[:-1:k, 1::k], np.s_[1::k, :-1:k]
+        ok = valid[here] & valid[right] & valid[below]
+        if not ok.any():
+            return self.levels[-1]
+        # Design pixels passed over in one screen pixel, less a little to keep print crisp.
+        step = [max(1., .8 * float(np.median(np.hypot(c[right] - c[here], c[below] - c[here])[ok])) * n)
+                for c, n in ((a, full[1]), (b, full[0]))]
+        level = min(int(np.log2(min(step))), len(self.levels) - 1)
+        size = [max(4, min(n, round(f / x))) for n, f, x in zip(self.levels[level].shape[1::-1], full[1::-1], step)]
+        return cv2.resize(self.levels[level], size, interpolation=cv2.INTER_AREA)
 
     def draw(self, bgr, pose, held=None, light=None, move=None):
         """Paint the design onto bgr in place. Returns False when it faces away.
@@ -1156,6 +1257,8 @@ class Painter:
                 small = max(2, cols // 4), max(2, rows // 4)
                 low = [cv2.resize(a, small, interpolation=cv2.INTER_AREA) for a in (rx, ry, rz)]
                 u, v, hit, facing = (np.asarray(a, np.float32) for a in _trace(s, c, *low))
+                # Lone specks appear along the horizon when the side is nearly out of sight.
+                hit = np.minimum(hit, cv2.morphologyEx(hit, cv2.MORPH_OPEN, np.ones((3, 3))))
                 # Spread the hits a little, so that misses do not leak into the edge.
                 wide = np.maximum(cv2.blur(hit, (3, 3)), 1e-6)
                 u, v = (np.where(hit > 0, a, cv2.blur(a * hit, (3, 3)) / wide) for a in (u, v))
@@ -1173,15 +1276,7 @@ class Painter:
         valid &= (a > -.05) & (a < 1.05) & (b > -.05) & (b < 1.05)
         if not valid.any():
             return False
-        # Pick the texture size nearest the size on screen.
-        # Sampling every few pixels is enough to measure this.
-        both = valid[::8, 1::8] & valid[::8, :-1:8]
-        du = np.abs(a[::8, 1::8] - a[::8, :-1:8])[both]
-        both = valid[1::8, ::8] & valid[:-1:8, ::8]
-        dv = np.abs(b[1::8, ::8] - b[:-1:8, ::8])[both]
-        full = self.levels[0].shape
-        step = max(np.median(du) * full[1] if len(du) else 1, np.median(dv) * full[0] if len(dv) else 1)
-        tex = self.levels[int(np.clip(np.floor(np.log2(max(step, 1)) + .3), 0, len(self.levels) - 1))]
+        tex, full = self._sized(a, b, valid), self.levels[0].shape
         edge = 2 * tex.shape[1] / full[1], 2 * tex.shape[0] / full[0]
         mx = np.where(valid, a * (tex.shape[1] - 2 * edge[0]) + edge[0] - .5, -9).astype(np.float32)
         my = np.where(valid, b * (tex.shape[0] - 2 * edge[1]) + edge[1] - .5, -9).astype(np.float32)

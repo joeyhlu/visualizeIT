@@ -1,0 +1,587 @@
+/* Follows an object live by where the camera is in the whole scene, not only by the print on the object.
+ *
+ * Two halves, so that a slow map never holds up the picture:
+ *   Follower  runs on every camera frame. It follows corners all over the picture and works out the
+ *             camera from those whose place in the room is known.
+ *   Mapper    runs beside it on key frames. It gives corners their place in the room (phone-scene.js),
+ *             and fits the tapped object's shape to its outline from several sides.
+ * The room is learned while the person points the camera, before they tap (`watch`), so the tapped object gets
+ * its place almost at once. phone-tracker.js leads until the map is ready, and whenever the object itself is moved.
+ * Positions are measured in every frame and never averaged over time. */
+(function(root,factory){
+  const node=typeof module==='object'&&module.exports,api=node?factory(require('./phone-surface.js'),require('./phone-scene.js'),require('./phone-tracker.js')):factory(root.PhoneSurface,root.PhoneScene,root.PhoneTracker);
+  if(node)module.exports=api;else root.PhoneLive=api;
+})(typeof globalThis!=='undefined'?globalThis:this,function(Surface,PhoneScene,PhoneTracker){
+  'use strict';
+  const {Scene,see,eye,spot,beam,roundShape,roundStates,flatShape,flatStates}=PhoneScene,{dot,unit}=Surface;
+  const REACH=2.5,LEAST=14;                   // pixels a corner may be off, and corners needed to place the camera
+  const KEYS=36;                              // key frames kept in the map
+  const AGREED=6;                             // frames in a row the room must agree with the print before it leads
+  const UNPLACED=14;                          // key frames kept while there is no map yet
+  const FEW=130;                              // corners used to find the first cameras
+  const VIEWS=8;                              // outlines used for the shape
+  const median=a=>{const s=Array.from(a).sort((x,y)=>x-y);return s.length?s[s.length>>1]:0;};
+  const gap=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1],a[2]-b[2]);
+
+  /** The picture less its local brightness. Phones change the exposure all the time, and on plain things that
+   *  moves the brightness more than the texture itself, so corners are followed in this. */
+  function even(cv,gray,width,height){
+    const image=new cv.Mat(height,width,cv.CV_8UC1),soft=new cv.Mat();image.data.set(gray);cv.blur(image,soft,new cv.Size(31,31));cv.addWeighted(image,1.5,soft,-1.5,128,image);soft.delete();return image;
+  }
+
+  /** Runs on every frame. */
+  class Follower extends Scene {
+    constructor(cv,size){super(cv,size);this.map=null;this.camera=null;this.last3=null;this.serial=0;this.lost=0;this.n=-1;this.own=new Map();}
+    /** Returns the key frame to hand to the mapper, or null. */
+    next(gray,wanted=false){
+      const image=even(this.cv,gray,this.width,this.height);this.n++;this.gray=gray;
+      const before=this.last;
+      if(before&&this.live.length){
+        const from=this.live.map(l=>l.at),there=this.flow(before,image,from),back=this.flow(image,before,there.to,from);
+        this.live=this.live.filter((l,i)=>{l.at=there.to[i];return there.ok[i]&&back.ok[i]&&Math.hypot(back.to[i][0]-from[i][0],back.to[i][1]-from[i][1])<.7;});
+      }
+      this.last=image;before?.delete();this.locate();
+      const key=this.keys.at(-1);let fresh=!key||wanted;
+      if(!fresh&&!this.held){
+        const moved=this.live.filter(l=>l.key===key.n).map(l=>Math.hypot(l.at[0]-l.from[0],l.at[1]-l.from[1]));
+        fresh=median(moved)>(this.map?.045:.02)*this.long||moved.length<.55*key.count||moved.length<40;
+        if(this.camera===null&&this.map)fresh=fresh&&this.n-key.n>=(moved.length>40?5:10);
+      }
+      return fresh?this.mark(image):null;
+    }
+    /** Place the camera of the newest frame. */
+    locate(){
+      if(!this.map){this.camera=null;return;}
+      const X=[],p=[],who=[];this.f=this.map.f;
+      for(const l of this.live){const w=this.where(l.id);if(w){X.push(w);p.push(l.at);who.push(l);}}
+      let c=null;
+      if(X.length>=LEAST)c=this.pose({X,p},this.camera||this.guess,LEAST);
+      if(c&&this.lost&&!this.near(c,X)&&X.filter((w,i)=>this.error(c,w,p[i])<REACH).length<this.enough(X))c=null;
+      if(c){let n=0;who.forEach((l,i)=>{const off=this.error(c,X[i],p[i]);if(off<REACH)n++;l.off=off<REACH?0:(l.off||0)+(off<2*REACH?.4:1);});if(who.some(l=>l.off>4))this.live=this.live.filter(l=>!(l.off>4));this.agree=n/X.length;}
+      // One search a frame, and fewer after a while: slow frames would only make the next jump bigger.
+      if(!c&&(this.lost<12||this.lost%3===0))c=this.lost%2===0?this.reach():this.recognise();
+      if(c){this.camera=c;this.guess=c;this.lost=0;}else{this.camera=null;this.lost++;}
+    }
+    /** After a loss a few chance matches must not decide where the camera is: everything after would build on it. */
+    enough(X){return Math.max(20,.5*X.length);}
+    /** Whether a camera is where the last one could have moved to since. */
+    near(c,X){
+      const g=this.guess;if(!g||this.lost>15)return false;const e=eye(g),far=median(X.map(w=>gap(w,e))),k=.05+.01*this.lost,turn=Math.acos(Math.max(-1,Math.min(1,(c[0]*g[0]+c[1]*g[1]+c[2]*g[2]+c[3]*g[3]+c[4]*g[4]+c[5]*g[5]+c[6]*g[6]+c[7]*g[7]+c[8]*g[8]-1)/2)));
+      return gap(eye(c),e)<k*far&&turn<k;
+    }
+    where(id){return this.map.X.get(id)||this.own.get(id);}
+    /** The mapper is a second or so behind. Until it has placed a corner, two key frames give a first place,
+     *  so that a quick walk does not run off the edge of the map. */
+    extend(key=this.keys.at(-1)){
+      const placed=this.keys.filter(k=>k.camera);if(placed.length<2)return;
+      for(const id of key.ids){
+        if(this.where(id))continue;let rays=[];for(const k of placed){const p=k.at[k.ids.indexOf(id)];if(p)rays.push([k.camera,p]);}
+        if(rays.length<2)continue;const v=PhoneScene.locate({width:this.width,height:this.height,f:this.f},rays);if(v&&v.off<1.5&&v.angle>.02)this.own.set(id,v.X);
+      }
+    }
+    /** After a jerk or a blur corners land too far away to follow. Find roughly where a key frame's corners went in
+     *  a small picture first, where a big jump is a small one, and then exactly. */
+    reach(){
+      const placed=this.keys.filter(k=>k.camera);if(!placed.length)return null;
+      const cv=this.cv,k=placed[placed.length-1-(this.lost/2|0)%Math.min(8,placed.length)],ids=[],from=[],X=[];
+      k.ids.forEach((id,i)=>{const w=this.where(id);if(w){ids.push(id);from.push(k.at[i]);X.push(w);}});if(ids.length<LEAST)return null;
+      const small=m=>{const o=new cv.Mat();cv.resize(m,o,new cv.Size(Math.round(this.width/4),Math.round(this.height/4)),0,0,cv.INTER_AREA);return o;},a=small(k.image),b=small(this.last);
+      const p=cv.matFromArray(from.length,1,cv.CV_32FC2,from.flatMap(q=>[q[0]/4,q[1]/4])),q=new cv.Mat(),status=new cv.Mat(),err=new cv.Mat();
+      cv.calcOpticalFlowPyrLK(a,b,p,q,status,err,new cv.Size(21,21),2,this.criteria,0,1e-4);
+      const guess=from.map((_,i)=>[q.data32F[i*2]*4,q.data32F[i*2+1]*4]);for(const o of [a,b,p,q,status,err])o.delete();
+      const there=this.flow(k.image,this.last,from,guess),back=this.flow(this.last,k.image,there.to,from),good=ids.map((_,i)=>i).filter(i=>there.ok[i]&&back.ok[i]&&Math.hypot(back.to[i][0]-from[i][0],back.to[i][1]-from[i][1])<.7);
+      if(good.length<LEAST)return null;const c=this.pose({X:good.map(i=>X[i]),p:good.map(i=>there.to[i])},k.camera,LEAST);if(!c)return null;
+      if(!this.near(c,good.map(i=>X[i]))&&good.filter(i=>this.error(c,X[i],there.to[i])<REACH).length<this.enough(good))return null;
+      const had=new Set(this.live.map(l=>l.id));for(const i of good)if(!had.has(ids[i])&&this.error(c,X[i],there.to[i])<REACH)this.live.push({id:ids[i],at:there.to[i]});return c;
+    }
+    /** Find the camera again from what key frames looked like. */
+    recognise(){
+      const marks=this.map.marks;if(!marks?.length)return null;
+      const cv=this.cv,k=new cv.KeyPointVector(),d=new cv.Mat();this.orb.detectAndCompute(this.last,this.none,k,d);const now={spots:[],descriptors:d};for(let i=0;i<k.size();i++){const q=k.get(i).pt;now.spots.push([q.x,q.y]);}k.delete();
+      try{
+        // The key frames closest to the last known camera first, and the others in turn.
+        const order=marks.slice().sort((a,b)=>this.guess?gap(eye(a.camera),eye(this.guess))-gap(eye(b.camera),eye(this.guess)):0),n=order.length,picks=new Set([order[0],order[1+this.lost%Math.max(1,n-1)],order[1+(this.lost*3+1)%Math.max(1,n-1)]]);
+        for(const m of picks){
+          if(!m)continue;const X=[],p=[];for(const [a,b] of this.pair({descriptors:m.descriptors,spots:m.X},now))if(a){X.push(a);p.push(b);}
+          if(X.length<12)continue;const c=this.pose({X,p},null,Math.max(12,.4*X.length));if(!c)continue;
+          this.live=[];this.recall(c,m);return c;
+        }
+        return null;
+      }finally{d.delete();}
+    }
+    /** Pick up known corners again that are in view but not being followed. */
+    recall(camera,only=null){
+      const busy=new Set(this.live.map(l=>l.id)),e=eye(camera),near=this.keys.filter(k=>k.camera).sort((a,b)=>gap(eye(a.camera),e)-gap(eye(b.camera),e)).slice(0,only?3:2);
+      for(const k of near){
+        const ids=[],from=[],to=[];
+        k.ids.forEach((id,i)=>{const X=this.where(id);if(!X||busy.has(id))return;const at=this.project(camera,X);if(!at||at[0]<8||at[1]<8||at[0]>this.width-8||at[1]>this.height-8)return;if(this.live.some(l=>Math.abs(l.at[0]-at[0])<5&&Math.abs(l.at[1]-at[1])<5))return;ids.push(id);from.push(k.at[i]);to.push(at);});
+        if(ids.length<4)continue;const there=this.flow(k.image,this.last,from,to),back=this.flow(this.last,k.image,there.to,from);
+        ids.forEach((id,i)=>{const q=there.to[i];if(there.ok[i]&&back.ok[i]&&Math.hypot(back.to[i][0]-from[i][0],back.to[i][1]-from[i][1])<.7&&Math.hypot(q[0]-to[i][0],q[1]-to[i][1])<(only?14:7)){busy.add(id);this.live.push({id,at:q});}});
+      }
+    }
+    mark(image){
+      if(this.camera&&this.map)this.recall(this.camera);
+      if(!this.map&&this.keys.length>=UNPLACED){const i=this.keys[0].n===this.hold?1:0,k=this.keys.splice(i,1)[0];k.image.delete();k.descriptors.delete();}
+      const count=this.keys.length;this.frames={[this.n]:{}};this.key(this.n,image);const k=this.keys[count];
+      k.ids=this.live.map(l=>l.id);k.at=this.live.map(l=>l.at);k.camera=this.camera;if(this.camera&&this.map)this.extend();
+      // Older key frames are only needed for their pictures: keep those that see the scene from different places.
+      const data={n:k.n,ids:k.ids,at:k.at,sharp:k.sharp,spots:k.spots,descriptors:new Uint8Array(k.descriptors.data),gray:new Uint8Array(this.gray),camera:this.camera};
+      k.descriptors.delete();k.descriptors=new this.cv.Mat();k.spots=[];return data;
+    }
+    /** Take over a newer map. */
+    use(map){
+      const cv=this.cv,first=!this.map||this.map.serial!==map.serial;for(const m of this.map?.marks||[])m.descriptors.delete();
+      const marks=map.marks.map(m=>{const d=new cv.Mat(m.descriptors.length/32,32,cv.CV_8UC1);d.data.set(m.descriptors);return {camera:m.camera,X:m.X,descriptors:d};});
+      this.map={...map,marks};const at=new Map(map.cameras);
+      this.keys=this.keys.filter((k,i)=>{k.was=k.camera;k.camera=at.get(k.n)||null;if(!k.camera&&i<this.keys.length-12){k.image.delete();k.descriptors.delete();return false;}return true;});
+      this.f=map.f;this.own.clear();
+      // Key frames the mapper has not reached yet: where they are in the newer map.
+      let near=null;for(const k of this.keys){
+        if(!k.camera){const X=[],p=[];k.ids.forEach((id,i)=>{const w=this.where(id);if(w){X.push(w);p.push(k.at[i]);}});k.camera=this.pose({X,p},near||(first?null:k.was),LEAST);if(k.camera)this.extend(k);}
+        near=k.camera||near;
+      }
+      if(first)this.guess=near||map.cameras.at(-1)[1];if(first)this.camera=null;else if(near&&this.camera)this.camera=near;this.locate();
+    }
+    close(){for(const m of this.map?.marks||[])m.descriptors.delete();super.close();}
+  }
+
+  /** Compares what surrounds the tap with other key frames, for any surface it could lie on. The edges in the
+   *  picture then fall on edges only when the surface is at the right distance and angle. On plain things the
+   *  object's own border is what lines up. */
+  class Look {
+    constructor(mapper,o,c0,depth){
+      const {cv,width:w,height:h,f}=mapper,[px,py]=o.outline.point,k=o.wide/w,tall=o.mask.length/o.wide,dark=new Uint8Array(w*h);let area=0;
+      for(let y=0;y<h;y++)for(let x=0;x<w;x++)if(o.mask[Math.min(tall-1,Math.round(y*k))*o.wide+Math.min(o.wide-1,Math.round(x*k))]>0){dark[y*w+x]=1;area++;}
+      const reach=Math.sqrt(area),pad=Math.max(2,Math.round(.05*reach)),far=.55*reach,step=Math.max(1,Math.round(reach/45));
+      Object.assign(this,{mapper,c0,f,w,h,reach,x0:px,y0:py,half:far});this.at=[];
+      for(let y=Math.max(6,Math.round(py-far));y<Math.min(h-6,py+far);y+=step)for(let x=Math.max(6,Math.round(px-far));x<Math.min(w-6,px+far);x+=step){
+        if((x-px)**2+(y-py)**2>far*far)continue;let on=dark[y*w+x];
+        for(const [a,b] of [[pad,0],[-pad,0],[0,pad],[0,-pad]])on|=dark[Math.max(0,Math.min(h-1,y+b))*w+Math.max(0,Math.min(w-1,x+a))];
+        if(on)this.at.push([x,y]);
+      }
+      // Sharp key frames from as many directions as possible, but not from too far round.
+      const e=eye(c0),v=beam(mapper.size,c0,[px,py]),X=v.map((q,i)=>e[i]+q*depth),way=c=>unit(eye(c).map((q,i)=>q-X[i])),front=way(c0),open=[];
+      for(const key of mapper.keys){if(!key.camera||key.n===o.n)continue;const d=way(key.camera),turn=Math.acos(Math.min(1,dot(d,front))),p=spot(mapper.size,key.camera,X);if(turn<.7&&turn>.05&&p&&p[0]>10&&p[1]>10&&p[0]<w-10&&p[1]<h-10)open.push({key,d});}
+      this.views=[];const had=[front];
+      while(this.views.length<8&&open.length){let best=0,most=-1;open.forEach((q,i)=>{const t=Math.min(...had.map(d=>Math.acos(Math.min(1,dot(d,q.d)))));if(t>most){most=t;best=i;}});const q=open.splice(best,1)[0];had.push(q.d);this.views.push(q.key);}
+      this.home=mapper.keys.find(q=>q.n===o.n);this.turn=this.views.length?Math.max(...this.views.map(q=>Math.acos(Math.min(1,dot(way(q.camera),front))))):0;this.soft(4);
+    }
+    soft(s){
+      this.others=this.views.map(k=>this.mapper.edges(k,s));const mine=this.mapper.edges(this.home,s);this.mine=this.at.map(([x,y])=>mine[y*this.w+x]);
+    }
+    /** `carry(camera)` gives a function from tapped pixel to pixel in that camera, or null where hidden. */
+    score(carry){
+      const {w,h,at,mine}=this,n=at.length,all=[];
+      this.views.forEach((key,q)=>{
+        const go=carry(key.camera),E=this.others[q];let m=0,a=0,b=0,aa=0,bb=0,ab=0;if(!go){all.push(0);return;}
+        for(let i=0;i<n;i++){
+          const p=go(at[i][0],at[i][1]);if(!p)continue;const x=p[0],y=p[1];if(!(x>2&&y>2&&x<w-3&&y<h-3))continue;
+          const ix=x|0,iy=y|0,u=x-ix,v=y-iy,j=iy*w+ix,t=(E[j]*(1-u)+E[j+1]*u)*(1-v)+(E[j+w]*(1-u)+E[j+w+1]*u)*v,s=mine[i];m++;a+=s;b+=t;aa+=s*s;bb+=t*t;ab+=s*t;
+        }
+        all.push(m<.5*n?0:(ab-a*b/m)/Math.sqrt((aa-a*a/m)*(bb-b*b/m)+1e-6));
+      });
+      if(!all.length)return 0;all.sort((x,y)=>y-x);const keep=all.slice(0,Math.max(1,Math.ceil(all.length*.67)));return keep.reduce((x,y)=>x+y,0)/keep.length;
+    }
+    /** A flat side as one over its distance: at the tap, and its change to the right and down. */
+    flat([a,b,c]){
+      const {f,w,h,x0,y0,half,c0}=this,B=b*f/half,C=c*f/half,A=a-b*(x0-w/2)/half-c*(y0-h/2)/half,n=[B,C,A];     // n·X = 1 in the tapped camera
+      return camera=>{
+        const R=Surface.multiply(camera,[c0[0],c0[3],c0[6],c0[1],c0[4],c0[7],c0[2],c0[5],c0[8]]),t=[0,1,2].map(i=>camera[9+i]-(R[i*3]*c0[9]+R[i*3+1]*c0[10]+R[i*3+2]*c0[11]));
+        const M=R.map((v,i)=>v+t[i/3|0]*n[i%3]),[m0,m1,m2,m3,m4,m5,m6,m7,m8]=M;
+        return (x,y)=>{const u=(x-w/2)/f,v=(y-h/2)/f,z=m6*u+m7*v+m8;return z>1e-4?[f*(m0*u+m1*v+m2)/z+w/2,f*(m3*u+m4*v+m5)/z+h/2]:null;};
+      };
+    }
+    numbers({n,d}){
+      const c=this.c0,m=[0,1,2].map(i=>c[i*3]*n[0]+c[i*3+1]*n[1]+c[i*3+2]*n[2]),D=d+m[0]*c[9]+m[1]*c[10]+m[2]*c[11];if(Math.abs(D)<1e-9)return null;const [B,C,A]=m.map(v=>v/D);
+      return [A+B*(this.x0-this.w/2)/this.f+C*(this.y0-this.h/2)/this.f,B*this.half/this.f,C*this.half/this.f];
+    }
+    plane([a,b,c]){
+      const {f,w,h,x0,y0,half,c0}=this,B=b*f/half,C=c*f/half,A=a-b*(x0-w/2)/half-c*(y0-h/2)/half,m=[B,C,A],l=Math.hypot(...m);
+      return {n:[0,1,2].map(i=>(c0[i]*m[0]+c0[3+i]*m[1]+c0[6+i]*m[2])/l),d:(1-m[0]*c0[9]-m[1]*c0[10]-m[2]*c0[11])/l};
+    }
+    fine(p){return p&&p[0]>0&&Math.abs(p[1])+Math.abs(p[2])<.8*p[0];}
+    /** Shift and tilt a flat side until its edges line up. */
+    settle(p){
+      let best=0;
+      for(const [soft,start] of [[4,.04],[2,.012]]){
+        this.soft(soft);best=this.score(this.flat(p));
+        for(let step=start;step>start/5;){let better=false;
+          for(const way of [[1,0,0],[0,1,0],[0,0,1],[1,1,0],[1,-1,0],[1,0,1],[1,0,-1]])for(const s of [step,-step]){const q=p.map((v,i)=>v+s*p[0]*way[i]);if(!this.fine(q))continue;const v=this.score(this.flat(q));if(v>best+1e-4){best=v;p=q;better=true;}}
+          if(!better)step/=2;}
+      }
+      this.soft(4);return {p,score:this.score(this.flat(p)),fine:best};
+    }
+  }
+
+  /** Runs on key frames, away from the picture. */
+  class Mapper extends Scene {
+    constructor(cv,size){super(cv,size);this.started=false;this.serial=0;this.belief=.2;        // phones differ: lenses from .55 to 1.6 of the long side were seen in clips
+      this.views=[];this.asked=new Set();this.object=null;this.shape=null;}
+    add({n,ids,at,sharp,spots,descriptors,gray,camera}){
+      const cv=this.cv,k=this.keys.length,image=even(cv,gray,this.width,this.height),d=new cv.Mat(descriptors.length/32,32,cv.CV_8UC1);d.data.set(descriptors);
+      this.keys.push({n,image,gray,count:ids.length,sharp,spots,descriptors:d,camera:null,guess:camera,tap:null,marks:null});
+      ids.forEach((id,i)=>{while(this.tracks.length<=id)this.tracks.push({seen:new Map(),X:null});this.tracks[id].seen.set(k,at[i]);});
+    }
+    /** Bring the map up to date. Returns what the follower needs, or null while there is none. */
+    update(){
+      if(!this.started){
+        while(this.keys.length>UNPLACED)this.drop(this.keys[0].tapped?1:0);
+        if(this.keys.length<3)return null;
+        const start=this.begin();if(!start)return null;
+        this.triangulate();this.grow();if(this.placed().length<Math.min(3,this.keys.length)){this.keys.forEach(k=>{k.camera=null;});for(const t of this.tracks)t.X=null;return null;}
+        this.started=true;
+      }else{
+        const grown=this.placed().length;for(let next;(next=this.next()||this.refind());){next.camera=next.found;this.triangulate();}
+        // The place of a newly tapped object comes first.
+        if(this.placed().length>grown&&!(this.object&&!this.shape)){this.adjust(4);this.prune();this.triangulate();if(this.keys.length%4===0){this.revisit(5);this.adjust(4);this.prune();}}
+      }
+      this.again();this.restart();this.trim();if(!this.started)return null;if(this.known&&!(this.object&&!this.shape))this.landmarks();this.known=true;return this.report();
+    }
+    /** A key frame that shares no followed corners with the map, after a jump or a blur: place it by what it looks like. */
+    refind(){
+      const marked=this.keys.filter(k=>k.camera&&k.marks);let left=6;
+      for(let i=this.keys.length-1;i>=0&&left;i--){
+        const key=this.keys[i];if(key.camera||key.tried===marked.length)continue;key.tried=marked.length;left--;
+        const near=marked.slice().sort((a,b)=>Math.abs(a.n-key.n)-Math.abs(b.n-key.n)).slice(0,4),X=[],p=[];
+        for(const m of near)for(const [q,,r] of this.match(m,key))if(m.marks[q]){X.push(m.marks[q]);p.push(r);}
+        const c=X.length>=12&&this.pose({X,p},null,10);if(c){key.found=c;return key;}
+      }
+      return null;
+    }
+    /** A first pair of key frames that gives a clear picture of the room. */
+    begin(){
+      // A few corners from all over the picture settle the first cameras, the rest follow from those.
+      const last=this.keys.length-1,cells=new Map(),few=[];
+      for(const t of this.tracks)if(t.seen.size>2&&t.seen.has(last)){const p=t.seen.get(last),c=Math.floor(p[0]*6/this.width)*20+Math.floor(p[1]*8/this.height);(cells.get(c)||cells.set(c,[]).get(c)).push(t);}
+      for(let i=0;few.length<FEW;i++){let any=false;for(const list of cells.values())if(i<list.length&&few.length<FEW){few.push(list[i]);any=true;}if(!any)break;}
+      return this.first=few.length>=60?this.from(few,3,s=>s.share>.55&&s.open>.02):null;
+    }
+    /** Find first cameras from these corners alone. `good` says when to stop looking. */
+    from(few,tries,good){
+      const whole=this.tracks,f=this.f;let found=null;this.tracks=few.map(t=>({seen:new Map(t.seen),X:null}));
+      try{const all=this.starts(tries,good);found=good?all.find(good)||null:all[0]||null;}finally{this.tracks=whole;this.f=f;}
+      for(const t of whole)t.X=null;this.keys.forEach((k,i)=>{k.camera=found?found.cameras[i]:null;});return found;
+    }
+    /** The first cameras come from very little movement. Once more has been seen, check whether another
+     *  beginning explains the room better, and take it over if so. */
+    again(){
+      if(this.checked||this.placed().length<8||this.object&&!this.shape)return;this.checked=true;if(this.first.open>.08)return;
+      const was={f:this.f,cameras:this.keys.map(k=>k.camera),tracks:this.tracks.map(t=>({seen:new Map(t.seen),X:t.X})),placed:this.placed().length};
+      const few=this.tracks.filter(t=>t.seen.size>2).sort((a,b)=>b.seen.size-a.seen.size).slice(0,1.5*FEW),best=this.from(few,2,null);
+      if(best&&best.score>1.3*this.first.score){this.triangulate();this.grow();if(this.placed().length>=.8*was.placed){this.first=best;this.flat=null;this.shape=null;this.serial++;return;}}
+      this.f=was.f;this.keys.forEach((k,i)=>{k.camera=was.cameras[i];});this.tracks.forEach((t,i)=>Object.assign(t,was.tracks[i]));
+    }
+    /** New key frames share plenty of corners with the map and still fit nowhere: the map itself is wrong. Begin again. */
+    restart(){
+      const late=this.keys.slice(-3);if(this.keys.length<6||late.some((k,i)=>k.camera||this.seen(this.keys.length-3+i).X.length<40))return;
+      this.started=this.checked=false;this.shape=null;this.flat=null;this.serial++;this.f=Surface.FOCAL*this.long;for(const t of this.tracks)t.X=null;for(const k of this.keys){k.camera=null;k.marks=null;k.found2=null;k.tried=null;}
+    }
+    /** How strong the edges are in a key frame, softened by s pixels. */
+    edges(key,s){
+      const had=key.edges||={};if(had[s])return had[s];const cv=this.cv,g=new cv.Mat(),x=new cv.Mat(),y=new cv.Mat(),m=new cv.Mat();
+      const raw=new cv.Mat(this.height,this.width,cv.CV_8UC1);raw.data.set(key.gray);raw.convertTo(g,cv.CV_32F);raw.delete();cv.GaussianBlur(g,g,new cv.Size(0,0),s);cv.Sobel(g,x,cv.CV_32F,1,0);cv.Sobel(g,y,cv.CV_32F,0,1);cv.magnitude(x,y,m);
+      const out=new Float32Array(m.data32F),most=96/s;for(let i=0;i<out.length;i++)if(out[i]>most)out[i]=most;for(const o of [g,x,y,m])o.delete();return had[s]=out;
+    }
+    /** Drop key frames that show nothing the others do not. */
+    trim(){
+      while(this.keys.length>KEYS){
+        let worst=-1,least=Infinity;const eyes=this.keys.map(k=>k.camera&&eye(k.camera));
+        for(let i=1;i<this.keys.length-3;i++){if(this.keys[i].tapped)continue;if(!eyes[i]){worst=i;break;}let d=Infinity;for(let j=0;j<this.keys.length;j++)if(j!==i&&eyes[j])d=Math.min(d,gap(eyes[i],eyes[j]));if(d<least){least=d;worst=i;}}
+        if(worst<0)return;this.drop(worst);
+      }
+    }
+    drop(i){
+      const k=this.keys.splice(i,1)[0];k.image.delete();k.descriptors.delete();
+      for(const t of this.tracks)if(t.seen.size){t.seen=new Map([...t.seen].filter(([j])=>j!==i).map(([j,p])=>[j>i?j-1:j,p]));if(!t.seen.size)t.X=null;}
+    }
+    /** Give distinctive spots their place too, so the follower can recognise the room after looking away. */
+    landmarks(){
+      const placed=this.keys.map((k,i)=>i).filter(i=>this.keys[i].camera);let left=3;
+      for(let a=0;a+1<placed.length;a++){
+        const i=placed[a],k=this.keys[i];if(k.marks)continue;if(!left--)return;const other=this.keys[placed[a+1]];
+        const X=new Array(k.spots.length).fill(null);if(k.found2!==other.n){k.pairs=this.match(k,other);k.found2=other.n;}
+        for(const [q,p,r] of k.pairs){const v=PhoneScene.locate({width:this.width,height:this.height,f:this.f},[[k.camera,p],[other.camera,r]]);if(v&&v.off<1.5&&v.angle>.02)X[q]=v.X;}
+        k.marks=X;
+      }
+    }
+    match(a,b){
+      if(a.descriptors.rows<2||b.descriptors.rows<2)return [];const m=new this.cv.DMatchVectorVector(),out=[];this.matcher.knnMatch(a.descriptors,b.descriptors,m,2);
+      for(let i=0;i<m.size();i++){const v=m.get(i);if(v.size()>1){const p=v.get(0),q=v.get(1);if(p.distance<60&&p.distance<.8*q.distance)out.push([p.queryIdx,a.spots[p.queryIdx],b.spots[p.trainIdx]]);}v.delete();}
+      m.delete();return out;
+    }
+    report(){
+      const X=new Map();this.tracks.forEach((t,i)=>{if(t.X)X.set(i,t.X);});
+      const marks=this.keys.filter(k=>k.camera&&k.marks).map(k=>{const keep=k.marks.map((v,i)=>v?i:-1).filter(i=>i>=0),d=new Uint8Array(keep.length*32);keep.forEach((q,i)=>d.set(k.descriptors.data.subarray(q*32,q*32+32),i*32));return {camera:k.camera,X:keep.map(i=>k.marks[i]),descriptors:d};}).filter(m=>m.X.length>=12);
+      this.fit();return {f:this.f,serial:this.serial,X,marks,cameras:this.keys.filter(k=>k.camera).map(k=>[k.n,k.camera]),shape:this.shape,ask:this.ask()};
+    }
+
+    // ------------------------------------------------------------ the tapped object
+    /** `outline` is phone-tracker.js's description of `mask`, both from key frame n. */
+    tapped({n,mask,wide,outline}){
+      this.object={n,mask,wide,outline};this.flat=null;this.views=[{n,mask,wide}];this.asked=new Set([n]);this.shape=null;const k=this.keys.find(k=>k.n===n);if(k)k.tapped=true;
+    }
+    /** A new tap is coming: keep the room, not the object. */
+    forget(){this.object=null;this.flat=null;this.views=[];this.shape=null;for(const k of this.keys){k.tapped=false;k.tap=null;}}
+    /** Another outline of the same object. */
+    outlined({n,mask,wide}){if(mask&&!this.views.some(v=>v.n===n)){this.views.push({n,mask,wide});this.asked.add(n);}}
+    /** Where the print carried the tapped spot in key frame n. */
+    spot({n,tap}){const k=this.keys.find(k=>k.n===n);if(k)k.tap=tap;}
+    cam(n){return this.keys.find(k=>k.n===n)?.camera||null;}
+    get size(){return {width:this.width,height:this.height,f:this.f};}
+    /** The next key frame worth outlining, chosen to see the object from as many sides as possible. */
+    ask(){
+      const s=this.shape;if(!s||!this.object||this.views.filter(v=>this.cam(v.n)).length>=VIEWS+4)return null;const w=this.width,h=this.height;let best=null;
+      const way=c=>unit(eye(c).map((v,i)=>v-s.middle[i])),had=this.views.map(v=>this.cam(v.n)).filter(Boolean).map(way);
+      for(const k of this.keys){
+        if(!k.camera||this.asked.has(k.n))continue;const p=spot(this.size,k.camera,s.middle);if(!p||p[0]<.12*w||p[0]>.88*w||p[1]<.1*h||p[1]>.9*h)continue;
+        const d=way(k.camera),turn=Math.min(...had.map(v=>Math.acos(Math.min(1,dot(v,d)))));if(turn>.09&&(!best||turn<best.turn))best={n:k.n,point:{x:p[0]/w,y:p[1]/h},turn};
+      }
+      if(best)this.asked.add(best.n);return best;
+    }
+    fit(){
+      const o=this.object,c0=o&&this.cam(o.n),seen0=this.views.filter(v=>this.cam(v.n)).length,placed=this.placed().length;if(!c0)return;
+      if(this.shape&&this.fitted.seen===seen0&&placed>=this.fitted.placed&&placed<this.fitted.placed+3)return;this.fitted={seen:seen0,placed};
+      const {outline,mask,wide}=o,size=this.size,w=this.width,h=this.height,[px,py]=outline.point,b=outline.box,e=eye(c0),far=X=>gap(X,e),v=beam(size,c0,[px,py]);
+      const key=this.keys.findIndex(k=>k.n===o.n),all=[],inside=[],k=wide/w,tall=mask.length/wide;
+      for(const t of this.tracks)if(t.X){const p=spot(size,c0,t.X);if(!p||p[0]<0||p[1]<0||p[0]>=w||p[1]>=h)continue;all.push([p,t.X]);const i=Math.round(p[1]*k),j=Math.round(p[0]*k);if(i<tall&&j<wide&&mask[i*wide+j]>0&&t.seen.has(key))inside.push([p,t.X]);}
+      const {depth:guess,near,sharp}=distance(all,inside,outline,far),spotted=this.spotted(o,c0),known=!!spotted||sharp,depth=spotted?far(spotted):guess;if(!depth)return;
+      const views=this.spread(this.views.map(q=>({...q,camera:this.cam(q.n)})).filter(q=>q.camera),v.map((q,i)=>e[i]+q*depth));
+      const look=new Look(this,o,c0,depth),seen=look.views.length;
+      // Flat: planes through the measured points, and boards that face the camera, compared with the other pictures.
+      const reach=.3*Math.min(b[2]-b[0],b[3]-b[1]),weigh=q=>Math.exp(-((q[0][0]-px)**2+(q[0][1]-py)**2)/(2*reach*reach))+1e-3,tries=[];let left=inside,share=null;
+      if(this.flat){const p=look.numbers(this.flat);if(look.fine(p))tries.push(p);}
+      for(let i=0;i<4&&left.length>=8;i++){
+        const s=flatShape(left.map(q=>q[1]),left.map(weigh),.012*depth);if(!s)break;if(i===0)share=s.share;const p=look.numbers(s);if(look.fine(p))tries.push(p);
+        left=left.filter(q=>Math.abs(dot(s.n,q[1])-s.d)>.012*depth);
+      }
+      const hit=p=>{const q=look.plane(p),t=(q.d-dot(q.n,e))/dot(q.n,v);return v.map((a,i)=>e[i]+a*t);};
+      const tilt=1/f0(c0,v,depth);for(const k of [.8,.9,1,1.12,1.25])tries.push([tilt/k,0,0]);
+      // The print has already shown how far away the tapped spot is. A reflection moves like print too, but then
+      // the edges around it say something else.
+      let flat=null,trust=!!spotted;const apart=X=>trust&&X?2*Math.max(0,Math.abs(far(X)/depth-1)-.02):0;
+      if(seen){
+        const s=tries.map(p=>({p,score:look.score(look.flat(p))})),best=()=>s.map(q=>({...q,score:q.score-apart(hit(q.p))})).sort((x,y)=>y.score-x.score).slice(0,2).map(q=>look.settle(q.p)).map(q=>({...q,score:q.score-apart(hit(q.p))})).sort((x,y)=>y.score-x.score)[0];
+        flat=best();
+        if(trust&&flat.score<.55){trust=false;const free=best();if(free.score>.55&&free.score>flat.score+.2)flat=free;else trust=true;}
+      }else flat={p:tries[0],score:0};
+      const plane=look.plane(flat.p);
+      // Round: the outlines from all sides.
+      let round=null;
+      for(const q of views)if(q.boxy===undefined)Object.assign(q,this.views.find(o=>o.n===q.n).form||=form(this.cv,q.mask,q.wide));
+      const boxy=median(views.map(q=>q.boxy)),even=median(views.map(q=>q.even)),up=this.standing(all,o,c0,near||depth,outline);
+      if(views[0].boxy>.03&&boxy>.06&&views.length>=2){
+        const full={...outline,point:[px,py]};round=roundShape(size,views,full,(known?[.85,1,1.15]:[.65,.8,1,1.2,1.5]).map(q=>q*depth),up);
+        if(known&&near&&(!round||round.off>1.5)){const again=roundShape(size,views,full,[.65,.8,1,1.2,1.5].map(q=>q*near),up);if(again&&(!round||again.off<round.off))round=again;}
+        // How far the outlines disagree, as a share of the radius.
+        if(round){round.rough=round.off*see(c0,round.P)[2]/this.f/round.r;if(round.used<Math.min(4,views.length)||round.rough>.06)round=null;}
+      }
+      const c=[[b[0],b[1]],[b[2],b[1]],[b[2],b[3]],[b[0],b[3]]].map(([x,y])=>[.85*x+.15*(b[0]+b[2])/2,.85*y+.15*(b[1]+b[3])/2]);
+      let roundly=0;
+      if(round&&seen){const s={kind:'round',data:round,axis:outline.axis};roundly=look.score(camera=>{const at=place(size,s,c0,camera);if(!at?.state)return null;const g=Surface.fromSpec(at.surface),lift=g.lifter(at.start);return (x,y)=>{const uv=lift(x,y),p=uv&&g.project(uv,at.state);return p&&p[2]>.1?p:null;};})-apart(front(round,e,v));}
+      const was=this.shape?.views>2?this.shape.kind:null,held=was==='round'?-.12:was?.12:0,lead=roundly-flat.score,least=!round?9:even>.925&&round.rough<(was==='round'?.06:.045)?-.5:even<.8?.05:round.rough<.03&&round.turn>.35?-.35:outline.round?-.1:.05,pick=round&&seen&&round.turn>.04&&lead>least+held?'round':'flat';      // to change its mind it needs a better reason
+      const middle=pick==='round'?round.P:v.map((q,i)=>e[i]+q*(plane.d-dot(plane.n,e))/dot(plane.n,v));this.flat=plane;
+      this.shape={home:o.n,kind:pick,data:pick==='round'?round:plane,corners:c,axis:outline.axis,camera:c0,middle,sure:!!spotted&&!trust&&flat.score>.6,rough:!seen||Math.max(roundly,flat.score)<.4,views:views.length,
+        notes:{known,inside:inside.length,share,seen,turn:look.turn,flat:flat.score,fine:flat.fine,round:round&&[round.rough,round.used,round.turn,round.k,roundly],boxy,even,up:!!up,spotted:trust,isround:!!outline.round,quad:!!outline.quad}};
+    }
+    /** The tapped outline and those seen from the most different sides. */
+    spread(views,X){
+      if(views.length<=VIEWS+1)return views;const way=views.map(q=>unit(eye(q.camera).map((v,i)=>v-X[i]))),had=[0];
+      while(had.length<=VIEWS){let best=-1,most=-1;views.forEach((q,i)=>{if(had.includes(i))return;const t=Math.min(...had.map(j=>1-dot(way[i],way[j])));if(t>most){most=t;best=i;}});had.push(best);}
+      return had.map(i=>views[i]);
+    }
+    /** Where the tapped spot is in the room, from where the print carried it, or null. */
+    spotted(o,c0){
+      const at=[[c0,o.outline.point]];for(const k of this.keys)if(k.tap&&k.camera&&k.n!==o.n)at.push([k.camera,k.tap]);if(at.length<3)return null;
+      const v=PhoneScene.locate(this.size,at);return v&&v.off<2&&v.angle>.06?v.X:null;
+    }
+    /** Which way is up from the table the object stands on, or null. */
+    standing(all,o,c0,depth,outline){
+      const b=outline.box,span=b[2]-b[0],k=o.wide/this.width,tall=o.mask.length/o.wide,under=all.filter(([p])=>{const i=Math.round(p[1]*k),j=Math.round(p[0]*k);return !(i<tall&&j<o.wide&&o.mask[i*o.wide+j]>0)&&p[1]>b[1]+.5*(b[3]-b[1]);});
+      if(under.length<20)return null;const foot=[(b[0]+b[2])/2,b[3]],s=flatShape(under.map(q=>q[1]),under.map(([p])=>1/(1+((p[0]-foot[0])**2+(p[1]-foot[1])**2)/(1.5*span)**2)),.015*depth);
+      if(!s||s.share<.4)return null;const n=[0,1,2].map(i=>c0[i*3]*s.n[0]+c0[i*3+1]*s.n[1]+c0[i*3+2]*s.n[2]),flat=Math.hypot(n[0],n[1]);
+      // A thing that lies on its side, or a wall behind it, says nothing about its axis.
+      if(flat<.25)return null;const lined=(n[0]*outline.axis[0]+n[1]*outline.axis[1])/flat;return Math.abs(lined)>.8?s.n.map(v=>v*Math.sign(lined)):null;
+    }
+    states(shape,c0,camera=c0){return place(this.size,shape,c0,camera);}
+  }
+  /** boxy: smallest error, as a share of the size, when the outline gets six corners. Small for boxes, larger for round things.
+   *  even: how well the outline matches its own mirror image. Bottles and cups do from every side, shoes and cameras do not. */
+  function form(cv,mask,wide){
+    const m=new cv.Mat(mask.length/wide,wide,cv.CV_8UC1),list=new cv.MatVector(),tree=new cv.Mat();m.data.set(mask);cv.findContours(m,list,tree,cv.RETR_EXTERNAL,cv.CHAIN_APPROX_NONE);
+    let best=null,most=0;for(let i=0;i<list.size();i++){const c=list.get(i),a=cv.contourArea(c);if(a>most){best?.delete();best=c;most=a;}else c.delete();}
+    let high=0;if(best){const hull=new cv.Mat(),poly=new cv.Mat();cv.convexHull(best,hull);const size=Math.sqrt(Math.max(1,cv.contourArea(hull)));let low=0;high=.4;for(let i=0;i<12;i++){const e=(low+high)/2;cv.approxPolyDP(hull,poly,e*size,true);if(poly.rows<=6)high=e;else low=e;}for(const q of [hull,poly,best])q.delete();}
+    for(const q of [m,list,tree])q.delete();return {boxy:high,even:mirrored(mask,wide)};
+  }
+  function mirrored(mask,wide){
+    const tall=mask.length/wide,k=Math.max(1,Math.max(wide,tall)/120),w=Math.floor(wide/k),h=Math.floor(tall/k),m=new Uint8Array(w*h),xs=[],ys=[];let cx=0,cy=0,best=0;
+    for(let y=0;y<h;y++)for(let x=0;x<w;x++)if(mask[Math.floor(y*k)*wide+Math.floor(x*k)]>0){m[y*w+x]=1;xs.push(x);ys.push(y);cx+=x;cy+=y;}
+    const n=xs.length;if(!n)return 0;cx/=n;cy/=n;
+    for(let a=-.8;a<.81;a+=.08){const u=Math.cos(a),v=-Math.sin(a);for(let s=-3;s<=3;s++){
+      const d=u*cx+v*cy+s*.04*Math.sqrt(n);let both=0;
+      for(let i=0;i<n;i++){const t=2*(d-u*xs[i]-v*ys[i]),x=Math.round(xs[i]+t*u),y=Math.round(ys[i]+t*v);if(x>=0&&y>=0&&x<w&&y<h&&m[y*w+x])both++;}
+      best=Math.max(best,both/(2*n-both));}}
+    return best;
+  }
+  /** Where a line of sight from e first meets a round shape, near enough: its axis less the radius. */
+  function front(s,e,v){
+    const n=[v[1]*s.d[2]-v[2]*s.d[1],v[2]*s.d[0]-v[0]*s.d[2],v[0]*s.d[1]-v[1]*s.d[0]],l=dot(n,n);if(l<1e-6)return null;const q=s.P.map((a,i)=>a-e[i]),m=[s.d[1]*n[2]-s.d[2]*n[1],s.d[2]*n[0]-s.d[0]*n[2],s.d[0]*n[1]-s.d[1]*n[0]];
+    const t=dot(q,m)/l,miss=dot(q,n)/Math.sqrt(l);return Math.abs(miss)<s.r?v.map((a,i)=>e[i]+a*(t-Math.sqrt((s.r**2-miss**2)/l))):null;
+  }
+  /** Depth along the camera's axis of a spot `far` away in direction v. */
+  const f0=(c,v,far)=>far*(c[6]*v[0]+c[7]*v[1]+c[8]*v[2]);
+  /** How far away the object is, from the points measured on it, or else at its foot, or else around the tap. */
+  function distance(all,inside,{box:b,point:[px,py]},far){
+    const d=inside.map(([,X])=>far(X)).sort((x,y)=>x-y),span=b[2]-b[0],foot=all.filter(([p])=>p[0]>b[0]-span&&p[0]<b[2]+span&&p[1]>b[3]-.25*span&&p[1]<b[3]+.4*span).map(([,X])=>far(X)),near=foot.length>4?median(foot):null,sharp=d.length>5;
+    return {near,sharp,depth:sharp?d[Math.floor(.3*d.length)]:near||(all.length>8?median(all.slice().sort((x,y)=>Math.hypot(x[0][0]-px,x[0][1]-py)-Math.hypot(y[0][0]-px,y[0][1]-py)).slice(0,12).map(([,X])=>far(X))):null)};
+  }
+  /** The surface and its state in one frame, in the terms of phone-surface.js. */
+  function place(size,shape,c0,camera){
+    const made=shape.kind==='round'?roundStates(size,[c0,camera],0,shape.data,shape.axis):flatStates(size,[c0,camera],0,shape.data,shape.corners);
+    return made&&made.states[0]&&{surface:made.surface,state:made.states[1],start:made.states[0]};
+  }
+
+  /** What the page talks to. Same calls and answers as phone-tracker.js.
+   *  `send` hands work to the mapper: {type:'begin'|'forget'|'key'|'spot'|'tap'|'outline'|'reset', ...}. */
+  class Live {
+    constructor(cv,send){this.cv=cv;this.send=send;this.print=new PhoneTracker.Tracker(cv);this.follower=null;this.reset();}
+    reset(){this.follower?.close();this.follower=null;this.print.reset();this.map=null;this.clear();this.send({type:'reset'});}
+    /** Forget the object, not the room. */
+    clear(){Object.assign(this,{outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,apart:0,moved:false,gain:1,before:null});}
+    close(){this.follower?.close();this.follower=null;this.print.close();}
+    /** Drop the object but stay in the room. */
+    forget(){if(!this.follower)return this.reset();this.print.reset();this.clear();if(this.map)this.map.shape=null;this.send({type:'forget'});}
+    get lost(){return !this.out?.valid;}
+    result(){return this.out||this.answer(null,'not-started');}
+    /** A picture from before the tap. The room is learned while the person points the camera, so that the
+     *  object's place is known almost at once after the tap. */
+    watch({gray,width,height}){this.room(width,height);this.step(gray);return this.out=this.answer(null,'watching');}
+    room(width,height){
+      if(this.follower&&this.size.width===width&&this.size.height===height)return;
+      this.reset();this.size={width,height};this.follower=new Follower(this.cv,this.size);this.send({type:'begin',width,height});
+    }
+    start(frame){
+      const {gray,width,height}=frame;this.room(width,height);this.print.reset();this.clear();if(this.map)this.map.shape=null;this.send({type:'forget'});
+      this.before=gray.slice();this.print.start(frame);this.follower.hold=null;this.step(gray,true);this.home=this.follower.hold=this.follower.n;this.stood=this.follower.camera&&{camera:this.follower.camera,serial:this.map.serial};return this.out=this.answer(null,'awaiting-mask');
+    }
+    step(gray,wanted=false){
+      const key=this.follower.next(gray,wanted);this.keyed=key?key.n:null;
+      if(key)this.send({type:'key',key});
+    }
+    setMask(data){
+      const r=this.print.setMask(data);if(!r.outline)return this.out=r;
+      this.outline=r.outline;this.anchor={n:this.home,m:[1,0,0,0,1,0]};this.first=this.heft(data);this.mask={mask:data.mask,width:data.width};this.send({type:'tap',n:this.home,mask:data.mask,wide:data.width,outline:r.outline});return this.out=this.choose(r);
+    }
+    update(frame){
+      if(!this.follower||this.home===null||frame.width!==this.size.width||frame.height!==this.size.height)return this.out=this.print.update(frame);
+      this.step(frame.gray);
+      if(!this.outline){this.print.update(frame);return this.out=this.answer(null,'awaiting-mask');}
+      // Once the room carries the design, the print is only looked at now and then.
+      const sure=this.scene();let r=null;
+      if(!sure&&!(this.print.lost&&this.follower.map&&this.follower.n%3)||!this.print.lost&&this.print.state)r=this.print.update(frame);
+      if(r?.valid&&this.keyed!==null){const tap=this.at(r,this.outline.point);if(tap)this.send({type:'spot',n:this.keyed,tap});}
+      const out=this.out=this.choose(r,sure);out.key=this.keyed;if(out.by&&out.by!=='print')out.gain=this.light(frame.gray,out);else this.gain=out.gain||1;return out;
+    }
+    /** A newer map from the mapper. */
+    use(map){if(!this.follower)return;if(map.shape&&map.shape.home!==this.home)map={...map,shape:null,ask:null};this.follower.use(map);if(this.map&&this.map.serial!==map.serial){this.moved=false;this.apart=0;this.agreed=0;}this.map=map;if(map.ask&&this.waiting.length<4)this.waiting.push(map.ask);}
+    /** The key frame to outline next, {n,point}, or null. Until the shape is known this is the newest one:
+     *  its outline shows where a plain object is now, and later gives the shape. Every one must be answered
+     *  with outlined() before the next is asked for. */
+    ask(){
+      if(!this.outline||this.asking)return null;const next=this.waiting.shift();if(next){this.asking=true;return next;}
+      const key=this.follower.keys.at(-1);if(this.map?.shape||!key||key.n<=Math.max(this.asked,this.home))return null;
+      const m=this.carry(key.n);if(!m)return null;const [x,y]=this.outline.point,p=[(m[0]*x+m[1]*y+m[2])/this.size.width,(m[3]*x+m[4]*y+m[5])/this.size.height];
+      if(p.some(v=>v<.06||v>.94))return null;this.asked=key.n;this.asking=true;return {n:key.n,point:{x:p[0],y:p[1]}};
+    }
+    /** The outline asked for. `mask` is null when none was found. */
+    outlined({n,mask,wide}){
+      this.asking=false;if(!mask||!this.outline)return;const m=this.carry(n),now=this.heft({mask,width:wide}),was=this.first;
+      if(m&&now&&was){
+        // Keep the turn from the surroundings and take size and place from the outline.
+        const k=Math.sqrt(now.area/was.area),turn=Math.atan2(m[3],m[0]),like=k/Math.hypot(m[0],m[3]);
+        if(like>.6&&like<1.6&&!now.cut&&!was.cut){const c=k*Math.cos(turn),q=k*Math.sin(turn);this.anchor={n,m:[c,-q,now.x-c*was.x+q*was.y,q,c,now.y-q*was.x-c*was.y]};this.origin=null;}
+        else if(!(like>.5&&like<2)&&!now.cut)return;       // something else was outlined
+      }
+      this.send({type:'outline',n,mask,wide});
+    }
+    /** Middle and area of an outline, in camera pixels, and whether the picture cuts it off. */
+    heft({mask,width}){
+      const k=this.size.width/width,tall=mask.length/width;let a=0,x=0,y=0,cut=false;for(let i=0;i<tall;i+=2)for(let j=0;j<width;j+=2)if(mask[i*width+j]>0){a++;x+=j;y+=i;if(i<4||j<4||i>tall-5||j>width-5)cut=true;}
+      return a?{area:a*4*k*k,x:x/a*k,y:y/a*k,cut}:null;
+    }
+    /** Where the room says the design is, or null. */
+    scene(){
+      const s=this.map?.shape,c=this.follower.camera;if(!s||!c||this.moved)return null;
+      const made=place({...this.size,f:this.map.f},s,s.camera,c);return made?{...made,rough:s.rough,hidden:!made.state}:null;
+    }
+    choose(r,room=this.scene()){
+      this.watchHand(r,room);if(this.moved)return r?.valid?{...r,by:'print'}:this.answer(null,'searching');
+      if(room&&!room.rough&&r?.valid&&this.agreed<AGREED&&this.map.shape.views<5&&!this.map.shape.sure){
+        // The print is right while it lasts. The room takes over once both say the same,
+        // or once the object's shape is known from many sides.
+        const a=this.at(r,this.outline.point),b=room.state&&this.at({surface:room.surface,state:room.state},this.outline.point),box=this.outline.box;
+        const near=a&&b&&Math.hypot(a[0]-b[0],a[1]-b[1])<.03*Math.min(box[2]-box[0],box[3]-box[1]);this.agreed=near?this.agreed+1:0;
+        if(this.agreed<AGREED)return {...r,by:'print'};
+      }
+      if(room&&!room.rough){
+        if(room.hidden)return this.answer(null,'turned-away',room);
+        return this.answer(room.state,'tracking',room,'room');
+      }
+      if(r?.valid)return {...r,by:'print'};
+      const board=this.map&&(!this.map.shape||this.map.shape.rough)&&this.follower.camera?this.guess():null;
+      if(board?.state)return this.answer(board.state,'tracking',board,'guess');
+      const m=!this.map?.shape&&this.carry();if(m)return this.answer([...m,0,0,1],'tracking',{surface:{kind:'plane',...this.size}},'nearby');
+      if(room?.state)return this.answer(room.state,'tracking',room,'rough');
+      return this.answer(null,'searching');
+    }
+    /** Until the shape is measured: a board that faces the person, as far away as the points on the object. */
+    guess(){
+      const {serial}=this.map,size={...this.size,f:this.map.f};
+      if(this.board?.serial!==serial||this.board.map!==this.map&&this.board.few){
+        const c=this.follower.keys.find(k=>k.n===this.home)?.camera||(this.stood?.serial===serial?this.stood.camera:null);if(!c)return null;
+        const {mask,width}=this.mask,o=this.outline,e=eye(c),k=width/size.width,tall=mask.length/width,all=[],inside=[];
+        for(const X of this.map.X.values()){const p=spot(size,c,X);if(!p||p[0]<0||p[1]<0||p[0]>=size.width||p[1]>=size.height)continue;all.push([p,X]);const i=Math.round(p[1]*k),j=Math.round(p[0]*k);if(i<tall&&j<width&&mask[i*width+j]>0)inside.push([p,X]);}
+        const {depth}=distance(all,inside,o,X=>gap(X,e));if(!depth)return null;const v=beam(size,c,o.point),n=[c[6],c[7],c[8]],b=o.box;
+        this.board={kind:'flat',serial,map:this.map,few:all.length<30,camera:c,axis:o.axis,data:{n,d:dot(n,v.map((q,i)=>e[i]+q*depth))},corners:[[b[0],b[1]],[b[2],b[1]],[b[2],b[3]],[b[0],b[3]]].map(([x,y])=>[.85*x+.15*(b[0]+b[2])/2,.85*y+.15*(b[1]+b[3])/2])};
+      }
+      return place(size,this.board,this.board.camera,this.follower.camera);
+    }
+    /** Notice when the object itself is picked up: its print then goes somewhere else than its place in the room. */
+    watchHand(r,room){
+      if(!r?.valid||!room?.state||room.rough||this.map.shape.views<4||this.map.shape.sure)return;const p=this.outline.point,a=this.at(r,p),b=this.at({surface:room.surface,state:room.state},p),o=this.outline.box;if(!a||!b)return;
+      const off=Math.hypot(a[0]-b[0],a[1]-b[1])/Math.sqrt((o[2]-o[0])*(o[3]-o[1]));this.apart=off>.35?this.apart+1:0;if(this.apart>10)this.moved=true;else if(off<.05)this.moved=false;
+    }
+    /** How much brighter the object is than when it was tapped. */
+    light(gray,{surface,state}){
+      const f=Surface.fromSpec(surface),{width:w,height:h}=this.size,[x,y]=this.outline.point,b=this.outline.box,r=.12*Math.min(b[2]-b[0],b[3]-b[1]),a=[],c=[];
+      for(let i=-3;i<=3;i++)for(let j=-3;j<=3;j++){
+        const px=Math.round(x+i*r/3),py=Math.round(y+j*r/3);if(px<0||py<0||px>=w||py>=h)continue;const uv=f.lift(px,py,f.start),q=uv&&f.project(uv,state);if(!q)continue;
+        const u=Math.round(q[0]),v=Math.round(q[1]);if(u>=0&&v>=0&&u<w&&v<h&&q[2]>.1){a.push(this.before[py*w+px]);c.push(gray[v*w+u]);}
+      }
+      if(a.length>12)this.gain+=(Math.min(1.6,Math.max(.4,(median(c)+8)/(median(a)+8)))-this.gain)*.15;return this.gain;
+    }
+    /** Before the map is ready: from the tapped frame to now, or to key frame n, by the last outline and what
+     *  has been seen closest to the object since. */
+    carry(n=null){
+      const f=this.follower,{n:from,m:start}=this.anchor,key=f.keys.find(k=>k.n===from),to=n===null?null:f.keys.find(k=>k.n===n);if(!key||n!==null&&!to)return null;if(n===from)return start;
+      if(!this.origin)this.origin=new Map(key.ids.map((id,i)=>[id,key.at[i]]));
+      const o=this.outline.box,c=[[o[0],o[1]],[o[2],o[1]],[o[2],o[3]],[o[0],o[3]]].map(([x,y])=>[start[0]*x+start[1]*y+start[2],start[3]*x+start[4]*y+start[5]]),b=[Math.min(...c.map(p=>p[0])),Math.min(...c.map(p=>p[1])),Math.max(...c.map(p=>p[0])),Math.max(...c.map(p=>p[1]))];
+      const size=Math.max(b[2]-b[0],b[3]-b[1]),far=p=>Math.hypot(Math.max(b[0]-p[0],0,p[0]-b[2]),Math.max(b[1]-p[1],0,p[1]-b[3]));
+      const ends=to?to.ids.map((id,i)=>({id,at:to.at[i]})):f.live,pairs=ends.filter(l=>this.origin.has(l.id)).map(l=>({a:this.origin.get(l.id),b:l.at})).map(q=>({...q,d:far(q.a)})).sort((x,y)=>x.d-y.d).filter((q,i)=>i<12||q.d<.25*size);
+      if(pairs.length<6)return null;let w=pairs.map(q=>1/(1+(q.d/(.1*size))**2)),m=null;
+      for(let pass=0;pass<4;pass++){m=similar(pairs,w);if(!m)return null;w=pairs.map(q=>{const e=Math.hypot(m[0]*q.a[0]+m[1]*q.a[1]+m[2]-q.b[0],m[3]*q.a[0]+m[4]*q.a[1]+m[5]-q.b[1]);return 1/(1+(q.d/(.1*size))**2)/(1+(e/2)**2);});}
+      return [m[0]*start[0]+m[1]*start[3],m[0]*start[1]+m[1]*start[4],m[0]*start[2]+m[1]*start[5]+m[2],m[3]*start[0]+m[4]*start[3],m[3]*start[1]+m[4]*start[4],m[3]*start[2]+m[4]*start[5]+m[5]];
+    }
+    at(r,[x,y]){const f=Surface.fromSpec(r.surface),uv=f.lift(x,y,f.start),p=uv&&f.project(uv,r.state);return p?[p[0],p[1]]:null;}
+    answer(state,reason,room=null,by=null){
+      const p=this.print;return {valid:!!state,reason,state,surface:room?.surface||p.surface?.spec||null,outline:this.outline,gain:this.gain,by,key:this.keyed,
+        diagnostics:{matches:this.follower?.live.length??0,share:this.follower?.agree??0,views:this.map?.shape?.views??0,shape:room?.surface?.kind??null,settled:!!room&&!room.rough,held:0}};
+    }
+  }
+  /** Least-squares turn, scale and shift taking a to b. */
+  function similar(pairs,w){
+    let W=0,ax=0,ay=0,bx=0,by=0;pairs.forEach((q,i)=>{W+=w[i];ax+=w[i]*q.a[0];ay+=w[i]*q.a[1];bx+=w[i]*q.b[0];by+=w[i]*q.b[1];});ax/=W;ay/=W;bx/=W;by/=W;
+    let c=0,s=0,n=0;pairs.forEach((q,i)=>{const x=q.a[0]-ax,y=q.a[1]-ay,u=q.b[0]-bx,v=q.b[1]-by;c+=w[i]*(x*u+y*v);s+=w[i]*(x*v-y*u);n+=w[i]*(x*x+y*y);});if(!(n>1e-6))return null;c/=n;s/=n;
+    return [c,-s,bx-c*ax+s*ay,s,c,by-s*ax-c*ay];
+  }
+  return {Follower,Mapper,Live,place};
+});

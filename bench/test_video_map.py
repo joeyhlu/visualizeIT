@@ -12,8 +12,8 @@ try:
 except ImportError:
     pycolmap = None
 
-from bench.video_map import (BlurMatch, MappingError, Painter, Placement, Scene, Surface, Tracks, _attached, _flow, _follow_whip,
-                             _glide, _jumps, _link_wide, _look_wide, _standing_axis, map_video, surface_points)
+from bench.video_map import (BlurMatch, MappingError, Painter, Placement, ROOM, Scene, Surface, Tracks, _attached, _flow,
+                             _follow_whip, _glide, fit_room, _jumps, _link_wide, _look_wide, _standing_axis, map_video, surface_points)
 
 W, H, F = 480, 360, 420.
 K = np.array([[F, 0, W / 2 - .5], [0, F, H / 2 - .5], [0, 0, 1.]])
@@ -245,6 +245,35 @@ class TestPainter(unittest.TestCase):
         drawn, image = self.paint(s, camera(180))
         self.assertFalse(drawn)
         self.assertFalse(image.any())
+
+    def test_fine_print_drawn_small_turns_grey_and_not_speckled(self):
+        stripes = np.full((512, 512, 4), 255, np.uint8)
+        stripes[:, ::4, :3] = stripes[:, 1::4, :3] = 0        # lines two pixels wide
+        s = Surface('planar', np.zeros(3), np.diag([1., 1, -1]), 0., (1., 1.), 9)
+        for far in (6., 12.):
+            for turn, roll in ((0., 0.), (65., 0.), (0., 90.)):     # facing, narrow but still tall, on its side
+                with self.subTest(far=far, turn=turn, roll=roll):
+                    a, b = np.radians([turn, roll])
+                    R = np.array([[np.cos(b), -np.sin(b), 0], [np.sin(b), np.cos(b), 0], [0, 0, 1]]) @ np.array(
+                        [[np.cos(a), 0, np.sin(a)], [0, 1, 0], [-np.sin(a), 0, np.cos(a)]])
+                    image = np.full((H, W, 3), 128, np.uint8)
+                    Painter(Scene(K, 0., np.zeros((0, 3, 4)), {}), s, stripes, Placement(1.), (1, 1)).draw(image, np.c_[R, [0, 0, far]])
+                    middle = image[H // 2 - 8:H // 2 + 8, W // 2 - 4:W // 2 + 4].astype(float)
+                    self.assertLess(middle.std(), 12)
+                    self.assertLess(abs(middle.mean() - 128), 15)
+
+    def test_design_moves_and_shrinks_to_stay_on_the_object(self):
+        room = np.ones((49, 49), bool)
+        s = Surface('planar', np.zeros(3), np.diag([1., 1, -1]), 0., (2., 2.), 9, room=room)
+        shift, share = fit_room(s, 1.6, 1.6, np.eye(2))
+        self.assertEqual((*shift, share), (0, 0, 1))
+        room[:, :18] = False                # nothing there on the left
+        shift, share = fit_room(s, 1.6, 1.6, np.eye(2))
+        self.assertGreater(shift[0], 0)
+        self.assertLess(share, 1)
+        edge = ((17.5 - 24) / 49 * ROOM) * 2
+        self.assertGreater(shift[0] - share * .8, edge - .05)
+        self.assertLess(shift[0] + share * .8, 1.2)
 
     def test_cylinder_design_turns_out_of_sight(self):
         s = Surface('cylinder', np.zeros(3), np.diag([1., 1, -1]), .5, (1., 1.), 9)

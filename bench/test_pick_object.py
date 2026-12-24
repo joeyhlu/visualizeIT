@@ -1,4 +1,5 @@
 """Lining a design up with a clicked object, on made-up scenes with known answers."""
+from dataclasses import replace
 from pathlib import Path
 import sys
 import unittest
@@ -87,7 +88,78 @@ class TestAlign(unittest.TestCase):
             po.align(scene, tracks, 0, np.zeros((H, W, 3), np.uint8), (200, 200))
 
 
+    def test_a_plain_middle_does_not_tilt_the_side(self):
+        """Only the rim of a plain seat can be measured. A few stray points lie near the click."""
+        pose = pose_at(30)
+        mask = cv2.fillConvexPoly(np.zeros((H, W), np.uint8), np.rint(project(CORNERS, pose)).astype(int), 1) > 0
+        rng = np.random.default_rng(3)
+        X = np.c_[rng.uniform(-.68, .68, 1500), rng.uniform(-.88, .88, 1500), np.zeros(1500)]
+        X = X[(np.abs(X[:, 0]) > .6) | (np.abs(X[:, 1]) > .8)]
+        stray = np.c_[rng.uniform(-.08, .08, (300, 2)), np.zeros(300)]
+        stray[:, 2] = 1.5 * stray[:, 0]
+        X = np.r_[X, stray]
+        trust = np.where(np.arange(len(X)) < len(X) - len(stray), 1., .3)
+        side = po._Side(X, project(X, pose), trust, 2., (X, project(X, pose)))
+        scene, tracks = self.scene(pose)
+        with mock.patch.object(po, 'object_mask', return_value=mask), mock.patch.object(po, '_measure', return_value=side):
+            s = po.align(scene, tracks, 0, picture(pose, cover()), project([[0, 0, 0]], pose)[0], 'planar')
+        self.assertGreater(abs(s.axes[2, 2]), np.cos(np.radians(3)))
+
+    def test_an_outline_around_several_things_leaves_the_design_at_the_tap(self):
+        scene, side = Scene(K, 0., pose_at(0)[None], {}), Surface('planar', np.zeros(3), np.diag([1., 1, -1]), 0., (2., 1.), 9,
+                                                                     room=np.ones((49, 49), bool))
+        q = np.rint(po.corners(scene, 0, side)).astype(int)
+        own = np.zeros((H, W), bool)
+        own[q[0, 1]:q[2, 1], q[0, 0]:q[2, 0]] = True
+        tap = project([[.5, .1, 0]], pose_at(0))[0]
+        self.assertIs(po._at_tap(scene, 0, side, own, tap), side)
+        both = own.copy()
+        both[q[2, 1]:q[2, 1] + 110, q[0, 0]:q[2, 0]] = True       # another one below it
+        s = po._at_tap(scene, 0, side, both, tap)
+        np.testing.assert_allclose(s.origin, [.5, .1, 0], atol=1e-6)
+        np.testing.assert_allclose(s.size, [1.6, .8], atol=1e-6)
+        ends = np.pad(np.ones((41, 41), bool), 4)       # the object stops at the side's own edges
+        edged = replace(side, room=ends)
+        self.assertIs(po._at_tap(scene, 0, edged, both, tap), edged)
+        with self.assertRaisesRegex(MappingError, 'plain or shiny'):
+            po._at_tap(scene, 0, side, both, project([[.5, .9, 0]], pose_at(0))[0])
+
+    def test_a_badly_measured_spot_is_not_an_edge(self):
+        whole = np.pad(np.ones((41, 41), bool), 4)
+        spotty, open_ = whole.copy(), whole.copy()
+        spotty[20:26, 12:30] = False
+        open_[20:26, :30] = False           # reaches the outside, so the object really stops there
+        np.testing.assert_array_equal(po._filled(spotty), whole)
+        np.testing.assert_array_equal(po._filled(open_), open_)
+
+    def test_the_opening_of_a_mug_is_not_part_of_its_side(self):
+        a = np.radians(-35)                 # looking down at it
+        pose = np.array([[1, 0, 0, 0], [0, np.cos(a), np.sin(a), 0], [0, -np.sin(a), np.cos(a), 4.]])
+        turn, high = (v.ravel() for v in np.meshgrid(np.linspace(-np.pi, np.pi, 240), np.linspace(-.5, .5, 60)))
+        X = np.c_[.5 * np.sin(turn), high, -.5 * np.cos(turn)]
+        C, px = -pose[:, :3].T @ pose[:, 3], project(X, pose)
+        mask = cv2.fillConvexPoly(np.zeros((H, W), np.uint8), cv2.convexHull(np.rint(px).astype(np.int32)), 1) > 0
+        front = (X * [1, 0, 1] * (C - X)).sum(1) > 0
+        rim = project(np.c_[.5 * np.sin(turn), np.full(len(X), -.5), -.5 * np.cos(turn)], pose).astype(np.float32)
+        opening = cv2.convexHull(rim)
+        seen = front | np.array([cv2.pointPolygonTest(opening, tuple(map(float, p)), False) > 0 for p in px])
+        side = po._Side(X[seen], px[seen], np.ones(seen.sum()), 2., (X[seen], px[seen]))
+        s = Surface('cylinder', np.zeros(3), np.array([[1., 0, 0], [0, 1, 0], [0, 0, -1]]), .5, (1., 1.4), 99)
+        scene = Scene(K, 0., pose[None], {})
+        self.assertAlmostEqual(po._rim(scene, 0, mask, side, s), -.5, delta=.03)
+        closed = po._Side(X[front], px[front], np.ones(front.sum()), 2., (X[front], px[front]))
+        self.assertEqual(po._rim(scene, 0, mask, closed, s), -np.inf)
+
+
 class TestPickBox(unittest.TestCase):
+    def test_a_handle_does_not_count_as_the_body(self):
+        mug = np.zeros((H, W), np.uint8)
+        cv2.rectangle(mug, (200, 100), (300, 240), 1, -1)
+        for x0, x1 in ((300, 345), (155, 200)):     # on either side
+            with self.subTest(x0=x0):
+                shape = cv2.rectangle(mug.copy(), (x0, 130), (x1, 210), 1, -1) > 0
+                np.testing.assert_allclose(po._body(shape, (250, 170)), (200, 100, 301, 241), atol=3)
+
     def test_bottle_outline_gives_its_body_and_a_box_gives_its_extent(self):
         bottle = np.zeros((H, W), np.uint8)
         cv2.rectangle(bottle, (200, 150), (280, 300), 1, -1)
