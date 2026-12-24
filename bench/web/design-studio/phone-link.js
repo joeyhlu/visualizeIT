@@ -71,18 +71,20 @@
     if(!root.MediaRecorder||!kind())return camera.status('This browser cannot record. Use a video from your phone.');
     const parts=[],recorder=new MediaRecorder(stream,{mimeType:kind(),videoBitsPerSecond:12e6}),own=recording={recorder,spot:null,begun:0,clock:0};
     recorder.ondataavailable=({data})=>{if(data.size)parts.push(data);};
-    recorder.onstart=()=>{own.begun=performance.now();own.spot=camera.spot();};
+    // Recording an outlined object means using it, also when its outline comes during the recording.
+    recorder.onstart=()=>{own.begun=performance.now();look();};
+    // The first place that is known, with its time in the clip, and the newest size, turn and position.
+    const look=()=>{camera.use();const spot=camera.spot();if(!spot)return;own.last=spot;own.spot||={x:spot.x,y:spot.y,time:(performance.now()-own.begun)/1000};};
     own.clock=setInterval(()=>{
       const seconds=own.begun?(performance.now()-own.begun)/1000:0;label.textContent=`${Math.floor(seconds/60)}:${String(Math.floor(seconds%60)).padStart(2,'0')}`;
-      own.last=camera.spot()||own.last;if(seconds>=MAX_SECONDS)stop();
+      if(own.begun)look();if(seconds>=MAX_SECONDS)stop();
     },250);
     // Also comes when the camera closes, for example because of a call.
     recorder.onstop=async()=>{
       clearInterval(own.clock);recording=null;record.classList.remove('on');label.textContent='Record';record.setAttribute('aria-label','Record');
       if(!own.begun||performance.now()-own.begun<700||!parts.length)return camera.status('Too short. Record again and walk around the object.');
       camera.status('Opening your recording');
-      // A design that was put on while recording is looked for at the end instead.
-      const spot=own.spot?{...own.spot,frame:0}:own.last?{...own.last,frame:-1}:null,{scale,rotation,moved=[0,0]}=own.last||own.spot||camera.placement();
+      const {spot}=own,{scale,rotation,moved=[0,0]}=own.last||camera.placement();
       if(await Link.saveVideo(new Blob(parts,{type:recorder.mimeType.split(';')[0]}),{spot,scale:Math.round(.8*scale),rotate:Math.round(((rotation+180)%360+360)%360-180),moved}))leave('video.html#continue');
       else camera.status('There is no room on this phone for the recording.');
     };

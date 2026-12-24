@@ -895,6 +895,8 @@
       pendingRevision=++revisionSerial;commitArtwork();cacheArtwork();ui();
     },
     placement:()=>({...placement}),
+    /** Put the design on an object that is outlined but not yet chosen with Use object. */
+    use:()=>canConfirm()&&confirmSelection(),
     /** The place on the object that the design belongs to, right now, as shares of the camera picture.
      *  `moved` is how far the design was dragged from there. */
     spot(){

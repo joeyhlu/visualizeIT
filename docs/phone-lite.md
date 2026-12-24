@@ -31,8 +31,9 @@ so that a phone frees the camera page's memory before it works on a video.
 - **Record.** The camera page records what the camera sees, without the design. The
   video page opens the clip and puts the same design on the same place, with the size,
   turn and position it had. The design is then worked out again from the whole
-  clip, so it does not depend on how well live tracking did. A design that was put on
-  during the recording is looked for in the last frame.
+  clip, so it does not depend on how well live tracking did. An object
+  that is outlined but not yet confirmed counts as chosen. A design that was put on
+  during the recording is looked for at the moment it was first there.
 - **Create.** The video page can send the person to the camera page to make a design, and
   "Back to my video" returns to the same video and place.
 - **Continue with your last video** opens the last clip again.
@@ -46,7 +47,7 @@ The recording has the size of the live camera picture, usually 720p. A video fro
 phone's own camera app is sharper. The microphone is not used.
 
 The camera page is reached only through `PhoneCamera.link` (`design`, `adopt`, `placement`,
-`spot`, `status`), so live tracking can change without touching this.
+`use`, `spot`, `status`), so live tracking can change without touching this.
 
 Checked from start to finish in Chromium with a clip as its camera, and in WebKit. In
 WebKit the design was not tapped on in the live camera before recording.

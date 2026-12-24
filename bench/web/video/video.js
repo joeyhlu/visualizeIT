@@ -97,8 +97,10 @@ function open(data, place) {
   spot = early = picture = null;
   $('finding').hidden = true;
   $('moment').max = job.frames - 1;
-  $('moment').value = place?.spot ? (place.spot.frame < 0 ? job.frames - 1 : place.spot.frame) : 0;
-  if (place) { $('scale').value = place.scale ?? 80; $('rotate').value = place.rotate ?? 0; early = place.spot || null; }
+  // A place from the camera page has a time, one from here a frame.
+  const at = place?.spot;
+  $('moment').value = at ? at.frame ?? Math.round(at.time * job.frames / job.seconds) : 0;
+  if (place) { $('scale').value = place.scale ?? 80; $('rotate').value = place.rotate ?? 0; early = at && {x: at.x, y: at.y}; }
   moved = place?.moved || [0, 0];
   for (const id in read) level($(id));
   show('place');
@@ -184,7 +186,8 @@ async function tap(point) {
 
 /** Keep where the design is, so that it is still there after a visit to the camera page. */
 function remember() {
-  return link?.savePlace({spot: spot && {x: spot.x, y: spot.y, frame: spot.frame}, scale: +$('scale').value, rotate: +$('rotate').value, moved});
+  const at = spot || early && {...early, frame: +$('moment').value};
+  return link?.savePlace({spot: at && {x: at.x, y: at.y, frame: at.frame}, scale: +$('scale').value, rotate: +$('rotate').value, moved});
 }
 
 function ready() {
