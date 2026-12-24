@@ -15,7 +15,7 @@ function take(m){
 /** Everything that came in during the last round is worked through together. */
 function work(){
   due=false;
-  try{for(const m of waiting.splice(0))take(m);const map=mapper?.update();if(map)port.postMessage({map});}
+  try{for(const m of waiting.splice(0))take(m);const soon=mapper?.quick();if(soon)port.postMessage({map:soon});const map=mapper?.update();if(map)port.postMessage({map});}
   catch(error){
     // One bad key frame must not end the map for good: begin again from the next ones.
     port.postMessage({error:words(error)});mapper=null;

@@ -142,8 +142,8 @@
     }
     /** Take over a newer map. */
     use(map){
-      const cv=this.cv,first=!this.map||this.map.serial!==map.serial;for(const m of this.map?.marks||[])m.descriptors.delete();
-      const marks=map.marks.map(m=>{const d=new cv.Mat(m.descriptors.length/32,32,cv.CV_8UC1);d.data.set(m.descriptors);return {camera:m.camera,X:m.X,descriptors:d};});
+      const cv=this.cv,first=!this.map||this.map.serial!==map.serial;if(!map.quick)for(const m of this.map?.marks||[])m.descriptors.delete();
+      const marks=map.quick?this.map.marks:map.marks.map(m=>{const d=new cv.Mat(m.descriptors.length/32,32,cv.CV_8UC1);d.data.set(m.descriptors);return {camera:m.camera,X:m.X,descriptors:d};});
       this.map={...map,marks};const at=new Map(map.cameras);
       this.keys=this.keys.filter((k,i)=>{k.was=k.camera;k.camera=at.get(k.n)||null;if(!k.camera&&i<this.keys.length-12){k.image.delete();k.descriptors.delete();return false;}return true;});
       this.f=map.f;this.own.clear();
@@ -235,6 +235,12 @@
       this.keys.push({n,image,gray,count:ids.length,sharp,spots,descriptors:d,camera:null,guess:camera,tap:null,marks:null});
       ids.forEach((id,i)=>{while(this.tracks.length<=id)this.tracks.push({seen:new Map(),X:null});this.tracks[id].seen.set(k,at[i]);});
     }
+    /** Only place the newest key frames and what they show, which takes a moment. The follower waits for nothing more:
+     *  on a quick walk most of what it follows is new by the time the whole map is worked over. */
+    quick(){
+      if(!this.started||!this.known)return null;this.leave();let grown=false;for(let next;(next=this.next());){next.camera=next.found;this.triangulate();grown=true;}if(!grown)return null;this.fresh=true;
+      const X=new Map();this.tracks.forEach((t,i)=>{if(t.X)X.set(i,t.X);});return {quick:true,f:this.f,slip:this.slip,slab:this.apart?this.slab:null,serial:this.serial,X,cameras:this.keys.filter(k=>k.camera).map(k=>[k.n,k.camera])};
+    }
     /** Bring the map up to date. Returns what the follower needs, or null while there is none. */
     update(){
       if(!this.started){
@@ -244,7 +250,7 @@
         this.triangulate();this.grow();if(this.placed().length<Math.min(3,this.keys.length)){this.keys.forEach(k=>{k.camera=null;});for(const t of this.tracks)t.X=null;return null;}
         this.started=true;
       }else{
-        this.leave();const grown=this.placed().length;for(let next;(next=this.next()||this.refind());){next.camera=next.found;this.triangulate();}
+        this.leave();const grown=this.placed().length-(this.fresh?1:0);this.fresh=false;for(let next;(next=this.next()||this.refind());){next.camera=next.found;this.triangulate();}
         // The place of a newly tapped object comes first.
         if(this.placed().length>grown&&!(this.object&&!this.shape)){this.adjust(4);this.prune();this.triangulate();if(this.keys.length%4===0){this.revisit(5);this.adjust(4);this.prune();}}
       }
@@ -777,7 +783,7 @@
       const box=this.around(out),f=this.follower;return box&&f?this.drift(new Map(f.live.filter(l=>l.was).map(l=>[l.id,l.was])),box,f.live):null;
     }
     /** A newer map from the mapper. */
-    use(map){if(!this.follower)return;if(map.shape&&map.shape.home!==this.home)map={...map,shape:null,ask:null};this.follower.use(map);if(this.map&&this.map.serial!==map.serial){this.moved=false;this.apart=0;this.agreed=0;}this.map=map;if(map.ask&&this.waiting.length<4)this.waiting.push(map.ask);this.settleLean();}
+    use(map){if(!this.follower)return;if(map.quick){if(this.map?.serial===map.serial)this.follower.use(map);return;}if(map.shape&&map.shape.home!==this.home)map={...map,shape:null,ask:null};this.follower.use(map);if(this.map&&this.map.serial!==map.serial){this.moved=false;this.apart=0;this.agreed=0;}this.map=map;if(map.ask&&this.waiting.length<4)this.waiting.push(map.ask);this.settleLean();}
     /** The key frame to outline next, {n,point}, or null. Until the shape is known this is the newest one:
      *  its outline shows where a plain object is now, and later gives the shape. Every one must be answered
      *  with outlined() before the next is asked for. */
