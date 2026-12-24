@@ -17,6 +17,7 @@
   const LEAST=14;                             // corners needed to place the camera
   const REACH=2.5,FAINT=4;                    // pixels a corner may be off, and the same for faint marks on a bare table
   const KEYS=36;                              // key frames kept in the map
+  const LEAP=.006;               // of the long side of the picture, from one picture to the next
   const AGREED=6;                             // frames in a row the room must agree with the print before it leads
   const UNPLACED=14;                          // key frames kept while there is no map yet
   const FEW=130;                              // corners used to find the first cameras
@@ -675,7 +676,7 @@
   /** What the page talks to. Same calls and answers as phone-tracker.js.
    *  `send` hands work to the mapper: {type:'begin'|'forget'|'key'|'spot'|'tap'|'outline'|'reset', ...}. */
   class Live {
-    constructor(cv,send){this.cv=cv;this.send=send;this.print=new PhoneTracker.Tracker(cv);this.follower=null;this.corrected=0;this.based=null;this.reset();}
+    constructor(cv,send){this.cv=cv;this.send=send;this.print=new PhoneTracker.Tracker(cv);this.follower=null;this.corrected=0;this.based=null;this.lastAt=null;this.reset();}
     reset(){this.follower?.close();this.follower=null;this.print.reset();this.map=null;this.clear();this.send({type:'reset'});}
     /** Forget the object, not the room. */
     clear(){this.grip?.close();this.tapped?.mat.delete();for(const q of this.film||[])q.image.mat.delete();Object.assign(this,{grip:null,shown:null,lies:false,steadily:0,votesOff:0,tapped:null,film:null,stage:null,point:null,better:null,bends:false,outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,parted:0,wayward:0,apart:0,moved:false,gain:1,lean:[0,0],before:null,fit:null,body:null,drum:null,kept:null,where:null,doubt:0,steps:null,mean:null,left:false,tremble:0,trembles:false});}
@@ -738,8 +739,17 @@
       const chosen=this.choose(r,sure);if(chosen.valid&&['room','guess','nearby'].includes(chosen.by))this.keep(chosen);const out=this.out=this.fitted(chosen);out.key=this.keyed;
       if(this.keyed!==null&&out.valid&&out.by!=='print'){const p=this.at(out,this.outline.point);if(p){(this.shown||=new Map()).set(this.keyed,p);if(this.shown.size>12)this.shown.delete(this.shown.keys().next().value);}}
       // Tells the drawing apart from the camera's movement when the place itself was corrected.
-      const base=`${out.by}|${this.map?.serial}`;const changed=out.valid&&(this.based?.base!==base||this.based.map!==this.map||this.based.fit!==this.fit),flow=out.valid&&(changed||this.grip)?this.passed(out):null;if(changed){this.based={base,map:this.map,fit:this.fit};this.corrected++;out.flow=flow;}
-      this.tighten(out,flow);out.corrected=this.corrected;if(out.valid){out.gain=this.light(frame.gray,out);out.lean=this.lean;}return out;
+      const base=`${out.by}|${this.map?.serial}|${out.valid?JSON.stringify(out.surface):''}`;const changed=out.valid&&(this.based?.base!==base||this.based.map!==this.map||this.based.fit!==this.fit),flow=out.valid&&(changed||this.grip)?this.passed(out):null;if(changed){this.based={base,map:this.map,fit:this.fit};this.corrected++;out.flow=flow;}
+      this.tighten(out,flow);this.leap(out,flow);out.corrected=this.corrected;if(out.valid){out.gain=this.light(frame.gray,out);out.lean=this.lean;}return out;
+    }
+    /** A place that is not held by the look of the object can hop from one picture to the next, against all that moved
+     *  around it. That is a correction too, for the drawing to glide over. What is behind the object moves differently
+     *  from it as well, but evenly. */
+    leap(out,flow){
+      const p=out.valid&&this.at(out,this.outline.point),was=this.lastAt,last=this.off||[0,0];this.lastAt=p||null;this.off=null;if(!p||!was||out.grip)return;
+      flow||=this.passed(out);if(!flow)return;
+      const off=this.off=[p[0]-flow[0]*was[0]-flow[1]*was[1]-flow[2],p[1]-flow[3]*was[0]-flow[4]*was[1]-flow[5]],far=LEAP*Math.max(this.size.width,this.size.height);
+      if(!out.flow&&Math.hypot(...off)>far&&Math.hypot(off[0]-last[0],off[1]-last[1])>far){this.corrected++;out.flow=flow;if(this.grip)this.grip.base=this.corrected;}
     }
     /** Take out what is left of a slide, by the look of the object itself under the design. */
     tighten(out,flow){

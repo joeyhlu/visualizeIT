@@ -131,6 +131,13 @@
       if(Math.sqrt(off/n)>.5+.02*n)return null;         // a few marks that hardly agree: reflections, or the end of the object
       return {n,of:rows.length,off:Math.sqrt(off/n),m:[1+a[2]/r,a[3]/r,a[0]-(a[2]*X+a[3]*Y)/r,a[4]/r,1+a[5]/r,a[1]-(a[4]*X+a[5]*Y)/r],a};
     }
+    /** How the design's place in view `a` lies to that in view `b`, moved by `flow`, or null. */
+    between(a,b,flow=null){
+      const [x,y]=this.spot;
+      // On something narrow the outer points can lie past its edge.
+      for(const part of [.5,.2]){const d=part*this.reach,from=[],to=[];for(const [u,w] of [[-d,-d],[d,-d],[d,d],[-d,d],[0,0]]){const p=a.to(x+u,y+w),q=b.to(x+u,y+w);if(p&&q){from.push(p);to.push(flow?at(flow,q[0],q[1]):q);}}if(from.length>3)return through(from,to);}
+      return null;
+    }
     /** Correct where `out` has the design in this picture. `base` changes when the shape or the map was measured again,
      *  `flow` is how the picture around the design moved since the frame before, `key` the number of a key frame. */
     hold(image,out,base,flow,key=null){
@@ -138,10 +145,9 @@
       if(jump&&!this.lately)this.fix=SAME;
       else if(jump&&this.last&&flow){
         // Measured again: stay where it was, and let the picture say the rest.
-        const v=view(out.surface,out.state,SAME),[x,y]=this.spot,d=.4*this.reach,from=[],to=[];if(v)for(const [a,b] of [[-d,-d],[d,-d],[d,d],[-d,d],[0,0]]){const p=v.to(x+a,y+b),q=this.last.to(x+a,y+b);if(p&&q){from.push(p);to.push(at(flow,q[0],q[1]));}}
-        const m=from.length>3&&through(from,to);if(m)this.fix=this.nearer(image,out,m);
+        const v=view(out.surface,out.state,SAME),m=v&&this.between(v,this.last,flow);if(m)this.fix=this.nearer(image,out,m);
       }
-      let v=view(out.surface,out.state,this.fix),got=null,moved=0;const bend=v&&this.bend(v);let centre=v&&v.to(...this.spot);
+      let v=view(out.surface,out.state,this.fix),got=null,moved=0,rough=false;const bend=v&&this.bend(v);let centre=v&&v.to(...this.spot);
       if(v&&bend&&centre&&this.looks.length){
         const order=this.looks.map(l=>({l,d:this.unlike(l.bend,bend)})).sort((a,b)=>a.d-b.d),use=[order[0]];const first=order.find(o=>o.l===this.looks[0]);if(first!==order[0]&&first.d<.6&&(!this.calm||key!==null||this.held<5||(this.turn=!this.turn)))use.push(first);
         for(let pass=0;pass<(this.held?1:2);pass++){
@@ -150,7 +156,7 @@
           if(this.blind){got=null;break;}
           const p=at(got.m,...centre);moved+=Math.hypot(p[0]-centre[0],p[1]-centre[1]);this.fix=after(got.m,this.fix);v=view(out.surface,out.state,this.fix);centre=v&&v.to(...this.spot);if(!centre)break;
         }
-        if(!got&&!this.blind&&key===null&&(this.sought||(this.gone=(this.gone||0)+1)%3===1)){const back=this.seek(image,out);this.sought=!!back;if(back){got=back.got;moved=back.moved;this.fix=back.fix;v=view(out.surface,out.state,this.fix);centre=v&&v.to(...this.spot);}}
+        if(!got&&!this.blind&&key===null&&(this.sought||(this.gone=(this.gone||0)+1)%3===1)){const back=this.seek(image,out);this.sought=!!back;if(back){const was=this.last&&at(this.fix,...back.mid);got=back.got;this.fix=back.fix;moved=was?gap(was,at(this.fix,...back.mid)):back.moved;rough=back.rough&&moved>0;v=view(out.surface,out.state,this.fix);centre=v&&v.to(...this.spot);}}
         const good=got&&got.n>=10&&got.n>.5*got.of&&got.off<.8;this.want=!!good&&key===null&&order[0].d>OTHER;
         if(good&&v&&centre&&key!==null&&order[0].d>OTHER){const l=this.look(image,v,key);if(l&&l.spots.length>=LEAST){this.looks.push(l);if(this.looks.length>LOOKS)this.looks.splice(1,1)[0].image.mat.delete();}else l?.image.mat.delete();}
       }
@@ -158,7 +164,7 @@
       if(got)this.gone=0;
       if(got&&v)this.bent=this.bend(v)||this.bent;
       // Held in both pictures: this is how the object itself moved, better than what is around it can tell.
-      let own=null;if(got&&before&&v){const [x,y]=this.spot,d=.5*this.reach,from=[],to=[];for(const [a,b] of [[-d,-d],[d,-d],[d,d],[-d,d],[0,0]]){const p=before.to(x+a,y+b),q=v.to(x+a,y+b);if(p&&q){from.push(p);to.push(q);}}own=from.length>3?through(from,to):null;}
+      const own=got&&!rough&&before&&v?this.between(before,v):null;
       this.last=v;this.info={n:got?.n||0,off:got?.off||0,moved,looks:this.looks.length,calm:this.calm,pairs:this.matches.length};
       return {state:out.surface.kind==='plane'?Surface.multiply([...this.fix,0,0,1],out.state):[...out.state.slice(0,12),...this.fix],sure:!!got,moved,flow:own,off:this.shift()};
     }
@@ -168,10 +174,10 @@
       const cv=this.cv,v=view(out.surface,out.state,SAME),due=v&&this.bend(v),mid=v&&v.to(...this.spot);if(!due||!mid)return null;
       const found=[due,this.bent].filter(Boolean).map(b=>this.spotted(image,mid,b)).filter(Boolean).sort((a,b)=>b.sure-a.sure)[0];if(!found)return null;
       const [p,q,r,t]=due,e=1/(p*t-q*r),[a,b,c,d]=found.bend,M=[(a*t-b*r)*e,(b*p-a*q)*e,(c*t-d*r)*e,(d*p-c*q)*e];if(!M.every(Number.isFinite))return null;
-      const start=[M[0],M[1],found.at[0]-M[0]*mid[0]-M[1]*mid[1],M[2],M[3],found.at[1]-M[2]*mid[0]-M[3]*mid[1]],adrift=this.adrift;let fix=start,got=null;this.adrift=true;
+      const start=[M[0],M[1],found.at[0]-M[0]*mid[0]-M[1]*mid[1],M[2],M[3],found.at[1]-M[2]*mid[0]-M[3]*mid[1]],adrift=this.adrift;let fix=start,got=null,rough=false;this.adrift=true;
       for(let pass=0;pass<3;pass++){const g=view(out.surface,out.state,fix),centre=g&&g.to(...this.spot);got=centre&&this.agree(this.compare(found.look,image,g,!pass),centre,fix);if(!got||got.n<12||got.n<.35*got.of){got=null;break;}fix=after(got.m,fix);}
-      this.adrift=adrift;if(!got){if(!found.clear)return null;const here=at(this.fix,...mid);fix=gap(found.at,here)<.15*this.reach*Math.sqrt(Math.abs(p*t-q*r))?this.fix:start;got={n:LEAST,of:LEAST,off:1};}         // there is nothing like it around
-      return {fix,got,moved:gap(found.at,mid)};
+      this.adrift=adrift;if(!got){if(!found.clear)return null;const here=at(this.fix,...mid);fix=gap(found.at,here)<.15*this.reach*Math.sqrt(Math.abs(p*t-q*r))?this.fix:start;got={n:LEAST,of:LEAST,off:1};rough=true;}         // there is nothing like it around
+      return {fix,got,rough,mid,moved:gap(found.at,mid)};
     }
     /** Where in this picture, near `mid`, the spot is seen with this bend: {at,bend,look,sure,clear} or null. */
     spotted(image,mid,bend){

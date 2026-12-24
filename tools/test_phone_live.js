@@ -91,6 +91,11 @@ function shapes({rimOf,turnedLike,Live}){
   Object.assign(held,{size:{width:W,height:H},first:{area:120*160},outline:{point:[180,220]},grip:{info:{n:30}},out:{valid:true,grip:true,surface:{kind:'plane',width:W,height:H},state:I}});
   const denied=(x,n=30)=>{held.follower={camera:[...I,x,0,0]};held.grip.info.n=n;return held.denies({f:400,shape:flat});};        // it would move the design by 80 x
   assert(!denied(.2),'a small correction is taken');assert(denied(1.5),'a shape that puts the design elsewhere is refused');assert(!denied(1.5,4),'without marks nothing speaks against it');
+  // Without marks of its own a place can hop: a correction to glide over. Something behind it that moves differently, but evenly, is none.
+  const loose=Object.create(Live.prototype);Object.assign(loose,{size:{width:360,height:480},outline:{point:[180,240]},corrected:0,passed:()=>[1,0,2,0,1,0]});
+  const step=x=>{const out={valid:true,surface:{kind:'plane',width:360,height:480},state:[1,0,x,0,1,0,0,0,1]},was=loose.corrected;loose.leap(out,null);return loose.corrected>was&&!!out.flow;};
+  assert(!step(0)&&!step(2)&&!step(4),'going along with the picture is no correction');assert(step(30),'a hop is');step(32);
+  assert.deepEqual([39,46,53,60].map(step).slice(1),[false,false,false],'an even difference is not');
   console.log('Cups, bowls and places on the object passed.');
 }
 
