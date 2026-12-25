@@ -148,7 +148,33 @@ Things to keep when changing this:
   the marks, or a bent chair is split where it has no edge.
 - The tapped spot has to lie within the newest outline of the object (`checked`). A place
   that does not, or that is a whole object away from the newest outline, gives way to that
-  outline. Before this rule a design could leave a shoe or a clear mug for seconds.
+  outline. Before this rule a design could leave a shoe or a clear mug for seconds. Three
+  exceptions: a round body measured from several sides stays as it is, a place that lay
+  within the newest outline is not called lost (`agrees`), and once the camera has gone
+  round by half a right angle the design is hidden instead (`gone`).
+- An object tapped partly outside the picture counts as cut off (`open`). Later outlines
+  then only say where the spot can be (`part`), not how far away the object is, and they
+  decide whether it is round.
+- A round body that explains the outlines very well (`clear`) wins over a flat side that
+  fits its print badly. On clear glass that print is the table behind it. When no round
+  body fits four or more outlines, the object is not round (`none`), whatever it looked
+  like from above.
+- The lean of a round thing from one outline (`roundness`) depends on how high in the picture it
+  is seen and on how its sides run together, not only on how far its foot bows. Its axis is that
+  of its body: the long direction of a mug runs aslant through the handle.
+- Up in the room (`upward`) is square to the largest plane under the camera that nothing lies
+  below. A round thing that stands takes its axis and lean from it (`straight`), and a design on a
+  side that stands is upright by it, not by the screen.
+- On a flat side the design is turned like most of its edges (`grain`), or along its length when
+  it lies there and has few straight edges. This needs the side's measured angle, so the design
+  turns into place once, when the first guess gives way (`keep`). Later measurements turn it only
+  when they differ by more than 8 degrees.
+- A design starts in the middle of the tapped side or of the straight part of a round thing, unless
+  the tap was clearly nearer to an end.
+- The axis of a round fit may not differ by more than 46 degrees from the one the tapped picture
+  shows. Without this a shoe once turned into a wide cylinder after five seconds.
+- A flat side that fits its print well stands in for the first guess when the newest
+  outline speaks against that guess (`fitting`).
 - Print that was let go a while ago does not take over again from the room, and one poor
   outline does not overrule a guess that has been standing.
 - The drawing glides over a correction only if it is told (`corrected`, with `flow`). Every
@@ -268,7 +294,8 @@ again on 10 of 10 clips, typically 2 pixels off.
 Over 100 more clips of books, boxes, shoes, bottles and cups were measured once each. Typical
 error by kind: books within 4 pixels on 22 of 23, cereal boxes within 6 on 16 of 20, shoes
 within 11 on 12 of 17, bottles within 8 on 10 of 18, cups within 10 on about a third. Many of
-the cups are clear glass, where the recorded truth is often wrong. The rule on newer outlines
+the cups are clear glass, where the recorded truth is often wrong, so that third is too low
+(see below). The rule on newer outlines
 came from these clips. With it the design is more than 150 pixels off 1.3% of the time on 32
 bottles and shoes, against 2.6%; the share within 15 pixels stayed the same (76%). Results
 differ from run to run by a few points.
@@ -276,6 +303,49 @@ differ from run to run by a few points.
 In the real page, in an emulated iPhone, the book, bottle, shoe and cereal box were typically
 1 to 8 pixels off. A mug was typically 4 to 6 pixels off in two of three runs, and in the third it
 went 90 pixels off for about a second.
+
+Cups were then measured in a second way that also works for clear glass: whether the middle of
+the design lies on the cup at all. 22 cup clips, version before against version after:
+
+| Check | Before | After |
+|---|---|---|
+| Design beside the cup, share of time, each run | 2.4%, 1.1% | 0%, 0%, 0% |
+| Clear beer mug, error at the end of the clip | 301, 306 | 4, 1, 6 |
+| White mug tapped partly outside the picture, beside the mug | 2 of 6 runs | 0 of 11 runs |
+| 59 other clips, more than 60 pixels off, each run | 5.8%, 4.3% | 4.5%, 3.5% |
+| The same, within 15 pixels | 79.9%, 83.3% | 81.7%, 83.4% |
+
+On most cups nothing changed. The distance from the exact spot did not become smaller on cups
+as a whole. A brown loafer that looks like a cup from above was far off in
+3 of 5 runs before and still is in some runs, in the first two seconds.
+
+Sliding says nothing about a design that starts at a wrong angle. The angle was therefore measured
+against the recorded box of 84 objects, as the largest error of the two directions of the design in
+the tapped picture. 83 of them were run again, before the two last rules on size and on mugs
+(described below) were added:
+
+| Check | Before | After |
+|---|---|---|
+| More than 20 degrees off at the first moment | 18% | 16% |
+| More than 20 degrees off over the clip | 13% | 10% |
+| More than 20 degrees off at the end | 13% | 8% |
+| Bottles, typical error at the first moment | 7 | 3 |
+| Books, typical error at the end | 5 | 2 |
+| Cereal boxes, typical error at the end | 3 | 1 |
+| Shoes, typical error at the end | 12 | 11 |
+
+Shoes, cameras and chairs stay the weakest: their first shape is a guess that faces the viewer.
+Sliding did not change with this: on 60 clips without cups the design was within 15 pixels 71% of
+all frames, against 70%, and on 22 cup clips 37.5% both before and after. Four clear glasses count
+as wrong there because their recorded positions are wrong.
+
+Two faults showed only with a square design with writing on it. The design on a cereal box shrank a
+little at every change between two shapes. Once the whole side has been measured it now keeps its
+size. A black mug was taken for flat after seconds of being round in 2 of 6 runs, and in none of
+4 after a rule was added: outlines from more than four sides that fit a round body closely decide.
+
+A pair of white shoes and a camera still slide off for a second or more in about 1 of 7 runs each.
+The version before lost the shoes in 1 of 4 runs and the camera in none of 4.
 
 Not solved: on laptops the design still slides 60 to 140 pixels in the first seconds, until
 the screen has been measured apart from the keyboard. Clear square bottles, the dark

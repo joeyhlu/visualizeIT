@@ -46,7 +46,7 @@
     }
 
     /** `mask` belongs to the tapped frame. `shape` is auto, flat or round. */
-    setMask({mask,width,height,point,shape='auto',likely=null}){
+    setMask({mask,width,height,point,shape='auto',likely=null,body=null}){
       if(!this.first)return this.fail('not-started');
       const cv=this.cv,big=new cv.Mat(height,width,cv.CV_8UC1),region=new cv.Mat();
       big.data.set(mask);cv.resize(big,region,new cv.Size(this.width,this.height),0,0,cv.INTER_AREA);cv.threshold(region,region,127,255,cv.THRESH_BINARY);big.delete();
@@ -54,6 +54,11 @@
       this.region=new Uint8Array(region.data);this.whole=this.region;
       const outline=describe(cv,region,point?[point.x*this.width,point.y*this.height]:null);region.delete();
       if(!outline){inner.delete();return this.fail('empty-mask');}
+      // The long direction of a mug runs aslant through its handle. `body` has the sides without it, and its true axis.
+      if(body&&!outline.quad){
+        const [a,b]=outline.axis=body.axis,m=[0,1].map(i=>(body.left[i]+body.right[i])/2),half=Math.hypot(body.right[0]-body.left[0],body.right[1]-body.left[1])/2,k=(outline.point[0]-m[0])*a+(outline.point[1]-m[1])*b,q=[m[0]+k*a,m[1]+k*b];
+        outline.left=[q[0]-half*b,q[1]+half*a];outline.right=[q[0]+half*b,q[1]-half*a];outline.open=true;
+      }
       if(!outline.quad)outline.across=squareTo(cv,this.first,outline,this.region);
       this.outline=outline;this.forced=shape==='flat'?'plane':shape==='round'?'cylinder':null;
       this.choices=candidates(outline,this.width,this.height);

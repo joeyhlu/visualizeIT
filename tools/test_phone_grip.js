@@ -59,6 +59,16 @@ function stays(){
   }
 }
 
+/** Measured in turn as a whole side and as one with an edge close by, the design does not shrink step by step. */
+function keepsSize(){
+  const outline={box:[60,100,300,400],quad:null,point:[...SPOT],left:[60,250],right:[300,250],axis:[0,1],round:false},seen=(p,a,b)=>p.surface.project(p.at(a,b),p.surface.start);
+  const side=(size,more)=>S.fromSpec({kind:'plane',width:W,height:H,lay:{right:[1,0,0],down:[0,1,0],at:[...SPOT],size,...more}}),whole=side(.4,{whole:true,true:true,snug:true}),part=side(.25,{snug:true});
+  let p=new O.Placement(whole,outline);const width=q=>gap(seen(q,.5,0),seen(q,-.5,0)),first=width(p);
+  for(const next of [part,whole,part,whole,part])p=new O.Placement(next,outline,p);
+  assert(Math.abs(width(p)/first-1)<.02,'the design keeps its size once the whole side has been measured');
+  assert(width(new O.Placement(part,outline,new O.Placement(side(.4,{}),outline)))<.7*first,'but gets smaller when it turns out to lie across an edge');
+}
+
 function uneven(cv){
   const {roundness}=require(path.join(web,'phone-live.js')),m=new Uint8Array(W*H);
   // A camera on its round foot: wider to one side at the top.
@@ -69,6 +79,6 @@ function uneven(cv){
 async function main(){
   if(!fs.existsSync(file)){console.log('NOT tested: run python -m tools.phone_runtime --prepare');process.exitCode=1;return;}
   const cv=require(file);if(!cv.Mat)await new Promise(done=>{cv.onRuntimeInitialized=done;});
-  bent();stays();const grip=require(path.join(web,'phone-grip.js'));slides(cv,grip);found(cv,grip);uneven(cv);console.log('Grip: slides, quick turns, a lost spot, bent sides and a design that stays put passed.');
+  bent();stays();keepsSize();const grip=require(path.join(web,'phone-grip.js'));slides(cv,grip);found(cv,grip);uneven(cv);console.log('Grip: slides, quick turns, a lost spot, bent sides and a design that stays put passed.');
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});

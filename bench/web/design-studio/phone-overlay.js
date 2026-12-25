@@ -68,14 +68,21 @@ void main(){
     /** The shape was measured again. Put the design in the same place, as large and turned the same way, in the tapped
      *  picture as `before` had it, and let the new shape only change how it bends and leans. */
     keep(before){
-      const {at,from,surface}=this,seen=p=>(a,b)=>{const uv=p.at(a,b),q=uv&&p.surface.project(uv,p.surface.start);return q&&[q[0],q[1]];},E=.05;
+      const {at,from,surface}=this,{quad}=this.outline,seen=p=>(a,b)=>{const uv=p.at(a,b),q=uv&&p.surface.project(uv,p.surface.start);return q&&[q[0],q[1]];},E=.05;
       const slopes=(f,a,b)=>{const p=[f(a+E,b),f(a-E,b),f(a,b+E),f(a,b-E)];return p.every(Boolean)?[p[0][0]-p[1][0],p[2][0]-p[3][0],p[0][1]-p[1][1],p[2][1]-p[3][1]]:null;};
       let c;const old=seen(before),centre=old(0,0),uv=centre&&surface.lift(centre[0],centre[1],surface.start);c=uv&&from(uv);const was=slopes(old,0,0),now=c&&slopes(seen({at,surface}),c[0],c[1]);if(!was||!now)return;
       const d=now[0]*now[3]-now[1]*now[2];if(!(d>1e-9))return;
       const m=[(now[3]*was[0]-now[1]*was[2])/d,(now[3]*was[1]-now[1]*was[3])/d,(now[0]*was[2]-now[2]*was[0])/d,(now[0]*was[3]-now[2]*was[1])/d],full=Math.sqrt(Math.max(0,m[0]*m[3]-m[1]*m[2]));if(!(full>.2&&full<5))return;
-      // It turned out to lie across an edge of the object: then it gets as small as the tapped side needs.
-      const over=surface.spec.lay?.snug&&full>1.02,size=over?1:full;if(over)c=[0,0];
-      const turn=Math.atan2(m[2]-m[1],m[0]+m[3]),x=size*Math.cos(turn),y=size*Math.sin(turn);
+      // It turned out to lie across an edge of the object: then it gets as small as the tapped side needs. Not for the small
+      // differences between two measurements, nor where four clear corners or an earlier
+      // measurement showed the whole side: that would only make it shrink.
+      this.whole=before.whole||surface.spec.lay?.whole;
+      const over=surface.spec.lay?.snug&&!quad&&!before.whole&&full>(surface.spec.lay.whole?1.25:1.12);let size=over?1:full;if(over)c=[0,0];
+      // Now that the side is measured its own edges say how the design stands on it, to a quarter turn. A guess from before does not,
+      // but four clear corners did say how large it is and where.
+      let turn=Math.atan2(m[2]-m[1],m[0]+m[3]);const lay=surface.spec.lay;this.true=before.true;if(lay?.true){const near=Math.round(turn*2/Math.PI)*Math.PI/2;if(!before.true||Math.abs(turn-near)>.14){turn=near;if(!before.true&&!quad&&before.surface.kind!=='cylinder'){c=[0,0];size=1;}else if(lay.whole&&!before.whole){c=[0,0];size=Math.max(.8,Math.min(full,1.15));}else if(!before.true)size=Math.min(full,1.35);this.true=true;}}
+      else if(lay?.whole&&!before.whole)size=Math.max(.8,size);
+      const x=size*Math.cos(turn),y=size*Math.sin(turn);
       this.at=(a,b)=>at(c[0]+x*a-y*b,c[1]+y*a+x*b);
       this.from=uv=>{const p=from(uv);if(!p)return null;const a=p[0]-c[0],b=p[1]-c[1];return [(x*a+y*b)/size**2,(x*b-y*a)/size**2];};
     }

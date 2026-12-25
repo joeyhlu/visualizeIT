@@ -107,6 +107,18 @@ function shapes({rimOf,turnedLike,Live,Look}){
   assert(check.away([150,200],mask,wide)<15,'inside an outline');assert(Math.abs(check.away([260,200],mask,wide)-80)<=20,'and beside it');
   const far={valid:true,by:'guess',surface:{kind:'plane',width:360,height:480},state:[1,0,150,0,1,0,0,0,1]};
   assert.equal(check.checked(far),far,'a place that no outline speaks against stays');check.outside=2;const put=check.checked(far);assert.equal(put.by,'nearby');assert(Math.abs(check.at(put,[150,200])[0]-170)<1,'else the outline says where it is');
+  assert.deepEqual(check.nearest([260,200],mask,wide).map(v=>Math.round(v/20)*20),[180,200],'the place of the outline nearest to a spot');
+  // A round thing that the camera has gone round: a spot that leaves the outline is on the far side, not elsewhere on the near one.
+  check.gone=()=>1;assert.equal(check.checked(far).reason,'turned-away','behind the object nothing is drawn');
+  // Tapped partly outside the picture, an object still has its spot within every later outline. One of a neighbour, lighter
+  // and elsewhere, is not taken for it.
+  const part=(was,like)=>{const l=Object.create(Live.prototype);Object.assign(l,{size:{width:360,height:480},outline:{point:[150,200]},home:0,anchor:{n:0,m:[1,0,0,0,1,0]},follower:{n:9,keys:[]},body:null,maybe:null,first:was,carry:()=>[1,0,150,0,1,0],alike:()=>like,send(){},asking:true});l.outlined({n:5,mask,wide});return l;};
+  const whole={x:150,y:200,area:200*100,cut:false},cut=part({...whole,cut:true},true);assert.equal(cut.anchor.n,5,'an outline counts although the tapped one was cut off');
+  assert(cut.away([150+cut.anchor.m[2],200+cut.anchor.m[5]],mask,wide)<30,'and the spot is moved into it');
+  assert.equal(part(whole,true).anchor.n,5,'the same object, moved');assert.equal(part(whole,false).anchor.n,0,'another one beside it');
+  // A measured flat side stands in for a guess, but only when it fits its print and lies within the newest outline.
+  const side=(flat,x)=>{const l=Object.create(Live.prototype);Object.assign(l,{size:{width:360,height:480},outline:{point:[180,240]},anchor:{n:5,seen:{mask:mask.map((v,i)=>+(Math.abs(i%wide-18)<5&&Math.abs((i/wide|0)-24)<8)),wide,span:15}},follower:{keys:[{n:5,camera:[...I,x,0,0]}]},map:{f:400,shape:{kind:'flat',camera:[...I,0,0,0],data:{n:[0,0,1],d:2},corners:[[120,160],[240,160],[240,320],[120,320]],notes:{flat,inside:40,round:null}}}});return l.fitting();};
+  assert(side(.9,0),'a side that fits is used');assert(!side(.5,0),'a poor fit is not');assert(!side(.9,1),'nor one that lies beside the newest outline');
   console.log('Cups, bowls and places on the object passed.');
 }
 

@@ -138,6 +138,41 @@
     const step=.05*r;let low=null,high=null;for(let i=0;i<=20&&low===null;i++)for(const h of [i*step,-i*step])if(fits(h)){low=high=h;break;}
     if(low===null)return null;while(high<8*r&&fits(high+step))high+=step;while(low>-8*r&&fits(low-step))low-=step;return high-low>.8*r?[low,high]:null;
   }
+  /** Which way a design stands on a flat side that faces along `normal`: most edges of a thing, and most of what is
+   *  printed on it, run along two directions at right angles. Returns the one closest to upright in the picture, as a
+   *  direction in the room, or null when the side is seen too flat to tell. `gray` is the tapped picture, `mask` the
+   *  object in it, and `up` which way is up in the room, when that is known. */
+  function grain(normal,{width:w,height:h,focal:f},{box,point},gray,mask,wide,up=null){
+    const n=unit(normal),k=wide/w,tall=mask.length/wide,on=(x,y)=>{const i=Math.round(x*k),j=Math.round(y*k);return i>=0&&j>=0&&i<wide&&j<tall&&mask[j*wide+i]>0;};
+    const p=[(point[0]-w/2)/f,(point[1]-h/2)/f,1],c=dot(n,p);if(Math.abs(c)<.2*Math.hypot(...p))return null;
+    const flat=v=>unit(add(v,scale(n,-dot(v,n)))),lies=up?Math.abs(dot(n,up))>.77:n[1]*-Math.sign(c)<-.3,down=flat(up&&!lies?scale(up,-1):scale(cross(n,cross(p,[0,1,0])),c<0?1:-1)),right=cross(down,n),near=.5*Math.max(box[2]-box[0],box[3]-box[1]),N=90,votes=new Float64Array(N);let all=0;
+    const soft=(x,y)=>(4*gray[y*w+x]+2*(gray[y*w+x-1]+gray[y*w+x+1]+gray[(y-1)*w+x]+gray[(y+1)*w+x])+gray[(y-1)*w+x-1]+gray[(y-1)*w+x+1]+gray[(y+1)*w+x-1]+gray[(y+1)*w+x+1])/16;
+    const x0=Math.max(4,Math.floor(box[0])),x1=Math.min(w-5,Math.ceil(box[2])),y0=Math.max(4,Math.floor(box[1])),y1=Math.min(h-5,Math.ceil(box[3])),W=x1-x0+1,H=y1-y0+1;if(W<12||H<12)return null;
+    const S=new Float32Array(W*H);for(let y=0;y<H;y++)for(let x=0;x<W;x++)S[y*W+x]=soft(x+x0,y+y0);
+    const slope=(x,y)=>{const i=y*W+x;return [S[i-W+1]+2*S[i+1]+S[i+W+1]-S[i-W-1]-2*S[i-1]-S[i+W-1],S[i+W-1]+2*S[i+W]+S[i+W+1]-S[i-W-1]-2*S[i-W]-S[i-W+1]];};
+    for(let y=2;y<H-2;y++)for(let x=2;x<W-2;x++){
+      if(!on(x+x0,y+y0))continue;const [u,v]=slope(x,y),m=Math.hypot(u,v);if(m<40)continue;
+      // Only the crest of each edge, where its direction is cleanest.
+      const [a,b]=Math.abs(u)>Math.abs(v)?[1,0]:[0,1];if(m<Math.hypot(...slope(x-a,y-b))||m<Math.hypot(...slope(x+a,y+b)))continue;
+      const X=x+x0,Y=y+y0,q=[(X-w/2)/f,(Y-h/2)/f,1],d=cross(n,cross(q,[-v,u,0])),l=Math.hypot(...d);if(!(l>1e-9))continue;
+      // The object's own border says more about its shape than its print does.
+      const border=on(X-4,Y)&&on(X+4,Y)&&on(X,Y-4)&&on(X,Y+4)?1:2.5,weight=border*Math.min(m,250)*Math.exp(-((X-point[0])**2+(Y-point[1])**2)/(2*near*near));
+      const t=Math.atan2(dot(d,right),dot(d,down))*2/Math.PI,i=((t-Math.floor(t))*N)%N,j=Math.floor(i);votes[j]+=weight*(1-i+j);votes[(j+1)%N]+=weight*(i-j);all+=weight;
+    }
+    let best=0,at=0;const sum=new Float64Array(N);
+    for(let i=0;i<N;i++){for(let j=-7;j<=7;j++)sum[i]+=votes[(i+j+N)%N]*(1-(j/8)**2);if(sum[i]>best){best=sum[i];at=i;}}
+    // Next to an even spread over all directions, and to the best direction that has nothing to do with this one.
+    const even=all*10.6/N;let other=0;for(let i=0;i<N;i++)if(Math.min(Math.abs(i-at),N-Math.abs(i-at))>16)other=Math.max(other,sum[i]);
+    const a=sum[(at+N-1)%N],b=sum[(at+1)%N],square=t=>t-Math.round(2*t/Math.PI)*Math.PI/2,clear=best>1.9*even&&best>1.3*other;let turn=square((at+(a-b)/(2*(a-2*best+b)||1))*Math.PI/180);
+    // What stands up straight is upright in the picture too, give or take. What lies there can be turned any way.
+    if(!lies){if(!clear||Math.abs(turn)>(up?.14:.3))turn=0;}
+    else if(!clear){
+      // Few straight edges, such as on a shoe: then along its length.
+      let k0=0,ka=0,kb=0,aa=0,ab=0,bb=0;for(let y=0;y<tall;y+=2)for(let x=0;x<wide;x+=2)if(mask[y*wide+x]>0){const q=[(x/k-w/2)/f,(y/k-h/2)/f,1],D=c/dot(n,q);if(!(D>0&&D<3))continue;const X=add(scale(q,D),scale(p,-1)),i=dot(X,right),j=dot(X,down),m=D**3;k0+=m;ka+=m*i;kb+=m*j;aa+=m*i*i;ab+=m*i*j;bb+=m*j*j;}
+      aa=aa/k0-(ka/k0)**2;bb=bb/k0-(kb/k0)**2;ab=ab/k0-ka*kb/k0/k0;const g=Math.hypot(aa-bb,2*ab);turn=aa+bb+g>2*(aa+bb-g)?square(.5*Math.atan2(2*ab,bb-aa)):0;
+    }
+    return {down:add(scale(down,Math.cos(turn)),scale(right,Math.sin(turn))),turn,true:true};
+  }
   /** How a square lies on a flat side whose place is known: {right,down} as steps in the room for a spot one unit
    *  deep, `at` its middle in the picture and `size` its side, or no size when the outline is not a rectangle.
    *  `normal` is in the camera of the tapped picture. */
@@ -145,7 +180,7 @@
     const f=focal,n=unit(normal),ray=(x,y)=>[(x-width/2)/f,(y-height/2)/f,1],[px,py]=outline.point,p=ray(px,py),D=dot(n,p);if(Math.abs(D)/Math.hypot(...p)<.08)return null;
     const lift=(x,y)=>{const v=ray(x,y),t=dot(n,v);return t*D>1e-4?scale(v,D/t):null;},toward=(dx,dy)=>{const q=lift(px+dx,py+dy);return q&&unit(add(q,scale(p,-1)));};
     // Upright as the person sees it, or along the lines on that side.
-    const guide=outline.across,way=v=>[f*(v[0]-p[0]*v[2]),f*(v[1]-p[1]*v[2])],g=guide&&way(guide.down);let down=g&&Math.hypot(...g)>1e-6?toward(g[0]/Math.hypot(...g),g[1]/Math.hypot(...g)):toward(0,1);if(!down)return null;
+    const guide=outline.across,way=v=>[f*(v[0]-p[0]*v[2]),f*(v[1]-p[1]*v[2])],g=guide&&!guide.true&&way(guide.down);let down=guide?.true?guide.down:g&&Math.hypot(...g)>1e-6?toward(g[0]/Math.hypot(...g),g[1]/Math.hypot(...g)):toward(0,1);if(!down)return null;
     let right=unit(cross(down,n));if(way(right)[0]*way(down)[1]-way(right)[1]*way(down)[0]<0)right=scale(right,-1);
     const k=width/wide,tall=mask.length/wide,edge=[];let cut=false,area=0;
     for(let y=0;y<tall;y+=2){let a=-1,b=-1;for(let x=0;x<wide;x++)if(mask[y*wide+x]>0){if(a<0)a=x;b=x;area++;}if(a<0)continue;if(y<3||y>tall-4||a<3||b>wide-4)cut=true;for(const x of [a,b]){const q=lift(x*k,y*k);if(!q)return {right,down,at:[px,py]};edge.push([dot(add(q,scale(p,-1)),right),dot(add(q,scale(p,-1)),down),x,y]);}}
@@ -156,7 +191,7 @@
         const {c,s,u,v}=best,x=c*u-s*v,y=s*u+c*v,q=add(p,add(scale(right,x),scale(down,y)));
         const R=add(scale(right,c),scale(down,s)),B=add(scale(right,-s),scale(down,c)),at=[f*q[0]/q[2]+width/2,f*q[1]/q[2]+height/2];
         // Its middle, unless that is far from the tap: then it is only a part that happens to have straight sides from here.
-        if(Math.hypot(at[0]-px,at[1]-py)<.3*f*Math.min(best.w,best.h)/q[2])return {right:R,down:B,at,size:.82*Math.min(best.w,best.h)/q[2]};
+        if(Math.hypot(at[0]-px,at[1]-py)<.36*f*Math.min(best.w,best.h)/q[2])return {right:R,down:B,at,whole:true,size:.82*Math.min(best.w,best.h)/q[2]};
       }
     }
     // Any other shape: a square inside the outline where the tap was. It moves only as far as it takes to have room, because
@@ -171,7 +206,7 @@
     }
     const roomy=.6*Math.max(0,...spots.map(q=>q.shown));let best=null;for(const q of spots){q.score=Math.min(q.shown,roomy)*1.5+.1*q.shown-q.off-4*Math.max(0,q.off-.3*q.shown);if(!best||q.score>best.score)best=q;}
     if(!best||!(best.size>0))return {right,down,at:[px,py]};
-    const q=add(p,add(scale(right,best.u),scale(down,best.v)));return {right,down,at:[f*q[0]/q[2]+width/2,f*q[1]/q[2]+height/2],size:.94*best.size/q[2]};
+    const q=add(p,add(scale(right,best.u),scale(down,best.v)));return {right,down,at:[f*q[0]/q[2]+width/2,f*q[1]/q[2]+height/2],size:.84*best.size/q[2],room:.94*best.size/q[2]};
   }
   /** Width over height of four corners in the picture as they lie on a flat side with this normal, or 0 when they are not
    *  about square at each corner there. */
@@ -214,5 +249,5 @@
     x/=t;y/=t;z/=t;const c=Math.cos(t),s=Math.sin(t),k=1-c;
     return [c+x*x*k,x*y*k-z*s,x*z*k+y*s,y*x*k+z*s,c+y*y*k,y*z*k-x*s,z*x*k-y*s,z*y*k+x*s,c+z*z*k];
   }
-  return {cross,dot,unit,Plane,Cylinder,cylinderFrom,fromSpec,fitPose,rotation,invert,multiply,apply,quadMap,solve,bandOf,layOn,squared,FOCAL};
+  return {cross,dot,unit,Plane,Cylinder,cylinderFrom,fromSpec,fitPose,rotation,invert,multiply,apply,quadMap,solve,bandOf,grain,layOn,squared,FOCAL};
 });
