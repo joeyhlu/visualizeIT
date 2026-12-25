@@ -49,6 +49,19 @@ function found(cv,PhoneGrip){
   assert(off(out,M)<1,`a lost spot is found again: ${off(out,M).toFixed(1)} px`);g.close();
 }
 
+/** The movement of the object itself, from picture to picture, whatever the measured place says. */
+function glued(cv,PhoneGrip){
+  const {seen,grip}=scene(cv,PhoneGrip),g=grip(),glue=new PhoneGrip.Glue(g);let M=[1,0,0,0,1,0,0,0,1],far=0,sum=0;
+  for(let i=1;i<=20;i++){
+    const N=[1-.002*i,.004*i,4*i,-.003*i,1+.001*i,-2*i,0,0,1],image=seen(N),shake=i%2?3:-3,m=glue.step(image,plane(shifted(N,shake,-shake)),[1,0,4+shake,0,1,-2]);image.mat.delete();
+    if(i>1){assert(m&&glue.info.by==='print','the print says how it moved');const d=gap(S.apply([...m,0,0,1],...S.apply(M,...SPOT)),S.apply(N,...SPOT));far=Math.max(far,d);sum+=d;}M=N;
+  }
+  assert(far<.35&&sum/19<.15,`movement of the object from picture to picture: ${(sum/19).toFixed(2)} px off, ${far.toFixed(2)} at most`);
+  // Nothing to see: what is around it leads.
+  const blank={mat:new cv.Mat(H,W,cv.CV_8UC1,new cv.Scalar(90)),x:0,y:0,k:1},around=[1,0,5,0,1,1];assert.deepEqual(glue.step(blank,plane(M),around),around,'without print the movement around it counts');assert.equal(glue.info.by,'around');
+  blank.mat.delete();glue.close();g.close();
+}
+
 function stays(){
   const outline={box:[100,120,260,400],quad:null,point:[...SPOT],left:[100,240],right:[260,240],axis:[0,1],round:false},seen=(p,a,b)=>p.surface.project(p.at(a,b),p.surface.start);
   const drum=S.cylinderFrom({width:W,height:H,left:[100,240],right:[260,240],axis:[0,1],tilt:.2}),first=new O.Placement(S.fromSpec({...drum.spec,band:[-1.2*drum.radius,.6*drum.radius]}),outline);
@@ -79,6 +92,6 @@ function uneven(cv){
 async function main(){
   if(!fs.existsSync(file)){console.log('NOT tested: run python -m tools.phone_runtime --prepare');process.exitCode=1;return;}
   const cv=require(file);if(!cv.Mat)await new Promise(done=>{cv.onRuntimeInitialized=done;});
-  bent();stays();keepsSize();const grip=require(path.join(web,'phone-grip.js'));slides(cv,grip);found(cv,grip);uneven(cv);console.log('Grip: slides, quick turns, a lost spot, bent sides and a design that stays put passed.');
+  bent();stays();keepsSize();const grip=require(path.join(web,'phone-grip.js'));slides(cv,grip);found(cv,grip);glued(cv,grip);uneven(cv);console.log('Grip: slides, the print from picture to picture, quick turns, a lost spot, bent sides and a design that stays put passed.');
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});

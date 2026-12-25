@@ -38,7 +38,7 @@ void main(){
   class Placement {
     /** `before` is the placement on the shape as it was known until now: the design then stays where it is seen. */
     constructor(surface,outline,before=null){
-      this.surface=surface;this.outline=outline;const {box,quad,point,left,right}=outline,w=box[2]-box[0],h=box[3]-box[1];
+      this.surface=surface;this.outline=outline;this.true=!!surface.spec.lay?.true;this.whole=!!surface.spec.lay?.whole;const {box,quad,point,left,right}=outline,w=box[2]-box[0],h=box[3]-box[1];
       if(surface.kind==='cylinder'){
         const uv=surface.lift((left[0]+right[0])/2,(left[1]+right[1])/2,surface.start)||[0,0],band=surface.spec.band;
         // .8 of the visible width, and no longer than the straight part of the object.
@@ -77,11 +77,10 @@ void main(){
       // differences between two measurements, nor where four clear corners or an earlier
       // measurement showed the whole side: that would only make it shrink.
       this.whole=before.whole||surface.spec.lay?.whole;
-      const over=surface.spec.lay?.snug&&!quad&&!before.whole&&full>(surface.spec.lay.whole?1.25:1.12);let size=over?1:full;if(over)c=[0,0];
-      // Now that the side is measured its own edges say how the design stands on it, to a quarter turn. A guess from before does not,
-      // but four clear corners did say how large it is and where.
-      let turn=Math.atan2(m[2]-m[1],m[0]+m[3]);const lay=surface.spec.lay;this.true=before.true;if(lay?.true){const near=Math.round(turn*2/Math.PI)*Math.PI/2;if(!before.true||Math.abs(turn-near)>.14){turn=near;if(!before.true&&!quad&&before.surface.kind!=='cylinder'){c=[0,0];size=1;}else if(lay.whole&&!before.whole){c=[0,0];size=Math.max(.8,Math.min(full,1.15));}else if(!before.true)size=Math.min(full,1.35);this.true=true;}}
-      else if(lay?.whole&&!before.whole)size=Math.max(.8,size);
+      const over=surface.spec.lay?.snug&&!quad&&!before.whole&&full>1.25;let size=over?1:full;if(over)c=[0,0];
+      // A design on show stays where it is on the object. Only one that was shown before its side was measured, and stands
+      // clearly askew on it, still turns.
+      let turn=Math.atan2(m[2]-m[1],m[0]+m[3]);const lay=surface.spec.lay;this.true=before.true||!!lay?.true;if(lay?.true&&!before.true){const near=Math.round(turn*2/Math.PI)*Math.PI/2;if(Math.abs(turn-near)>.2)turn=near;}
       const x=size*Math.cos(turn),y=size*Math.sin(turn);
       this.at=(a,b)=>at(c[0]+x*a-y*b,c[1]+y*a+x*b);
       this.from=uv=>{const p=from(uv);if(!p)return null;const a=p[0]-c[0],b=p[1]-c[1];return [(x*a+y*b)/size**2,(x*b-y*a)/size**2];};
@@ -143,32 +142,87 @@ void main(){
     return new Float32Array(out);
   }
 
-  /** The shape of the object is measured better as more sides are seen, about once a second. The design then glides to
-   *  its new place, too slowly to be seen as a wobble, and starts and ends the glide gently. Only that correction is
-   *  eased: the camera's own movement always shows at once. What is left of it sticks to the object meanwhile. */
-  const GLIDE=.075;                // how quickly, per frame of a 30 a second camera
+  /** Every measurement of where the design belongs is a little off to another side, and the shape of the object is
+   *  measured anew about once a second. Drawn as they come, the design trembles and jumps on the object. So the drawing
+   *  moves with the object's own print from one picture to the next (`Glue` in phone-grip.js), and the measured place
+   *  only pulls at it, too gently to be seen. */
+  const GLIDE=.06,HELD=.09;        // how quickly, per frame of a 30 a second camera: in general, and where the object's own look says where the place is
+  const STEP=.004;                 // the most that is taken out per frame, in half widths of the picture
+  const SURE=.003;                // the same while only the camera's place says where the design belongs, which can be far off for a second
+  const PAST=9;                   // pictures in which `flow` is compared with the measured place
+  const LOOSE=1;                  // how far that must stand out from how much it differs between pictures
+  const MISREAD=.03,ASTRAY=.08;    // how far the print may differ from the look of the object in one picture, and the drawing from it at all
+  const SOFT=.4;                   // how quickly the pull itself changes
   class Settle {
-    constructor(){this.last=this.raw=this.off=this.speed=this.key=this.time=null;}
-    /** `key` changes whenever the place was corrected. `now` is in milliseconds, or left out for one frame at a time.
-     *  `flow` is how the picture moved since the frame before, for a picture of `size`: without it the design would
-     *  stand still on the screen for one frame at every correction while the camera moves on. */
-    ease(mesh,key,now=null,flow=null,size=[1,1]){
+    constructor(){this.last=this.raw=this.off=this.speed=this.key=this.time=null;this.past=[];}
+    /** `mesh` is the design at its measured place. `flow` is how the object moved in the picture since the frame before, for
+     *  a picture of `size`: the drawing goes along with that, and what then still lies between it and the measured place is
+     *  taken out slowly, so that neither the trembling of the measurements nor a corrected one shows. Without `flow` the
+     *  design follows its measured place, and glides only when `key` says that this was corrected.
+     *  `held`: the look of the object says where the place is. `around`: `flow` is only that of the picture around it.
+     *  `now` is in milliseconds, or left out for one frame at a time. */
+    ease(mesh,key,now=null,flow=null,size=[1,1],held=false,around=false){
       const n=mesh.length/7,frames=now===null||this.time===null?1:Math.max(.2,Math.min(4,(now-this.time)*.03)),fits=this.last?.length===mesh.length;this.time=now;
-      if(!fits)this.off=null;
-      if(fits&&this.key!==null&&this.key!==key){
-        this.speed=this.off?this.speed:new Float32Array(2*n);this.off=new Float32Array(2*n);const [w,h]=size,m=flow||[1,0,0,0,1,0];
-        for(let i=0;i<n;i++){const x=(this.last[7*i]+1)/2*w,y=(1-this.last[7*i+1])/2*h;this.off[2*i]=(m[0]*x+m[1]*y+m[2])/w*2-1-mesh[7*i];this.off[2*i+1]=1-(m[3]*x+m[4]*y+m[5])/h*2-mesh[7*i+1];}
-      }else if(this.off){
-        const m=moved(this.raw,mesh);if(m)for(const a of [this.off,this.speed])for(let i=0;i<n;i++){const x=a[2*i],y=a[2*i+1];a[2*i]=m[0]*x+m[1]*y;a[2*i+1]=m[2]*x+m[3]*y;}
+      if(!fits){this.off=null;this.past.length=0;}const turned=this.off&&moved(this.raw,mesh);
+      if(turned)for(const a of flow?[this.speed]:[this.off,this.speed])for(let i=0;i<n;i++){const x=a[2*i],y=a[2*i+1];a[2*i]=turned[0]*x+turned[1]*y;a[2*i+1]=turned[2]*x+turned[3]*y;}
+      const was=flow&&this.off&&this.off.slice();
+      if(fits&&this.key!==null&&(flow||this.key!==key)){
+        if(!this.off){this.speed=new Float32Array(2*n);this.off=new Float32Array(2*n);}const [w,h]=size,m=flow||[1,0,0,0,1,0],bend=flow&&this.key===key?bending(this.raw,mesh):null;
+        for(let i=0;i<n;i++){
+          const x=(this.last[7*i]+1)/2*w,y=(1-this.last[7*i+1])/2*h;this.off[2*i]=(m[0]*x+m[1]*y+m[2])/w*2-1-mesh[7*i];this.off[2*i+1]=1-(m[3]*x+m[4]*y+m[5])/h*2-mesh[7*i+1];
+          // Something round turns: its middle goes faster than its sides, which `flow` as a whole cannot say.
+          if(bend){this.off[2*i]+=bend[2*i];this.off[2*i+1]+=bend[2*i+1];}
+        }
+      }
+      if(was){
+        // In few pictures a second a quick move is long, and the print can be misread. The measured place is then right, most
+        // of all where the look of the object holds it. What is only around the object moves a little differently from
+        // it, but shows when the measured place hops.
+        const few=frames>1.6;let far=0,most=0;for(let i=0;i<n;i++)far=Math.max(far,Math.hypot(this.off[2*i]-was[2*i],this.off[2*i+1]-was[2*i+1]));
+        if(this.key===key&&(few?around||held&&far>MISREAD:around&&far<MISREAD))this.off.set(was);
+        if(few){for(let i=0;i<n;i++)most=Math.max(most,Math.hypot(this.off[2*i],this.off[2*i+1]));if(most>ASTRAY)for(let i=0;i<2*n;i++)this.off[i]*=ASTRAY/most;}
       }
       this.key=key;this.raw=mesh.slice();
       if(this.off){
-        // A spring that never swings past its rest.
-        const e=Math.exp(-GLIDE*frames);let most=0;for(let i=0;i<2*n;i++){const o=this.off[i],b=this.speed[i]+GLIDE*o;this.off[i]=(o+b*frames)*e;this.speed[i]=(this.speed[i]-GLIDE*b*frames)*e;most=Math.max(most,Math.abs(this.off[i]));}
-        for(let i=0;i<n;i++){mesh[7*i]+=this.off[2*i];mesh[7*i+1]+=this.off[2*i+1];}if(most<.0005)this.off=null;
+        let most=0;
+        if(flow){
+          // What `flow` and the measured place say about the same movement differs. Where it does so to the same side picture
+          // after picture, `flow` follows something else, such as a reflection. One big step is a measurement that went wrong.
+          const g=held?HELD:GLIDE,step=held?STEP:SURE,soft=1-Math.exp(-SOFT*frames),late=was&&fits&&this.steady(mesh,was,frames);
+          for(let i=0;i<n;i++){
+            const x=this.off[2*i],y=this.off[2*i+1],l=Math.hypot(x,y),k=Math.min(2*g,step/(l||1)),a=mesh[7*i+2]-.5,b=mesh[7*i+3]-.5;
+            for(const [j,o,e] of [[2*i,x,0],[2*i+1,y,3]]){this.speed[j]+=soft*(-k*o-this.speed[j]);this.off[j]=o+(this.speed[j]-(late?late[e]+late[e+1]*a+late[e+2]*b:0))*frames;}most=Math.max(most,l);
+          }
+        }else{
+          // A spring that never swings past its rest.
+          this.past.length=0;const e=Math.exp(-GLIDE*frames);for(let i=0;i<2*n;i++){const o=this.off[i],b=this.speed[i]+GLIDE*o;this.off[i]=(o+b*frames)*e;this.speed[i]=(this.speed[i]-GLIDE*b*frames)*e;most=Math.max(most,Math.abs(this.off[i]));}
+        }
+        for(let i=0;i<n;i++){mesh[7*i]+=this.off[2*i];mesh[7*i+1]+=this.off[2*i+1];}if(most<.0005&&!flow)this.off=null;
       }
       this.last=mesh;return mesh;
     }
+    /** By how much `flow` was off in most of the last pictures: a shift, and how it changes across the design. */
+    steady(mesh,was,frames){
+      const n=was.length/2,d=[0,0,0,0,0,0];let uu=0,vv=0;
+      for(let i=0;i<n;i++){const u=mesh[7*i+2]-.5,v=mesh[7*i+3]-.5;uu+=u*u;vv+=v*v;for(let j=0;j<2;j++){const e=(this.off[2*i+j]-was[2*i+j])/frames;d[3*j]+=e;d[3*j+1]+=e*u;d[3*j+2]+=e*v;}}
+      for(let j=0;j<2;j++){d[3*j]/=n;d[3*j+1]/=uu;d[3*j+2]/=vv;}this.past.push(d);if(this.past.length>PAST)this.past.shift();
+      const mid=a=>a.sort((a,b)=>a-b)[a.length>>1];if(this.past.length<PAST/2)return null;
+      // Only what stands out from the trembling counts.
+      return d.map((_,k)=>{const m=mid(this.past.map(q=>q[k])),loose=mid(this.past.map(q=>Math.abs(q[k]-m)));return Math.sign(m)*Math.max(0,Math.abs(m)-LOOSE*loose);});
+    }
+    /** The person moved or resized the design to `mesh`: that shows at once. */
+    put(mesh){
+      const n=mesh.length/7;if(this.last?.length!==mesh.length){this.off=null;this.raw=mesh.slice();return this.last=mesh;}
+      this.raw=mesh.slice();if(this.off)for(let i=0;i<n;i++){mesh[7*i]+=this.off[2*i];mesh[7*i+1]+=this.off[2*i+1];}return this.last=mesh;
+    }
+  }
+  /** What is left of the movement between two meshes of the same shape when their turn, stretch and shift as a whole is taken out. */
+  function bending(from,to){
+    const n=from.length/7,M=[0,1,2].map(()=>new Array(5).fill(0));
+    for(let i=0;i<n;i++){const x=from[7*i],y=from[7*i+1],r=(from[7*i+2]-.5)**2+(from[7*i+3]-.5)**2,w=from[7*i+6]>.3?1/(1+8*r)**2:0,t=[x,y,1];for(let j=0;j<3;j++){for(let k=0;k<3;k++)M[j][k]+=w*t[j]*t[k];M[j][3]+=w*t[j]*to[7*i];M[j][4]+=w*t[j]*to[7*i+1];}}
+    const a=Surface.solve(M.map(r=>[r[0],r[1],r[2],r[3]])),b=Surface.solve(M.map(r=>[r[0],r[1],r[2],r[4]]));if(!a||!b)return null;
+    const out=new Float32Array(2*n);let most=0;for(let i=0;i<n;i++){const x=from[7*i],y=from[7*i+1];out[2*i]=to[7*i]-a[0]*x-a[1]*y-a[2];out[2*i+1]=to[7*i+1]-b[0]*x-b[1]*y-b[2];most=Math.max(most,Math.abs(out[2*i]),Math.abs(out[2*i+1]));}
+    return most<.03?out:null;
   }
   /** How the picture of the design was turned and scaled between two frames, as a 2 by 2 matrix, or null. */
   function moved(from,to){

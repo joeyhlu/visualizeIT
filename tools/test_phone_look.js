@@ -1,5 +1,5 @@
 // Whether a design looks as if it belongs to the object: round things told from boxes by their outline, a place
-// that fits the object, the light of the scene, and corrections that glide instead of jump. All on drawn scenes.
+// that fits the object, the light of the scene, corrections that glide instead of jump, and a drawing that does not tremble. All on drawn scenes.
 // Needs the pinned OpenCV.js: python -m tools.phone_runtime --prepare
 'use strict';
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
@@ -75,22 +75,41 @@ function cover(){
   assert(whole(bottle,W,H)===bottle,'the space beside the neck of a bottle is not the bottle');
 }
 
+/** A square of 2 by 2 points as the drawing gets it. In a picture 2 wide, 1 step in the drawing is 1 step in the picture. */
+const drawn=x=>Float32Array.from([[0,0],[.2,0],[0,.2],[.2,.2]].flatMap(([a,b])=>[x+a,b,a/.2,b/.2,0,0,1])),RIDE=[1,0,.01,0,1,0];
+const steps=seen=>seen.slice(1).map((v,i)=>v-seen[i]),largest=a=>Math.max(...a.map(Math.abs));
+
 function glide(){
-  // The camera moves the design by 2 a picture. In picture 3 a better measurement puts it 40 to the right.
-  const {Settle}=require(path.join(web,'phone-overlay.js')),settle=new Settle(),seen=[],N=100;
-  // In a picture 2 wide, 1 step in the drawing is 1 step in the picture.
-  for(let i=0;i<N;i++){const x=2*i+(i>2?40:0);seen.push(settle.ease(Float32Array.from([x,0,0,0,0,0,1]),i>2?'b':'a',null,[1,0,2,0,1,0],[2,2])[0]);}
-  assert.deepEqual(seen.slice(0,3),[0,2,4],'the camera shows at once');
-  const steps=seen.slice(1).map((v,i)=>v-seen[i]);
-  assert(Math.abs(steps[2]-2)<.5,'at a correction the design rides along with the camera and does not stand still or jump');
-  assert(Math.max(...steps)<4&&Math.min(...steps)>1.9,'the correction is spread too thin to be seen');
-  assert(Math.max(...steps.slice(1).map((v,i)=>Math.abs(v-steps[i])))<.6,'and starts and ends gently');
-  assert(Math.abs(seen.at(-1)-2*(N-1)-40)<.5,'and it arrives');
+  // The object moves by .01 a picture. In picture 3 a better measurement puts the design .1 to the right.
+  const {Settle}=require(path.join(web,'phone-overlay.js')),settle=new Settle(),seen=[],N=240;
+  for(let i=0;i<N;i++)seen.push(settle.ease(drawn(.01*i+(i>2?.1:0)),i>2?'b':'a',null,RIDE,[2,2])[0]);
+  const s=steps(seen);assert(largest(s.slice(0,2).map(v=>v-.01))<1e-6,'the movement of the object shows at once');
+  assert(largest(s.map(v=>v-.01))<.003,'the correction is spread too thin to be seen');
+  assert(largest(steps(s))<.0015,'and starts and ends gently');
+  assert(Math.abs(seen.at(-1)-.01*(N-1)-.1)<.005,'and it arrives');
+}
+
+function glued(){
+  // The measured place trembles, while the print of the object says how it really moved.
+  const {Settle}=require(path.join(web,'phone-overlay.js'));let seed=5;const noise=()=>((seed=seed*16807%2147483647)/2147483647-.5)*.02;
+  for(const held of [false,true]){
+    const settle=new Settle(),off=[];for(let i=0;i<150;i++)off.push(settle.ease(drawn(.01*i+noise()),'a',null,RIDE,[2,2],held)[0]-.01*i);
+    assert(largest(steps(off))<.0045,`the design does not tremble along with its measurements: ${largest(steps(off)).toFixed(4)}`);assert(largest(off)<.02,'and does not wander off');
+  }
+  // The print is always read a little short, as on a shiny side. The look of the object still holds the design in place.
+  const settle=new Settle();let x=0;for(let i=0;i<150;i++)x=settle.ease(drawn(.01*i),'a',null,[1,0,.0085,0,1,0],[2,2],true)[0]-.01*i;assert(Math.abs(x)<.004,`no lag builds up: ${x.toFixed(4)}`);
+  // Far off for a second, then right again: the drawing hardly follows.
+  const calm=new Settle(),far=[];for(let i=0;i<100;i++)far.push(calm.ease(drawn(.01*i+(i>20&&i<50?.4:0)),'a',null,RIDE,[2,2])[0]-.01*i);assert(largest(far)<.09,`a place that is wrong for a second does not take the design along: ${largest(far).toFixed(3)}`);
+}
+
+function dragged(){
+  const {Settle}=require(path.join(web,'phone-overlay.js')),settle=new Settle();settle.ease(drawn(0),'a',null,RIDE,[2,2]);settle.ease(drawn(.05),'a',null,RIDE,[2,2]);
+  const before=settle.last[0],after=settle.put(drawn(.35))[0];assert(Math.abs(after-before-.3)<1e-6,'a finger moves the design at once');
 }
 
 async function main(){
   if(!fs.existsSync(file)){console.log('NOT tested: run python -m tools.phone_runtime --prepare');process.exitCode=1;return;}
   const cv=require(file);if(!cv.Mat)await new Promise(done=>{cv.onRuntimeInitialized=done;});
-  outlines(cv);grains();flat();light();relief();cover();glide();console.log('Look of the design: outlines, place, light, folds, cover and corrections passed.');
+  outlines(cv);grains();flat();light();relief();cover();glide();glued();dragged();console.log('Look of the design: outlines, place, light, folds, cover, corrections and a steady drawing passed.');
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});

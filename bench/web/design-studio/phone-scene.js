@@ -384,8 +384,9 @@
 
   /** Fit a round object to its outlines. Lines of sight along an outline touch it, so all pass its axis at
    *  one radius. This needs no print at all. `views` are {camera,mask,wide}; views[0] is the tapped one.
-   *  `standing`: the direction of the axis, when it is known to stand on a table. */
-  function roundShape(size,views,{point,left,right,axis},depth,standing=null){
+   *  `standing`: the direction of the axis, when it is known to stand on a table. `sides`: `left` and `right` are known to
+   *  be the sides of the body itself. A body around a mug and its handle fits the outlines as well, but not those two. */
+  function roundShape(size,views,{point,left,right,axis},depth,standing=null,sides=false){
     const c0=views[0].camera,o0=eye(c0),middle=beam(size,c0,point),half=Math.hypot(right[0]-left[0],right[1]-left[1])/2/size.f,out=[];
     const inPicture=(x,y,z)=>[0,1,2].map(k=>c0[k]*x+c0[3+k]*y+c0[6+k]*z);
     /** Lines of sight touching either side of the object near the tapped height. */
@@ -400,10 +401,12 @@
       });
       return rays;
     };
+    const body=sides?[left,right].map(p=>({o:o0,v:beam(size,c0,p),view:0})):[];
     const measure=(s,rays,limit)=>{
+      const miss=(t,z)=>{const n=cross(t.v,s.d),l=Math.hypot(...n)||1e-9;return (Math.abs(dot(plus(s.P,t.o,-1),n))/l-s.r-s.k*height(s,t.o,t.v)/Math.hypot(1,s.k))*size.f/z;};
       const r=new Float64Array(rays.length);
-      rays.forEach((t,i)=>{const n=cross(t.v,s.d),l=Math.hypot(...n)||1e-9,e=(Math.abs(dot(plus(s.P,t.o,-1),n))/l-s.r-s.k*height(s,t.o,t.v)/Math.hypot(1,s.k))*size.f/t.z,l2=e>0?limit:limit*inward;r[i]=e/Math.sqrt(1+e*e/(l2*l2));});if(!standing||limit>1e5)return r;
-      const hold=Math.sqrt(rays.length)*15,out=new Float64Array(rays.length+3);out.set(r);out.set(cross(s.d,standing).map(v=>v*hold),rays.length);return out;
+      rays.forEach((t,i)=>{const e=miss(t,t.z),l2=e>0?limit:limit*inward;r[i]=e/Math.sqrt(1+e*e/(l2*l2));});if(!standing&&!sides||limit>1e5)return r;
+      const hold=Math.sqrt(rays.length)*15,z=see(c0,s.P)[2],more=[...standing?cross(s.d,standing).map(v=>v*hold):[],...body.map(t=>miss(t,z)*Math.sqrt(rays.length)*.3)],out=new Float64Array(rays.length+more.length);out.set(r);out.set(more,rays.length);return out;
     };
     const sum=r=>r.reduce((a,v)=>a+v*v,0),sideways=inPicture((right[0]-left[0])/size.f/half/2,(right[1]-left[1])/size.f/half/2,0);
     // A handle makes one side of the outline stick out. When no plain fit is good, start from a narrower

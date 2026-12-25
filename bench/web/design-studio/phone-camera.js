@@ -450,9 +450,15 @@
       if(!painter||painter.lost)dress();
       // The shape is measured better as more sides are seen.
       if(!placed||placed.outline.key!==state.frame.frameId||(placed.surface.spec!==shape&&JSON.stringify(placed.surface.spec)!==JSON.stringify(shape)))
-        {if(placed?.outline.key!==state.frame.frameId)settle=new Overlay.Settle();const before=confirmed&&placed?.outline.key===state.frame.frameId?placed:null;placed=new Overlay.Placement(root.PhoneSurface.fromSpec(shape),{...trackingResult.outline,key:state.frame.frameId},before);placed.serial=++placedSerial;}
+        {if(placed?.outline.key!==state.frame.frameId)settle=new Overlay.Settle();const before=confirmed&&placed?.outline.key===state.frame.frameId&&(placed.shown||placed.surface.kind==='cylinder')?placed:null;placed=new Overlay.Placement(root.PhoneSurface.fromSpec(shape),{...trackingResult.outline,key:state.frame.frameId},before);placed.serial=++placedSerial;placed.shown=!!before?.shown;}
       painter.begin(scene.width,scene.height);if(lamp?.relief)painter.under(scene);
-      if(confirmed&&appliedByUser)painter.draw('design',settle.ease(Overlay.designMesh(placed,where,w,h,placement,artBounds),`${placed.serial}|${trackingResult.corrected}`,performance.now(),trackingResult.flow,[w,h]),{mask:'mask',light:gain,lean,scene:lamp,opacity:placement.opacity/100});
+      // The design waits a moment until its place is measured, see `measured` in phone-live.js. Without a room there is nothing to wait for.
+      if(confirmed&&appliedByUser&&(placed.shown||trackingResult.ready!==false)){
+        placed.shown=true;const put={...placement},moved=settle.placed&&['x','y','scale','rotation'].some(k=>settle.placed[k]!==put[k]),flow=settle.drawn===trackingResult?null:trackingResult.flow;
+        let mesh=settle.ease(Overlay.designMesh(placed,where,w,h,moved?settle.placed:placement,artBounds),`${placed.serial}|${trackingResult.corrected}`,performance.now(),flow,[w,h],!!trackingResult.held,trackingResult.glue==='around');
+        if(moved)mesh=settle.put(Overlay.designMesh(placed,where,w,h,placement,artBounds));settle.placed=put;settle.drawn=trackingResult;
+        painter.draw('design',mesh,{mask:'mask',light:gain,lean,scene:lamp,opacity:placement.opacity/100});
+      }
       else painter.draw('outline',Overlay.outlineMesh(placed,where,w,h));
       ctx.drawImage(painter.canvas,0,0);
     }else if(settle)settle.last=null;

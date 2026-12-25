@@ -123,9 +123,26 @@ function shapes({rimOf,turnedLike,Live,Look}){
 }
 
 if(process.env.SEED)seed=Number(process.env.SEED);
+/** A mug whose handle shows from every side it is seen from: its width is that of the body, not of body and handle. */
+function handled(){
+  const {roundShape}=require(path.join(web,'phone-scene.js')),R=.3,TALL=.7,f=470,size={width:W,height:H,f},views=[],sides=[];
+  for(const turn of [0,.12,.25,.38,.5]){
+    const c=camera(-turn,f),mask=new Uint8Array(W*H);
+    for(let y=0;y<H;y++)for(let x=0;x<W;x++){
+      const d=ray(c,x,y),[a,b,g]=c.e,A=d[0]**2+d[2]**2,B=a*d[0]+g*d[2],D=B*B-A*(a*a+g*g-R*R);let hit=false;if(D>0){const t=(-B-Math.sqrt(D))/A,h=b+t*d[1];hit=h>-TALL&&h<0;}
+      // The handle is a flat board that sticks out to the right.
+      const t=-g/d[2],u=a+t*d[0],h=b+t*d[1];if(!hit)hit=u>0&&u<R+.22&&h>-TALL+.03&&h<-.03;if(hit)mask[y*W+x]=255;
+    }
+    views.push({camera:[...c.x,...c.y,...c.z,...[c.x,c.y,c.z].map(q=>-dot(q,c.e))],mask,wide:W});
+  }
+  const c=camera(0,f),far=Math.hypot(c.e[0],c.e[2]),y=-TALL/2;for(const k of [-1,1])sides.push(spot(c,[k*R*Math.sqrt(1-(R/far)**2),y,-R*R/far]));
+  const at=[(sides[0][0]+sides[1][0])/2,sides[0][1]],s=roundShape(size,views,{point:at,left:sides[0],right:sides[1],axis:[0,1]},[.8,1,1.2].map(k=>k*far),null,true);
+  assert(s&&Math.abs(s.r/R-1)<.12,`a mug is as wide as its body: ${(s?.r/R).toFixed(2)}`);
+}
+
 async function main(){
   if(!fs.existsSync(file)){console.log('NOT tested: run python -m tools.phone_runtime --prepare');process.exitCode=1;return;}
-  const cv=require(file);if(!cv.Mat)await new Promise(done=>{cv.onRuntimeInitialized=done;});
+  handled();const cv=require(file);if(!cv.Mat)await new Promise(done=>{cv.onRuntimeInitialized=done;});
   const L=require(path.join(web,'phone-live.js')),walk=(i,f)=>[-.45+.0085*i,f];
   const say=(name,e)=>console.log(name,`within 12 px ${(100*share(e,12)).toFixed(0)}%, hidden ${e.filter(v=>v===null).length} of ${e.length}, at the end ${e.at(-1)?.toFixed(1)} px`);
 

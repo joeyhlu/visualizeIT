@@ -75,7 +75,8 @@ and twist to turn.
    object really is from there. The same marks, seen in key frames from several
    sides, give the real curve of the side under the design (the surface kind `sheet`).
 5. `phone-camera.js` shows a camera frame together with the result for that same
-   frame. Poses are never smoothed, because averaging made the design slide.
+   frame. Poses are never averaged over time, because that made the design slide. The drawing itself
+   rides on the print, see below.
 6. When neither the room nor the object can be recognised, the design is hidden.
    It comes back in the same place when they are seen again. The tapped side is
    the only side that carries the design.
@@ -101,10 +102,26 @@ How the design is made to look right:
 - **Same place on a better shape.** When the shape is measured again, the design keeps
   its middle, size and turn in the tapped picture (`keep` in `phone-overlay.js`). Only its
   lean and bend change. Placing it afresh made it jump by up to 100 of 1080 pixels.
-- **No wobble.** The map is corrected about once a second. That correction alone glides
-  in over a second or so (`Settle`), and rides along with the picture meanwhile
-  (`flow`). The camera's own movement always shows at once. Print that trembles against
-  the picture around it is not followed (`shaky`).
+- **Drawn on the object's own print.** Every measurement of where the design belongs is a
+  little off to another side, and drawn as they come the design trembles and jumps. So
+  `Glue` in `phone-grip.js` follows the print under the design from one picture to the
+  next, to about a tenth of a pixel, and the drawing moves along with that. The measured
+  place only pulls at it gently (`Settle` in `phone-overlay.js`): quicker where the look of
+  the object says where the place is (`HELD`), slower where only the camera's place does
+  (`GLIDE`, at most `SURE` a picture). A drag with a finger shows at once (`put`). Where
+  the object has no print, the picture around the design leads.
+- **Shown when it is measured.** The first place is a guess, and a design that moves to a
+  better one afterwards looks like it slides. So the outline stays until the side is
+  measured (`measured` in `phone-live.js`), for 36 pictures at most.
+  Round things only wait until it is known which way they stand.
+- **Reflections and slow phones.** A reflection moves on its own, so the drawing takes out
+  what the print steadily moves against the measured place (`steady`). At few pictures a
+  second long moves are easily misread; there the measured place leads.
+- **Mugs with a handle.** The sides of the body are taken from the tapped picture (`sides`
+  in `roundShape`), or mug and handle are measured as one wide body. A visible rim settles
+  that it is round, whatever the outlines or the print say.
+- **One bad outline.** Where the look of the object has agreed from many sides, a single
+  outline that leaves out the tapped spot is not believed (`known` in `checked`).
 - **Short losses.** For up to two seconds the design moves on with the picture
   around it (`coast`), then the object is looked for by its outline. The same bridges
   a doubtful picture or two while the shape is still being measured.
@@ -166,9 +183,9 @@ Things to keep when changing this:
   below. A round thing that stands takes its axis and lean from it (`straight`), and a design on a
   side that stands is upright by it, not by the screen.
 - On a flat side the design is turned like most of its edges (`grain`), or along its length when
-  it lies there and has few straight edges. This needs the side's measured angle, so the design
-  turns into place once, when the first guess gives way (`keep`). Later measurements turn it only
-  when they differ by more than 8 degrees.
+  it lies there and has few straight edges. This needs the side's measured angle. A design on
+  show is never centred or enlarged again. It turns only if it was shown before that
+  angle was known and stands more than 11 degrees askew, and shrinks only if it lies well across an edge.
 - A design starts in the middle of the tapped side or of the straight part of a round thing, unless
   the tap was clearly nearer to an end.
 - The axis of a round fit may not differ by more than 46 degrees from the one the tapped picture
@@ -177,9 +194,12 @@ Things to keep when changing this:
   outline speaks against that guess (`fitting`).
 - Print that was let go a while ago does not take over again from the room, and one poor
   outline does not overrule a guess that has been standing.
-- The drawing glides over a correction only if it is told (`corrected`, with `flow`). Every
-  new shape is one, and so is a place that hops (`leap`). Measure the drawn design against
-  the object's own texture from frame to frame: the tracked place does not show this.
+- Measure the drawn design against the object's own texture, frame by frame: how far it moves
+  in single frames, not only how far it is off after a while. The tracked place does not show this.
+- The movement of the print alone is not enough either. On shiny things reflections move, and a
+  small error in the same direction adds up. That is why the measured place still pulls.
+- Rows of dots look the same one row farther on. `Glue` refuses a movement that is far
+  from what the picture around it did (`ASTRAY`).
 - How far a round thing leans, guessed from one outline, can be out by 40 degrees. A
   newer outline from another side corrects it: the axis must stand as the outline does.
 - Run a clip four times. Some faults show in one run of four, since the map's timing differs.
@@ -352,6 +372,26 @@ the screen has been measured apart from the keyboard. Clear square bottles, the 
 grip of a camera, and outlines that take in a neighbouring object can still slide.
 The recorded camera positions are wrong for clear glass, so those clips were judged by eye.
 No physical phone has been measured.
+
+### Shaking, 25 December 2026
+
+Typical distances over a clip hide single pictures, so shaking is now measured from one
+picture to the next: how far the drawing moves against the object's own texture. The same
+8 iPhone clips, in pixels of a 1080 wide picture:
+
+| | Before | Now |
+|---|---|---|
+| Trembling (rms), average of the clips | .95 | .29 |
+| Clips with a visible jump of 4 pixels or more | 6 of 8 | none |
+| Typical distance from its spot, middle clip | 9.6 | 2.7 |
+
+The measurement also marks jumps of about 10 pixels on the plain chair and at the very edge
+of the bottle. Looked at picture by picture, the drawing does not jump there.
+
+In the real page in an emulated iPhone the book is typically 4 pixels off, the black mug 7
+and the chair 10. Still weak: the chair (12 to 17 pixels late in the clip), dark laptop
+screens and clear glass. With only every fourth picture, as on a slow phone, the drawing is
+up to 40 pixels off for moments after quick moves. No physical phone has been tried.
 
 ## Verification
 

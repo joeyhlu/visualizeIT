@@ -251,10 +251,53 @@
       }
     }
   }
+  const ASTRAY=.011;               // how far the print may go beyond what was expected of it, in sizes of the picture
+  /** How the object itself moved from one picture to the next, by the print under the design. Where the design is comes
+   *  from a measurement of its own in every picture, and each is a little off to another side: drawn as they are, the
+   *  design trembles. Two pictures in a row look nearly the same, so this movement is found to a tenth of a pixel, and
+   *  the drawing rides along with it (`Settle` in phone-overlay.js). */
+  class Glue {
+    constructor(grip){this.grip=grip;this.was=null;this.move=null;this.age=0;this.info=null;}
+    close(){this.was?.image.mat.delete();this.was=null;}
+    /** Where the marks went from the picture before to this one, against where the movement `first` takes them. */
+    follow(was,image,first){
+      const cv=this.grip.cv,list=[];
+      for(const s of was.spots){const o=was.v.to(...s),p=o&&into(was.image,o),e=o&&at(first,...o),q=e&&into(image,e);if(q&&[[p,was.image.mat],[q,image.mat]].every(([a,m])=>a[0]>9&&a[1]>9&&a[0]<m.cols-10&&a[1]<m.rows-10))list.push([p,q,e,s]);}
+      if(list.length<LEAST)return [];
+      const a=cv.matFromArray(list.length,1,cv.CV_32FC2,list.flatMap(l=>l[0])),b=cv.matFromArray(list.length,1,cv.CV_32FC2,list.flatMap(l=>l[1])),c=copy(cv,a),ok=new cv.Mat(),ok2=new cv.Mat(),err=new cv.Mat(),win=new cv.Size(15,15),out=[],k=image.k,D=was.image.mat.data,W=was.image.mat.cols,G=GREY/k/k;
+      // Both the same size, as the comparison needs it.
+      const w=Math.max(W,image.mat.cols),h=Math.max(was.image.mat.rows,image.mat.rows),[A,B]=[was.image.mat,image.mat].map(m=>{const o=new cv.Mat();cv.copyMakeBorder(m,o,0,h-m.rows,0,w-m.cols,cv.BORDER_REPLICATE);return o;});
+      cv.calcOpticalFlowPyrLK(A,B,a,b,ok,err,win,2,this.grip.criteria,cv.OPTFLOW_USE_INITIAL_FLOW,1e-4);cv.calcOpticalFlowPyrLK(B,A,b,c,ok2,err,win,0,this.grip.criteria,cv.OPTFLOW_USE_INITIAL_FLOW,1e-4);
+      list.forEach(([p,,e,s],i)=>{
+        if(!ok.data[i]||!ok2.data[i]||Math.hypot(c.data32F[2*i]-p[0],c.data32F[2*i+1]-p[1])>.5)return;const [xx,xy,yy]=slopes(D,W,Math.round(p[0]),Math.round(p[1])),q=outof(image,b.data32F[2*i],b.data32F[2*i+1]);
+        out.push({x:e[0],y:e[1],dx:q[0]-e[0],dy:q[1]-e[1],s,g:hold([xx/G,xy/G,yy/G],.35/k)});
+      });
+      for(const o of [a,b,c,ok,ok2,err,A,B])o.delete();return out;
+    }
+    /** `out` is the measured place in `image`, `around` how the picture around the design moved since the one before.
+     *  Returns the movement as a turn, stretch and shift, or null. */
+    step(image,out,around){
+      const g=this.grip,was=this.was,v=view(out.surface,out.state,SAME);let by='new',n=0,move=null;
+      if(was){
+        // Only the two pictures count here, not the place and shape measured in either.
+        const {calm,adrift}=g,mid=was.v.to(...g.spot);g.calm=false;g.adrift=false;
+        for(const first of [around,this.move,SAME]){
+          if(!first||move||!mid)continue;const c=at(first,...mid),got=g.agree(this.follow(was,image,first),c,SAME,false);if(!got)continue;
+          // A pattern that repeats fits as well one row farther on: nothing goes that far beyond what was expected of it.
+          if(got.n>.4*got.of&&gap(at(got.m,...c),c)<ASTRAY*Math.max(g.width,g.height)){move=after(got.m,first);n=got.n;by='print';}
+        }
+        g.calm=calm;g.adrift=adrift;if(!move){move=around;by=around?'around':'none';}
+      }
+      this.move=move;
+      // The marks are looked for anew now and then.
+      let spots=was?.spots;if(v&&(!spots||by!=='print'||n<16||++this.age>=5)){const l=g.look(image,v,-1);if(l){spots=l.spots;l.image.mat.delete();this.age=0;}}
+      this.close();if(v&&spots)this.was={image:{...image,mat:copy(g.cv,image.mat)},v,spots};this.info={by,n};return move;
+    }
+  }
   /** Least-squares turn, stretch and shift taking points to points. */
   function through(from,to){
     const M=[0,1,2].map(()=>[0,0,0]),p=[0,0,0],q=[0,0,0];from.forEach(([x,y],i)=>{const t=[x,y,1];for(let j=0;j<3;j++){for(let k=0;k<3;k++)M[j][k]+=t[j]*t[k];p[j]+=t[j]*to[i][0];q[j]+=t[j]*to[i][1];}});
     const a=Surface.solve(M.map((m,i)=>[...m,p[i]])),b=Surface.solve(M.map((m,i)=>[...m,q[i]]));return a&&b&&[...a,...b];
   }
-  return {Grip,view,copy,after};
+  return {Grip,Glue,view,copy,after};
 });
