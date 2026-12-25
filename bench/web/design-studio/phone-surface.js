@@ -51,17 +51,17 @@
     constructor(spec){
       this.spec=spec;this.kind='cylinder';
       this.f=spec.focal||FOCAL*Math.max(spec.width,spec.height);this.cx=spec.width/2;this.cy=spec.height/2;
-      this.radius=spec.radius;this.taper=spec.taper||0;this.start=spec.start;
+      this.radius=spec.radius;this.taper=spec.taper||0;this.swell=spec.swell||0;this.start=spec.start;
     }
-    /** A cup widens along its axis by `taper` for each unit of height. */
-    point([a,h]){const r=this.radius+this.taper*h;return [r*Math.sin(a),h,-r*Math.cos(a)];}
+    /** A cup widens along its axis by `taper` for each unit of height, and the shoulder of a bottle bends in by `swell` h². */
+    point([a,h]){const r=this.radius+(this.taper+this.swell*h)*h;return [r*Math.sin(a),h,-r*Math.cos(a)];}
     project(uv,s){
-      const X=this.point(uv),n=[Math.sin(uv[0]),-this.taper,-Math.cos(uv[0])];
+      const X=this.point(uv),lean=this.taper+2*this.swell*uv[1],n=[Math.sin(uv[0]),-lean,-Math.cos(uv[0])];
       const x=s[0]*X[0]+s[1]*X[1]+s[2]*X[2]+s[9],y=s[3]*X[0]+s[4]*X[1]+s[5]*X[2]+s[10],z=s[6]*X[0]+s[7]*X[1]+s[8]*X[2]+s[11];
       if(z<1e-3)return null;
       const nx=s[0]*n[0]+s[1]*n[1]+s[2]*n[2],ny=s[3]*n[0]+s[4]*n[1]+s[5]*n[2],nz=s[6]*n[0]+s[7]*n[1]+s[8]*n[2];
       const u=this.f*x/z+this.cx,v=this.f*y/z+this.cy,fixed=s.length>12;
-      return [fixed?s[12]*u+s[13]*v+s[14]:u,fixed?s[15]*u+s[16]*v+s[17]:v,-(nx*x+ny*y+nz*z)/Math.hypot(x,y,z)/Math.hypot(1,this.taper)];
+      return [fixed?s[12]*u+s[13]*v+s[14]:u,fixed?s[15]*u+s[16]*v+s[17]:v,-(nx*x+ny*y+nz*z)/Math.hypot(x,y,z)/Math.hypot(1,lean)];
     }
     /** Radians between the directions two frames see the object from. */
     turned(a,b){
@@ -71,13 +71,18 @@
     lifter(s){
       // The camera centre and a ray in object space, met with x² + z² = (r + taper·y)².
       const back=(a,b,c)=>[s[0]*a+s[3]*b+s[6]*c,s[1]*a+s[4]*b+s[7]*c,s[2]*a+s[5]*b+s[8]*c];
-      const o=scale(back(s[9],s[10],s[11]),-1),g=this.taper,e=this.radius+g*o[1],k=o[0]*o[0]+o[2]*o[2]-e*e;
+      const o=scale(back(s[9],s[10],s[11]),-1);
       const D=s.length>12?s[12]*s[16]-s[13]*s[15]:0;
       return (x,y)=>{
         if(D){const a=x-s[14],b=y-s[17];x=(s[16]*a-s[13]*b)/D;y=(s[12]*b-s[15]*a)/D;}
-        const d=back((x-this.cx)/this.f,(y-this.cy)/this.f,1),a=d[0]*d[0]+d[2]*d[2]-g*g*d[1]*d[1],b=o[0]*d[0]+o[2]*d[2]-g*e*d[1],q=b*b-a*k;
-        if(q<0||a<1e-9)return null;
-        const t=(-b-Math.sqrt(q))/a;if(t<=0)return null;
+        const d=back((x-this.cx)/this.f,(y-this.cy)/this.f,1);let t=0,h=0;
+        // Where it swells, met with the cone that touches it there, a few times over.
+        for(let i=0;i<(this.swell?6:1);i++){
+          const g=this.taper+2*this.swell*h,e=this.radius-this.swell*h*h+g*o[1],k=o[0]*o[0]+o[2]*o[2]-e*e;
+          const a=d[0]*d[0]+d[2]*d[2]-g*g*d[1]*d[1],b=o[0]*d[0]+o[2]*d[2]-g*e*d[1],q=b*b-a*k;
+          if(q<0||a<1e-9)return null;
+          t=(-b-Math.sqrt(q))/a;if(t<=0)return null;h=o[1]+t*d[1];
+        }
         return [Math.atan2(o[0]+t*d[0],-(o[2]+t*d[2])),o[1]+t*d[1]];
       };
     }

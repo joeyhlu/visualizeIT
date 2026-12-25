@@ -157,7 +157,7 @@
       if(v&&bend&&centre&&this.looks.length){
         const order=this.looks.map(l=>({l,d:this.unlike(l.bend,bend)})).sort((a,b)=>a.d-b.d),use=[order[0]];const first=order.find(o=>o.l===this.looks[0]);if(first!==order[0]&&first.d<.6&&(!this.calm||key!==null||this.held<5||(this.turn=!this.turn)))use.push(first);
         for(let pass=0;pass<(this.held?1:2);pass++){
-          const rows=use.flatMap(o=>o.d<.9?this.compare(o.l,image,v,!this.held&&!pass):[]);got=this.agree(rows,centre,this.fix);if(!got)break;
+          const rows=use.flatMap(o=>o.d<.9?this.compare(o.l,image,v,!this.held&&!pass):[]);got=this.agree(rows,centre,this.fix,this.calm&&!(this.gone>9));if(!got)break;        // lost for long: then the shape was not that certain
           if(key!==null&&(this.held||pass))this.note(rows,got,centre,key);
           if(this.blind){got=null;break;}
           const p=at(got.m,...centre);moved+=Math.hypot(p[0]-centre[0],p[1]-centre[1]);this.fix=after(got.m,this.fix);v=view(out.surface,out.state,this.fix);centre=v&&v.to(...this.spot);if(!centre)break;
@@ -219,6 +219,8 @@
       if(!this.last)return null;const all={mat:{cols:this.width,rows:this.height},x:0,y:0,k:1},b=this.box(this.last,all);if(!b)return null;const m=8,x=Math.max(0,b[0]-m),y=Math.max(0,b[1]-m);
       return {x,y,width:Math.min(this.width,b[2]+m)-x,height:Math.min(this.height,b[3]+m)-y};
     }
+    /** Do not compare with picture n any more. The tapped one always stays. */
+    forget(n){this.looks=this.looks.filter((l,i)=>{const stays=!i||l.n!==n;if(!stays)l.image.mat.delete();return stays;});}
     /** Nothing is shown in this picture. */
     skip(){this.last=null;this.held=0;}
 
@@ -228,12 +230,14 @@
     measure(make,spread,seen){
       const size=spread.length,all=spread.map((_,i)=>i),none=all.map(()=>0),use=this.matches.filter(m=>seen(make(none),m.a)&&seen(make(none),m.b)).slice(-MOST),rows=use.flatMap(m=>m.marks.map(q=>({...q,a:m.a,b:m.b,g:hold(q.g,.6)})));if(rows.length<20)return null;
       const run=t=>{const shape=make(t);if(!shape)return null;const at=new Map(),place=n=>{if(!at.has(n)){const s=seen(shape,n);at.set(n,s&&view(s.surface,s.state,SAME));}return at.get(n);};return rows.map(q=>{const a=place(q.a),b=place(q.b),s=a&&b&&a.from(...q.from),p=s&&b.to(...s);return p?[p[0]-q.to[0],p[1]-q.to[1]]:null;});};
-      const cost=(e,t)=>{let sum=0;e.forEach((d,i)=>{const [A,B,C]=rows[i].g,q=d?A*d[0]*d[0]+2*B*d[0]*d[1]+C*d[1]*d[1]:60;sum+=6*Math.log(1+q/6);});return sum+t.reduce((s,v,i)=>s+(v/spread[i])**2,0);};
+      // Marks are off together, by the light or the camera's place, so hundreds of them do not say much more than a hundred.
+      const held=Math.max(1,rows.length/120);
+      const cost=(e,t)=>{let sum=0;e.forEach((d,i)=>{const [A,B,C]=rows[i].g,q=d?A*d[0]*d[0]+2*B*d[0]*d[1]+C*d[1]*d[1]:60;sum+=6*Math.log(1+q/6);});return sum+held*t.reduce((s,v,i)=>s+(v/spread[i])**2,0);};
       let t=none,e=run(t),now=cost(e,t),lambda=1e-3;const before=now;
       for(let round=0;round<8;round++){
         const J=t.map((_,k)=>{const d=t.slice(),h=.004;d[k]+=h;const f=run(d);return f&&f.map((q,i)=>q&&e[i]&&[(q[0]-e[i][0])/h,(q[1]-e[i][1])/h]);});if(J.some(q=>!q))break;
         const M=all.map(()=>new Array(size+1).fill(0));rows.forEach((q,i)=>{const d=e[i];if(!d||J.some(j=>!j[i]))return;const [A,B,C]=q.g,w=1/(1+(A*d[0]*d[0]+2*B*d[0]*d[1]+C*d[1]*d[1])/6);for(let j=0;j<size;j++){const a=J[j][i],x=w*(a[0]*A+a[1]*B),y=w*(a[0]*B+a[1]*C);for(let k=0;k<size;k++)M[j][k]+=x*J[k][i][0]+y*J[k][i][1];M[j][size]-=x*d[0]+y*d[1];}});
-        for(let j=0;j<size;j++){M[j][j]+=1/spread[j]**2;M[j][size]-=t[j]/spread[j]**2;}
+        for(let j=0;j<size;j++){M[j][j]+=held/spread[j]**2;M[j][size]-=held*t[j]/spread[j]**2;}
         let better=false;for(let k=0;k<4&&!better;k++){const d=Surface.solve(M.map((m,j)=>m.map((v,i)=>i===j?v*(1+lambda):v)));if(!d||!d.every(Number.isFinite)){lambda*=8;continue;}const q=t.map((v,i)=>v+Math.max(-.25,Math.min(.25,d[i]))),f=run(q),c=f?cost(f,q):Infinity;if(c<now){better=now-c>1e-3*now;t=q;e=f;now=c;lambda/=5;if(!better)round=99;break;}lambda*=8;}
         if(!better)break;
       }

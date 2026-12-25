@@ -393,6 +393,39 @@ and the chair 10. Still weak: the chair (12 to 17 pixels late in the clip), dark
 screens and clear glass. With only every fourth picture, as on a slow phone, the drawing is
 up to 40 pixels off for moments after quick moves. No physical phone has been tried.
 
+### True surface, 25 December 2026
+
+The scores above skipped the white mug, because it has too few points to follow, and its video
+showed the label sliding round the mug and vanishing. So the claim that all eight clips held was
+wrong. The score now compares nine spots of the drawn label with the true surface, worked out
+afterwards from the whole recording. Pixels are of a picture 1080 wide.
+
+| | before | now |
+| --- | --- | --- |
+| 19 clips, typical distance | 11.9 | 6.7 |
+| 19 clips, worst tenth of the pictures | 14.6 | 10.3 |
+| 9 clips not used for the repair, typical distance | 6.6 | 5.2 |
+| 9 clips not used, worst corner | 19.1 | 11.3 |
+| White mug, worst tenth | 32 | 3 to 6 |
+
+What was wrong, and what is done now:
+
+- A rough outline overruled the print on the object after it had been measured well. Print that
+  agrees from several sides (`known`) now stands until more than three outlines speak against it.
+- Mugs widen and bottles have a shoulder. The round shape has a `taper` and a `swell`, measured
+  from the print (`shaped`).
+- The first round body and the mapper's newer shape are both tried on the print, and the one that
+  fits it better is used (`outdone`).
+- A bottle is known by its neck (`bottled`), and what the outline took in beside it is left out.
+  Square bottles have necks too, so the print can still say that the side is flat.
+- One badly read picture could turn the whole shape. The newest picture must agree with those
+  before it. Two in a row that do not are believed.
+- The label is about seven tenths of the visible width, so it no longer hangs over the edge.
+
+Still wrong: clear glasses are 50 to 150 pixels off, one shiny wine bottle slides about 40 pixels for a
+second in some runs, and a black mug slips about 20 pixels just after placing. The last change,
+for flat things on a stand, was made after the 19 clips and checked on eight others and the video.
+
 ## Verification
 
 Focused commands:

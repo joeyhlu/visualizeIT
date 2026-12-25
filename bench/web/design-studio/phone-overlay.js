@@ -41,8 +41,8 @@ void main(){
       this.surface=surface;this.outline=outline;this.true=!!surface.spec.lay?.true;this.whole=!!surface.spec.lay?.whole;const {box,quad,point,left,right}=outline,w=box[2]-box[0],h=box[3]-box[1];
       if(surface.kind==='cylinder'){
         const uv=surface.lift((left[0]+right[0])/2,(left[1]+right[1])/2,surface.start)||[0,0],band=surface.spec.band;
-        // .8 of the visible width, and no longer than the straight part of the object.
-        const size=Math.min(1.855*surface.radius,band?.92*(band[1]-band[0]):this.length());
+        // Seven tenths of the visible width, as a real label has it, and no longer than the straight part of the object.
+        const size=Math.min(1.55*surface.radius,band?.92*(band[1]-band[0]):this.length());
         if(band)uv[1]=Math.max(band[0]+size/2,Math.min(band[1]-size/2,uv[1]));
         this.at=(a,b)=>[uv[0]+a*size/surface.radius,uv[1]+b*size];
         this.from=([u,v])=>[(u-uv[0])*surface.radius/size,(v-uv[1])/size];

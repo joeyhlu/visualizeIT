@@ -68,7 +68,7 @@ function cup({rx=60,ry=24,base=48,tall=120,handle=true}={}){
   }
   return m;
 }
-function shapes({rimOf,turnedLike,Live,Look}){
+function shapes({rimOf,bottled,turnedLike,Live,Look}){
   for(const handle of [false,true]){
     const rim=rimOf(cup({handle}),W,[0,1],W);assert(rim?.sure,'a cup is known by its rim, with a handle and without');
     assert(Math.abs(rim.axis[0])<.06,'the handle does not tip the cup');assert(Math.abs(rim.at[1]-184)<10&&Math.abs(rim.at[0]-180)<8,'the near side of the rim is found');
@@ -78,6 +78,10 @@ function shapes({rimOf,turnedLike,Live,Look}){
   const box=new Uint8Array(W*H);for(let y=140;y<300;y++)box.fill(1,y*W+120,y*W+240);assert(!rimOf(box,W,[0,1],W)?.sure,'a box is not a cup');
 
   // An outline says where a cup is, the room how far it has turned.
+  // A bottle has straight sides, a shoulder and a neck in the middle; a bag beside it is left out.
+  const glass=(bag=false,neck=22)=>{const m=new Uint8Array(W*H);for(let y=90;y<380;y++){const r=y<190?neck:y<220?neck+(60-neck)*(y-190)/30:60;m.fill(1,y*W+180-Math.round(r),y*W+180+Math.round(r));}if(bag)for(let y=280;y<340;y++)m.fill(1,y*W+240,y*W+320);return m;};
+  assert(bottled(glass(),W,[180,300]),'a bottle is known by its neck');const clean=bottled(glass(true),W,[180,300]);assert(clean&&clean[310*W+180]&&!clean[310*W+300],'and what is behind it is left out');
+  assert(!bottled(box,W,[180,220]),'a box is no bottle');assert(!bottled(cup({handle:true}),W,[180,240]),'nor is a mug');
   const spin=a=>[Math.cos(a),0,Math.sin(a),0,1,0,-Math.sin(a),0,Math.cos(a),0,0,5],seen=turnedLike(spin(0),spin(.7));seen.forEach((v,i)=>assert(Math.abs(v-spin(.7)[i])<1e-9));
 
   // A chair: its whole outline is nearly a rectangle, but the design was put near the top and stays there.

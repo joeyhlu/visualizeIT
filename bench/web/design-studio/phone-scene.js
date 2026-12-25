@@ -454,7 +454,7 @@
     const on=[c0[0]*y[0]+c0[1]*y[1]+c0[2]*y[2],c0[3]*y[0]+c0[4]*y[1]+c0[5]*y[2]];if(on[0]*down[0]+on[1]*down[1]<0){y=y.map(v=>-v);flip=-1;}
     const away=plus(s.P,o,-1),z=unit(plus(away,y,-dot(away,y))),x=cross(y,z),B=[x[0],y[0],z[0],x[1],y[1],z[1],x[2],y[2],z[2]];
     const states=cameras.map(c=>c&&[...multiply(c,B),...see(c,s.P).map(v=>v/far)]);
-    return {surface:{kind:'cylinder',width:size.width,height:size.height,focal:size.f,radius:s.r/far,taper:flip*s.k,tilt:0,start:states[tapped]},states:states.map(v=>v&&v[11]>.02?v:null)};
+    return {surface:{kind:'cylinder',width:size.width,height:size.height,focal:size.f,radius:s.r/far,taper:flip*s.k,...(s.c?{swell:s.c*far}:{}),tilt:0,start:states[tapped]},states:states.map(v=>v&&v[11]>.02?v:null)};
   }
 
   /** Flat side through `points` (world), preferring those near `tap`. Returns {n,d,share} with n·X = d. */
