@@ -450,7 +450,7 @@
       if(!painter||painter.lost)dress();
       // The shape is measured better as more sides are seen.
       if(!placed||placed.outline.key!==state.frame.frameId||(placed.surface.spec!==shape&&JSON.stringify(placed.surface.spec)!==JSON.stringify(shape)))
-        {if(placed?.outline.key!==state.frame.frameId)settle=new Overlay.Settle();const before=confirmed&&placed?.outline.key===state.frame.frameId&&(placed.shown||placed.surface.kind==='cylinder')?placed:null;placed=new Overlay.Placement(root.PhoneSurface.fromSpec(shape),{...trackingResult.outline,key:state.frame.frameId},before);placed.serial=++placedSerial;placed.shown=!!before?.shown;}
+        {if(placed?.outline.key!==state.frame.frameId)settle=new Overlay.Settle();const before=confirmed&&placed?.outline.key===state.frame.frameId&&(placed.shown||placed.surface.kind==='cylinder'&&shape.kind==='cylinder')?placed:null;placed=new Overlay.Placement(root.PhoneSurface.fromSpec(shape),{...trackingResult.outline,key:state.frame.frameId},before);placed.serial=++placedSerial;placed.shown=!!before?.shown;}
       painter.begin(scene.width,scene.height);if(lamp?.relief)painter.under(scene);
       // The design waits a moment until its place is measured, see `measured` in phone-live.js. Without a room there is nothing to wait for.
       if(confirmed&&appliedByUser&&(placed.shown||trackingResult.ready!==false)){

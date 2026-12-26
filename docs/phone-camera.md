@@ -74,10 +74,14 @@ and twist to turn.
    warps it to how it should look now, and measures in the same frame how far the
    object really is from there. The same marks, seen in key frames from several
    sides, give the real curve of the side under the design (the surface kind `sheet`).
-5. `phone-camera.js` shows a camera frame together with the result for that same
+5. `phone-panel.js` finds a rectangle round the tapped spot, such as a screen, a closed lid or the
+   seat of a chair, and follows its four edges. What is seen in a screen does not belong to it: it
+   reflects the room or plays a video. The edges lead only where there is no print, or where the
+   print turns out to go its own way. On a printed book or box the print leads.
+6. `phone-camera.js` shows a camera frame together with the result for that same
    frame. Poses are never averaged over time, because that made the design slide. The drawing itself
    rides on the print, see below.
-6. When neither the room nor the object can be recognised, the design is hidden.
+7. When neither the room nor the object can be recognised, the design is hidden.
    It comes back in the same place when they are seen again. The tapped side is
    the only side that carries the design.
 
@@ -465,8 +469,43 @@ What was wrong, and what is done now:
 - When a second side of a box or book was found, the label was laid out anew and jumped. Four
   corners that belong to the tapped side now stay (`cut`).
 
-Still failing: dark or shiny laptop screens, seats of chairs, shoes seen from above, some cameras, a
+Still failing then: dark or shiny laptop screens, seats of chairs, shoes seen from above, some cameras, a
 mug of dark glass, clear square bottles, and an empty clear bottle on a plain floor.
+
+### Screens and other panels, 26 December 2026
+
+The same 170 clips again, one run each of the version above and of this one. 156 have a score in both.
+Good and bad as above.
+
+| | before: good, bad | now: good, bad |
+| --- | --- | --- |
+| All 156 | 50%, 24% | 59%, 18% |
+| 19 laptops | 42%, 36% | 84%, 0% |
+| 22 chairs | 31%, 27% | 31%, 31% |
+| 20 shoes | 45%, 35% | 55%, 30% |
+| 22 cereal boxes | 72%, 4% | 77%, 4% |
+| 23 books | 86%, 4% | 95%, 0% |
+| 15 cups | 20%, 40% | 40%, 40% |
+| 14 bottles | 42%, 28% | 57%, 21% |
+| 21 cameras | 42%, 28% | 28%, 28% |
+
+The change does not touch how cups, bottles and cameras are followed, so their differences show how
+much one run differs from the next. The clips were used while this was built. After the full run three
+rules were added (hidden from behind, hidden when covered, one new start at most); 11 clips were run
+again with the first and the last of them, 8 with all three.
+
+- The edges of a screen lead (`phone-panel.js`). Before, the label followed reflections in dark
+  screens and the pictures on lit ones, up to 235 pixels off. Those clips are now at 1 to 11.
+- An edge of the screen and that of the lid next to it look alike. The nearer one is taken, after each
+  was measured at its best place.
+- The outline of a lid has round corners, so a rectangle may reach a little beyond it there.
+- A rectangle that is no flat side of the room is dropped (`bent`), such as the front of a lid with a
+  line on the table behind it.
+- A flat thing taken for round at first is looked at again where the design came to lie. That kept the
+  label on a plain brown loafer (about 330 to 40 to 60 pixels).
+
+Still failing: a black lid on black stone (about 35 pixels off from the start, 4 before this change), a lid seen almost from
+its edge, round and moulded chairs, clear glasses, some cameras and one pair of boots.
 
 ## Verification
 
@@ -479,6 +518,7 @@ node tools/test_phone_tracker.js
 node tools/test_phone_live.js
 node tools/test_phone_look.js
 node tools/test_phone_grip.js
+node tools/test_phone_panel.js
 ```
 
 `tools/check_phone_camera_browser.js` preserves the earlier frozen-flow regression

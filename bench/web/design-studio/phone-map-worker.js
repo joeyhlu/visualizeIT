@@ -24,6 +24,6 @@ function work(){
 function later(){if(!due&&waiting.length){due=true;setTimeout(work);}}
 let ready=false;
 self.onmessage=({data})=>{port=data.port;port.onmessage=e=>{waiting.push(e.data);if(ready)later();};};
-importScripts('phone-runtime/opencv.js','phone-surface.js','phone-tracker.js','phone-scene.js','phone-grip.js','phone-live.js');
+importScripts('phone-runtime/opencv.js','phone-surface.js','phone-tracker.js','phone-scene.js','phone-grip.js','phone-panel.js','phone-live.js');
 const go=()=>{ready=true;later();};
 if(self.cv.Mat)go();else self.cv.onRuntimeInitialized=go;

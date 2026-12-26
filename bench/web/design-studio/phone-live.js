@@ -9,14 +9,22 @@
  * its place almost at once. phone-tracker.js leads until the map is ready, and whenever the object itself is moved.
  * Positions are measured in every frame and never averaged over time. */
 (function(root,factory){
-  const node=typeof module==='object'&&module.exports,api=node?factory(require('./phone-surface.js'),require('./phone-scene.js'),require('./phone-tracker.js'),require('./phone-grip.js')):factory(root.PhoneSurface,root.PhoneScene,root.PhoneTracker,root.PhoneGrip);
+  const node=typeof module==='object'&&module.exports,api=node?factory(require('./phone-surface.js'),require('./phone-scene.js'),require('./phone-tracker.js'),require('./phone-grip.js'),require('./phone-panel.js')):factory(root.PhoneSurface,root.PhoneScene,root.PhoneTracker,root.PhoneGrip,root.PhonePanel);
   if(node)module.exports=api;else root.PhoneLive=api;
-})(typeof globalThis!=='undefined'?globalThis:this,function(Surface,PhoneScene,PhoneTracker,PhoneGrip){
+})(typeof globalThis!=='undefined'?globalThis:this,function(Surface,PhoneScene,PhoneTracker,PhoneGrip,PhonePanel){
   'use strict';
   const {Scene,see,eye,spot,beam,roundShape,roundStates,flatShape,flatStates}=PhoneScene,{dot,unit}=Surface;
   const LEAST=14;                             // corners needed to place the camera
   const REACH=2.5,FAINT=4;                    // pixels a corner may be off, and the same for faint marks on a bare table
   const KEYS=36;                              // key frames kept in the map
+  const PANEL=1.2;                 // how clear the four edges of a panel must be, see phone-panel.js
+  const RIVALS=6;                  // rectangles that are tried
+  const COVERED=60;                // pictures in full view without its edges after which something is in front of a panel
+  const PROVEN=30;                 // pictures in which its edges were seen after which a panel is one
+  const DARK=75,PRINTED=25;        // a panel darker than this all over, or with fewer marks on it, has no print to follow
+  const APART=4.5;                 // pixels between where print and edges have the corners from which on the print is a reflection
+  const CLEAR=.8;                  // how much a panel looks like it did when nothing speaks against it
+  const LOST=4;                    // pictures without them after which something else says where the design is
   const WAIT=36;                   // pictures that a design waits at most until its place is measured
   const LEAP=.006;               // of the long side of the picture, from one picture to the next
   const AGREED=6;                             // frames in a row the room must agree with the print before it leads
@@ -752,7 +760,7 @@
     constructor(cv,send){this.cv=cv;this.send=send;this.print=new PhoneTracker.Tracker(cv);this.follower=null;this.corrected=0;this.based=null;this.lastAt=null;this.reset();}
     reset(){this.follower?.close();this.follower=null;this.print.reset();this.map=null;this.clear();this.send({type:'reset'});}
     /** Forget the object, not the room. */
-    clear(){this.glue?.close();this.grip?.close();this.tapped?.mat.delete();for(const q of this.film||[])q.image.mat.delete();Object.assign(this,{clearly:false,grip:null,glue:null,ready:false,waited:0,shown:null,tried:null,outside:0,printed:undefined,lies:false,steadily:0,votesOff:0,tapped:null,film:null,stage:null,point:null,better:null,bends:false,outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,parted:0,wayward:0,apart:0,moved:false,gain:1,lean:[0,0],before:null,fit:null,body:null,drum:null,kept:null,where:null,doubt:0,steps:null,mean:null,left:false,tremble:0,trembles:false});}
+    clear(){this.glue?.close();this.grip?.close();this.tapped?.mat.delete();for(const q of this.film||[])q.image.mat.delete();Object.assign(this,{panel:null,reel:null,clearly:false,grip:null,glue:null,ready:false,waited:0,shown:null,tried:null,outside:0,printed:undefined,lies:false,steadily:0,votesOff:0,tapped:null,film:null,stage:null,point:null,better:null,bends:false,outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,parted:0,wayward:0,apart:0,moved:false,gain:1,lean:[0,0],before:null,fit:null,body:null,drum:null,kept:null,where:null,doubt:0,steps:null,mean:null,left:false,tremble:0,trembles:false});}
     close(){this.clear();this.sharper({});this.follower?.close();this.follower=null;this.print.close();}
     /** Drop the object but stay in the room. */
     forget(){if(!this.follower)return this.reset();this.print.reset();this.clear();if(this.map)this.map.shape=null;this.send({type:'forget'});}
@@ -767,7 +775,7 @@
     }
     start(frame){
       const {gray,width,height}=frame;this.room(width,height);this.sharper(frame);this.print.reset();this.clear();if(this.map)this.map.shape=null;this.send({type:'forget'});
-      this.before=gray.slice();this.print.start(frame);this.follower.hold=null;this.step(gray,true);this.tapped=this.fine||this.whole();this.fine=null;this.home=this.follower.hold=this.follower.n;this.film=[];this.point=frame.point?[frame.point.x*width,frame.point.y*height]:null;this.stage=new Map(this.follower.live.map(l=>[l.id,l.at]));this.stood=this.follower.camera&&{camera:this.follower.camera,serial:this.map.serial};return this.out=this.answer(null,'awaiting-mask');
+      this.before=gray.slice();this.print.start(frame);this.follower.hold=null;this.step(gray,true);this.tapped=this.fine||this.whole();this.fine=null;this.home=this.follower.hold=this.follower.n;this.film=[];this.reel=[];this.point=frame.point?[frame.point.x*width,frame.point.y*height]:null;this.stage=new Map(this.follower.live.map(l=>[l.id,l.at]));this.stood=this.follower.camera&&{camera:this.follower.camera,serial:this.map.serial};return this.out=this.answer(null,'awaiting-mask');
     }
     /** Until the outline is there: the surroundings of the tapped point, to be sent sharp. */
     trail(){
@@ -801,12 +809,14 @@
       // What was tapped is no opening: the seat of a chair can look like one.
       if(this.rim&&!this.body){const [x,y]=r.outline.point;if((x-rim.at[0])*rim.axis[0]+(y-rim.at[1])*rim.axis[1]<0)this.rim=null;}
       if(this.rim&&!this.body){const [x,y]=rim.at,[a,b]=rim.axis,k=data.width/this.size.width,side=data.mask.slice();for(let i=0;i<side.length;i++)if((i%data.width/k-x)*a+(Math.floor(i/data.width)/k-y)*b<0)side[i]=0;this.mask.side=side;}
-      this.send({type:'tap',n:this.home,mask:data.mask,wide:data.width,outline:r.outline});const out=this.fitted(this.choose(r));this.replay(out);return this.out=out;
+      this.send({type:'tap',n:this.home,mask:data.mask,wide:data.width,outline:r.outline});const start=this.stage;if(this.body)this.reel=null;else this.framed(data,start);
+      // The design lies true with the edges, also while the print leads.
+      if(this.panel&&!this.outline.quad)this.outline.quad=this.panel.quad;const out=this.fitted(this.choose(r));this.replay(out);return this.out=out;
     }
     update(frame){
       if(!this.follower||this.home===null||frame.width!==this.size.width||frame.height!==this.size.height)return this.out=this.print.update(frame);
       this.sharper(frame);this.step(frame.gray,!!this.grip?.want);
-      if(!this.outline){this.trail();this.film?.push({image:this.fine||this.whole(),live:this.follower.live.map(l=>({id:l.id,at:l.at})),key:this.keyed});this.fine=null;if(this.film?.length>24)this.film=this.film.filter((q,i)=>{if(i%2||q.key!==null)return true;q.image.mat.delete();return false;});this.print.update(frame);return this.out=this.answer(null,'awaiting-mask');}
+      if(!this.outline){this.reel?.push({gray:frame.gray.slice(),live:this.follower.live.map(l=>({id:l.id,at:l.at})),key:this.keyed});if(this.reel?.length>30)this.reel.shift();this.trail();this.film?.push({image:this.fine||this.whole(),live:this.follower.live.map(l=>({id:l.id,at:l.at})),key:this.keyed});this.fine=null;if(this.film?.length>24)this.film=this.film.filter((q,i)=>{if(i%2||q.key!==null)return true;q.image.mat.delete();return false;});this.print.update(frame);return this.out=this.answer(null,'awaiting-mask');}
       // Once the room carries the design, the print is only looked at now and then.
       const sure=this.scene();let r=null;
       const gripped=this.grip?.held>5&&!!this.follower.camera&&!!this.out?.valid&&(this.out.by!=='print'||!!sure);        // the look of the object itself says more than its print
@@ -816,7 +826,58 @@
       if(this.keyed!==null&&out.valid&&out.by!=='print'){const p=this.at(out,this.outline.point);if(p){(this.shown||=new Map()).set(this.keyed,p);if(this.shown.size>12)this.shown.delete(this.shown.keys().next().value);}}
       // Tells the drawing apart from the camera's movement when the place itself was corrected.
       const base=`${out.by}|${this.map?.serial}|${out.valid?JSON.stringify(out.surface):''}`;const changed=out.valid&&(this.based?.base!==base||this.based.map!==this.map||this.based.fit!==this.fit),flow=out.valid&&(changed||this.grip)?this.passed(out):null;if(changed){this.based={base,map:this.map,fit:this.fit};this.corrected++;out.flow=flow;}
-      this.tighten(out,flow);this.leap(out,flow);out.corrected=this.corrected;if(out.valid){out.gain=this.light(frame.gray,out);out.lean=this.lean;}this.glued(out,flow);out.ready=this.measured(out);return out;
+      this.tighten(out,flow);this.leap(out,flow);out.corrected=this.corrected;if(out.valid){out.gain=this.light(frame.gray,out);out.lean=this.lean;}this.glued(out,flow);out.ready=this.measured(out);return this.out=this.paneled(frame.gray,out);
+    }
+    /** What was tapped may be a screen or another plain panel within the object. Its four edges are then followed, see
+     *  phone-panel.js, through the pictures that came while the outline was being found as well. */
+    framed(data,start){
+      const reel=this.reel||[];this.reel=null;const {width:w,height:h}=this.size,m=new this.cv.Mat(h,w,this.cv.CV_8UC1);m.data.set(this.before);const found=PhonePanel.find(this.cv,m,data.mask,data.width,this.outline.point,RIVALS).filter(q=>q.score>=PANEL);m.delete();
+      // Several may look right in one picture. Those that take in something behind the object do not hold together when the person moves.
+      let tried=found.map(({quad,score})=>Object.assign(new PhonePanel.Panel(this.before,w,h,quad),{had:start,like:0,score}));const worth=(p,n)=>(n?p.like/n:1)+.5*p.score;
+      reel.forEach((q,i)=>{
+        const now=new Map(q.live.map(l=>[l.id,l.at]));for(const p of tried){this.panel=p;p.step(q.gray,p.had&&this.passing(p.had,q.live),null,q.key);p.had=now;p.like+=p.sure?p.info.like:0;(p.each||=[0,0,0,0]).forEach((v,j,all)=>{all[j]+=p.info.each?.[j]??1;});}
+        if(i===4)tried=tried.sort((a,b)=>worth(b,5)-worth(a,5)).slice(0,2);
+      });
+      this.panel=tried.filter(p=>!reel.length||p.each.every(v=>v>.5*reel.length)).sort((a,b)=>worth(b,reel.length)-worth(a,reel.length))[0]||null;if(this.panel)this.panel.like=1;
+    }
+    /** How the picture around the panel moved, leaving out what is seen in it. */
+    passing(from,live){
+      const q=this.panel.corners();if(!q.every(Boolean))return null;const x=q.map(p=>p[0]),y=q.map(p=>p[1]),box=[Math.min(...x),Math.min(...y),Math.max(...x),Math.max(...y)],mid=[(box[0]+box[2])/2,(box[1]+box[3])/2];
+      const within=([a,b])=>q.every(([x,y],i)=>{const [u,v]=q[(i+1)%4];return (u-x)*(b-y)-(v-y)*(a-x)>0;}),out=live.filter(l=>{const p=from.get(l.id);return p&&!within(p.map((v,i)=>mid[i]+(v-mid[i])*1.03));});
+      return this.drift(from,box,out)||this.drift(from,box,live);
+    }
+    /** The camera of a picture against that of the tapped one, as the panel wants it. */
+    against(c,c0){const R=Surface.multiply(c,[c0[0],c0[3],c0[6],c0[1],c0[4],c0[7],c0[2],c0[5],c0[8]]);return {R,t:[0,1,2].map(i=>c[9+i]-(R[i*3]*c0[9]+R[i*3+1]*c0[10]+R[i*3+2]*c0[11])),f:this.map.f};}
+    /** The panel's own place in this picture, where its edges are followed. */
+    paneled(gray,out){
+      const p=this.panel;if(!p)return out;const live=this.follower.live,flow=p.had&&this.passing(p.had,live);p.had=new Map(live.map(l=>[l.id,l.at]));
+      const c0=this.map&&this.follower.keys.find(k=>k.n===this.home)?.camera,c=this.follower.camera;
+      if(c0&&(p.map!==this.map||this.keyed!==null)){p.map=this.map;p.settle(new Map(this.follower.keys.filter(k=>k.camera).map(k=>[k.n,this.against(k.camera,c0)])),this.map.f);}
+      const from=c0&&c?this.against(c,c0):null,at=out.valid&&out.surface?p.quad.map(q=>this.at(out,q)):null,whole=at?.every(Boolean)?Surface.quadMap(p.quad,at):null;
+      // What else is known of the object says how it moved since the panel was last seen, better than where the panel is.
+      const other=whole&&p.lean?Surface.multiply(whole,p.lean):whole,sure=p.step(gray,flow,from,this.keyed,other);if(sure){const back=whole&&Surface.invert(whole);p.lean=back?Surface.multiply(back,p.H):null;}
+      // One that is lost for long in full view, or soon after the tap, was no panel: its edges were partly those of something behind it.
+      const full=p.corners().every(q=>q&&q[0]>3&&q[1]>3&&q[0]<this.size.width-4&&q[1]<this.size.height-4);const known=p.room?.off<2.5&&p.room.count>=4;p.count=(p.count||0)+(p.info.whole?1:0);p.gone=p.info.whole?Math.max(0,(p.gone||0)-1):(p.gone||0)+(known||p.by==='room'?0:sure?.25:full?1:0);
+      // The same when it does not look quite like it did, and is no flat side of the room, or the marks on the object go elsewhere.
+      const mean=p.like===undefined?1:p.like+=.2*((p.info.like||0)-p.like),far=mean<CLEAR&&this.grip?.info?.n>=6&&at?.every(Boolean)&&median(p.corners().map((q,i)=>q?Math.hypot(q[0]-at[i][0],q[1]-at[i][1]):0))>2*APART;p.against=far?(p.against||0)+1:0;
+      if(p.bent&&mean<CLEAR||p.against>5||p.gone>(p.on&&p.count<PROVEN?2*LOST:3*PROVEN)){this.panel=null;return out;}
+      // In full view and yet not seen for long: something is in front of it, such as the back of the chair it is the seat of.
+      p.behind=sure||!full?0:(p.behind||0)+1;if(p.on&&(p.away||p.behind>COVERED))return this.answer(null,p.away?'turned-away':'covered');
+      if(!p.on&&!sure||!sure&&p.missed>LOST&&p.by==='flow')return out;
+      if(!p.on&&this.byPrint(p,out,at,gray))return out;
+      if(!p.on){p.on=true;p.since=++this.corrected;}
+      p.outline||={...this.outline,quad:p.quad};return Object.assign(this.answer(p.H,'tracking',{surface:{kind:'plane',...this.size}},'panel'),{outline:p.outline,corrected:p.since,gain:this.gain,lean:this.lean,ready:true,flow:null,held:true,glue:'panel'});
+    }
+    /** Print is found more exactly than edges, so it leads as long as it goes where the edges go. What is seen in a screen soon does not. */
+    byPrint(p,out,at,gray){
+      if(p.plain===undefined){
+        const [x0,y0]=[0,1].map(i=>Math.min(...p.quad.map(q=>q[i]))),[x1,y1]=[0,1].map(i=>Math.max(...p.quad.map(q=>q[i]))),v=[],w=this.size.width,h=this.size.height;
+        for(let i=.3;i<.71;i+=.02)for(let j=.3;j<.71;j+=.02){const x=Math.round(x0+i*(x1-x0)),y=Math.round(y0+j*(y1-y0));if(x>=0&&y>=0&&x<w&&y<h)v.push(this.before[y*w+x]);}
+        v.sort((a,b)=>a-b);p.plain=v[.9*v.length|0]<DARK||!((this.grip?.looks[0]?.spots.length||0)>=PRINTED);p.apart=0;
+      }
+      if(p.plain||!out.valid)return false;const off=at?.every(Boolean)?median(p.corners().map((q,i)=>q?Math.hypot(q[0]-at[i][0],q[1]-at[i][1]):99)):99;
+      const g=this.grip?.info,held=g?.n>=40&&g.off<.5;p.apart=p.info.whole&&p.count>=10&&off>APART&&!held&&!this.known()&&p.original(gray)?p.apart+1:Math.max(0,p.apart-1);
+      p.bare=p.sure&&!(g?.n>=6)?(p.bare||0)+1:0;return p.apart<4&&p.bare<8;
     }
     /** Whether the design may be shown. Its first place is a guess, and a design that moves to a better one afterwards looks
      *  like it slides. So it waits until its side is measured, but not for long. */
@@ -844,6 +905,8 @@
     /** Take out what is left of a slide, by the look of the object itself under the design. */
     tighten(out,flow){
       if(!this.grip)return;if(!out.valid||!out.surface)return this.grip.skip();
+      // Taken for something round at first, the design was going to lie elsewhere. The marks are wanted where it lies now.
+      const put=out.surface.lay?.at;if(put&&this.grip.round&&this.tapped&&Math.hypot(put[0]-this.grip.spot[0],put[1]-this.grip.spot[1])>.6*this.grip.reach){this.grip.start(this.tapped,{n:this.home,mask:this.mask.side||this.mask.mask,wide:this.mask.width,spot:put,reach:this.span(out)});this.grip.round=false;this.better=null;this.glue?.close();}
       const got=this.grip.hold(this.fine||{mat:this.follower.last,x:0,y:0,k:1},out,this.corrected,flow,this.keyed);out.state=got.state;out.grip=got.sure;if(got.sure&&out.by==='room')this.gripped=this.follower.n;if(got.sure&&this.grip.calm&&out.surface.kind==='sheet')this.steadily++;
       // Held where it was tapped while the print runs off: the print is a reflection.
       if(out.by==='print'&&got.sure&&!this.grip.adrift)this.wayward=got.off>.017*Math.max(this.size.width,this.size.height)?this.wayward+1:Math.max(0,this.wayward-1);
@@ -862,7 +925,7 @@
     /** Follow the tapped spot through the pictures that came while its outline was being found. */
     replay(out){
       const film=this.film||[];this.film=null;if(!this.first)return;
-      this.grip=new PhoneGrip.Grip(this.cv,this.size);this.grip.start(this.tapped,{n:this.home,mask:this.mask.mask,wide:this.mask.width,spot:this.spot||this.pin?.at||this.outline.point,reach:this.span(out)});
+      this.grip=new PhoneGrip.Grip(this.cv,this.size);this.grip.start(this.tapped,{n:this.home,mask:this.mask.mask,wide:this.mask.width,spot:this.spot||this.pin?.at||this.outline.point,reach:this.span(out)});this.grip.round=out.surface.kind==='cylinder';
       const flat={kind:'plane',...this.size},still={surface:flat,state:[1,0,0,0,1,0,0,0,1]};let before=this.stage;
       for(const q of film){
         const c=[0,1,2,3].map(i=>{const b=this.outline.box;return this.grip.last?.to(b[i%3?2:0],b[i>1?3:1]);}).filter(Boolean),box=c.length>2&&[Math.min(...c.map(p=>p[0])),Math.min(...c.map(p=>p[1])),Math.max(...c.map(p=>p[0])),Math.max(...c.map(p=>p[1]))];
