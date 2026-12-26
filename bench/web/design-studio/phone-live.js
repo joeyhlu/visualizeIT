@@ -529,7 +529,7 @@
       const was=this.shape?.views>2?this.shape.kind:null,held=was==='round'?outline.round&&round&&round.rough<.03?-.35:-.12:was?.12:0,lead=roundly-flat.score,cup=!!outline.cup&&sure>ROUND,none=!round&&!cup&&(views.length>3&&flat.score>.8||views.length>4&&flat.score>.72),clear=round&&outline.round&&round.rough<.014&&flat.score<.65&&even>=.82&&boxy>.07&&round.turn>.015,plain=clear||round&&(round.rough<.023&&even>=.875&&round.turn>.34||round.rough<.0135&&even>=.86&&round.turn>.28&&round.used>2||outline.round&&round.rough<.0135&&even>=.83&&round.turn>.8&&round.used>4||round.rough<.022&&even>=.82&&round.turn>.6&&round.used>5&&flat.score<.7)&&boxy>.07&&flat.score<=.8,never=round&&!cup&&(roundly<-.3&&even<.885&&views.length>2||flat.score>.9&&roundly<flat.score-.5&&even<.925),soon=round&&round.turn<.1&&flat.score>.8&&lead<-.25,level=round&&round.rough<.023&&even>=.94&&boxy>.085,alike=level&&round.turn>.4,odd=!alike&&(outline.uneven||=!!never),least=clear?-2:!round||never||soon?9:odd?.05:plain||alike?-2:even>.925&&round.rough<(was==='round'?.06:.045)?-.5:even<.8?.05:round.rough<.03&&round.turn>.35?(round.rough>.024&&even<.93?-.25:-.35):outline.round?-.1:.05,pick=round&&seen&&round.turn>(clear?.015:sure>ROUND?.02:.04)&&lead>least+held-(sure>ROUND&&!soon&&!odd?.4+sure:0)?'round':'flat';      // to change its mind it needs a better reason
       const middle=pick==='round'?round.P:v.map((q,i)=>e[i]+q*(plane.d-dot(plane.n,e))/dot(plane.n,v));this.flat=plane;
       // So well explained by its outlines from many sides, what shows through a clear glass says nothing against it.
-      const firm=pick==='round'&&round.rough<.012&&round.turn>.4&&round.used>3&&even>=.9;
+      const firm=pick==='round'&&round.rough<(cup?.03:.012)&&round.turn>.4&&round.used>3&&even>=.9;
       this.shape={firm,edge:pick==='flat'&&edge?.line||null,home:o.n,kind:pick,data:pick==='round'?round:plane,board:plane,alike:!!level,corners:c,axis:outline.axis,camera:c0,middle,sure:!!spotted&&!trust&&flat.score>.6,unlike:!!never||none,rough:!firm&&(!seen||Math.max(roundly,flat.score)<(was&&!this.shape.rough&&this.shape.kind===pick?.28:.4)||pick==='flat'&&sure>ROUND&&!never&&!none&&(views.length<5||flat.score<.75||cup)),views:views.length,
         notes:{known,inside:inside.length,share,seen,turn:look.turn,flat:flat.score,fine:flat.fine,round:round&&[round.rough,round.used,round.turn,round.k,roundly],boxy,even,up:!!up,spotted:trust,isround:!!outline.round,quad:!!outline.quad}};
     }
@@ -599,6 +599,20 @@
     let high=0;if(best){const hull=new cv.Mat(),poly=new cv.Mat();cv.convexHull(best,hull);const size=Math.sqrt(Math.max(1,cv.contourArea(hull)));let low=0;high=.4;for(let i=0;i<12;i++){const e=(low+high)/2;cv.approxPolyDP(hull,poly,e*size,true);if(poly.rows<=6)high=e;else low=e;}for(const q of [hull,poly,best])q.delete();}
     for(const q of [m,list,tree])q.delete();return {boxy:high,even:mirrored(mask,wide)};
   }
+  /** The outline of a mug without its handle, filled in or not, or null when there is none: with a piece cut off at one side
+   *  it is the same left and right and shows a clean rim. `spot` is a place on its body, in pixels of the mask. */
+  function handled(cv,mask,wide,spot){
+    if(!spot)return null;const by=Math.max(1,Math.max(wide,mask.length/wide)/200),w=Math.floor(wide/by),h=Math.floor(mask.length/wide/by),small=new Uint8Array(w*h);let left=w,right=0,top=h,foot=0,all=0;
+    for(let y=0;y<h;y++)for(let x=0;x<w;x++)if(mask[Math.floor((y+.5)*by)*wide+Math.floor((x+.5)*by)]>0){small[y*w+x]=1;all++;left=Math.min(left,x);right=Math.max(right,x);top=Math.min(top,y);foot=Math.max(foot,y);}
+    if(all<300)return null;let best=null;const mid=(top+foot)/2,tall=foot-top;
+    for(const lean of [-.15,0,.15])for(const side of [1,-1])for(let part=.08;part<.42;part+=.04){
+      const off=(x,y)=>side*(x+(y-mid)*lean-(side>0?right-part*(right-left):left+part*(right-left)))>0,cut=small.slice();if(off(spot[0]/by,spot[1]/by))continue;
+      let n=0,a=h,b=0;for(let y=top;y<=foot;y++)for(let x=left;x<=right;x++)if(cut[y*w+x]&&off(x,y)){cut[y*w+x]=0;n++;a=Math.min(a,y);b=Math.max(b,y);}
+      if(n<.03*all||n>.35*all||b-a>.8*tall||a-top<.08*tall)continue;       // a handle is not as tall as the mug
+      const q=roundness(cv,cut,w,w);if(!q?.rim?.sure||q.x[0]<.93)continue;const bad=q.rim.off+.2*(1-q.x[0]);if(!best||bad<best.bad)best={bad,off};
+    }
+    if(!best)return null;const out=mask.slice();for(let i=0;i<out.length;i++)if(out[i]&&best.off(i%wide/by,Math.floor(i/wide)/by))out[i]=0;return out;
+  }
   /** The outline of a bottle without what was taken in beside it, or null when it is no bottle: straight sides, then a neck
    *  over the middle of them. `spot` is a place on its body, in pixels of the mask. */
   function bottled(mask,wide,spot){
@@ -658,7 +672,7 @@
     const y=top+.7*R,to=(a,b)=>[(cx+(a+off)*u[0]+b*v[0]+.5)/k*width/wide,(cy+(a+off)*u[1]+b*v[1]+.5)/k*width/wide];
     // A clean half ellipse at the top is the rim of a cup, whatever a handle does to the rest. No box, shoe or book out of
     // 240 had one. It also shows the lean better than the bottom does.
-    const rim=rimOf(mask,wide,v,width),cup=rim?.sure;
+    const rim=rimOf(mask,wide,v,width),cup=rim?.sure||rim&&sure>=.5&&sure<=ROUND&&rim.off<.018&&rim.deep>.15;     // a fair rim on something that may be round anyway: 13 cups and glasses, one shoe
     // How far the bow of an outline opens says from how high that spot is seen. Lower in the picture everything is seen from
     // higher up, so the place in the picture counts too. The weights were fitted to 49 recorded bottles and cups from many sides.
     const long=Math.max(width,tall*width/wide),aside=([x,y],[a,b])=>Math.atan(((x-width/2)*a+(y-tall*width/wide/2)*b)/(Surface.FOCAL*long)),rad=Math.PI/180;
@@ -738,7 +752,7 @@
     constructor(cv,send){this.cv=cv;this.send=send;this.print=new PhoneTracker.Tracker(cv);this.follower=null;this.corrected=0;this.based=null;this.lastAt=null;this.reset();}
     reset(){this.follower?.close();this.follower=null;this.print.reset();this.map=null;this.clear();this.send({type:'reset'});}
     /** Forget the object, not the room. */
-    clear(){this.glue?.close();this.grip?.close();this.tapped?.mat.delete();for(const q of this.film||[])q.image.mat.delete();Object.assign(this,{grip:null,glue:null,ready:false,waited:0,shown:null,tried:null,outside:0,printed:undefined,lies:false,steadily:0,votesOff:0,tapped:null,film:null,stage:null,point:null,better:null,bends:false,outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,parted:0,wayward:0,apart:0,moved:false,gain:1,lean:[0,0],before:null,fit:null,body:null,drum:null,kept:null,where:null,doubt:0,steps:null,mean:null,left:false,tremble:0,trembles:false});}
+    clear(){this.glue?.close();this.grip?.close();this.tapped?.mat.delete();for(const q of this.film||[])q.image.mat.delete();Object.assign(this,{clearly:false,grip:null,glue:null,ready:false,waited:0,shown:null,tried:null,outside:0,printed:undefined,lies:false,steadily:0,votesOff:0,tapped:null,film:null,stage:null,point:null,better:null,bends:false,outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,parted:0,wayward:0,apart:0,moved:false,gain:1,lean:[0,0],before:null,fit:null,body:null,drum:null,kept:null,where:null,doubt:0,steps:null,mean:null,left:false,tremble:0,trembles:false});}
     close(){this.clear();this.sharper({});this.follower?.close();this.follower=null;this.print.close();}
     /** Drop the object but stay in the room. */
     forget(){if(!this.follower)return this.reset();this.print.reset();this.clear();if(this.map)this.map.shape=null;this.send({type:'forget'});}
@@ -776,6 +790,7 @@
       // With a neck over straight sides it is a bottle, whatever else the outline took in.
       const clean=bottled(data.mask,data.width,data.point?[data.point.x*data.width,data.point.y*data.mask.length/data.width]:null);if(clean)data={...data,mask:clean};
       let round=roundness(this.cv,data.mask,data.width,this.size.width);if(clean&&round&&!round.rim?.sure)round={...round,sure:Math.max(round.sure,.9),neck:true};
+      if(!clean&&round&&!round.rim?.sure){const bare=handled(this.cv,data.mask,data.width,data.point?[data.point.x*data.width,data.point.y*data.mask.length/data.width]:null),cup=bare&&roundness(this.cv,bare,data.width,this.size.width);if(cup?.rim?.sure){data={...data,mask:bare};round=cup;}}
       // Round things have a straight part to put a design on. Without one it is something else, such as a shirt.
       if(round?.sure>ROUND&&!round.rim?.sure&&!Surface.bandOf(Surface.cylinderFrom({...this.size,...round}),data.mask,data.width))round={...round,sure:.5,bowl:true};
       const upright=round?.sure>ROUND?this.straight(round):null,stands=round?.sure>ROUND&&!upright?this.stance(data,round):null;if(upright)round=upright;else if(stands!==null)round={...round,read:round.tilt,tilt:stands,stood:true};const likely=round?.sure>ROUND?round.tilt:null;this.maybe=null;this.votes=0;
@@ -813,6 +828,8 @@
     /** Tell the drawing how the object itself moved since the picture before. */
     glued(out,flow){
       if(!this.grip)return;this.glue||=new PhoneGrip.Glue(this.grip);if(!out.valid||!out.surface)return this.glue.close();
+      // The print seen through a glass goes another way than the glass: only the measured place counts.
+      if(this.clearly){this.glue.close();out.glue='through';out.held=false;return;}
       out.flow=this.glue.step(this.fine||{mat:this.follower.last,x:0,y:0,k:1},out,flow||this.passed(out));out.glue=this.glue.info.by;out.held=!!out.grip&&this.grip.info?.n>=10;
     }
     /** A place that is not held by the look of the object can hop from one picture to the next, against all that moved
@@ -920,6 +937,8 @@
         if(s.kind==='flat'&&got.aside>(g.blind?.55:.65)){g.blind=true;g.adrift=false;}}
       // A few marks seen through a clear glass must not tilt it.
       const few=s.kind==='flat'&&this.outline.round&&got?.n<40;
+      // Marks on something round that fit it badly and only when it is bent far: they are on what lies behind the glass.
+      this.clearly=s.kind==='round'&&!!got&&!sound&&got.n<60&&(got.share<.7||got.share<.85&&got.far>2);if(this.clearly){g.blind=true;g.adrift=false;}
       const made=got&&!g.blind&&!g.adrift&&!few&&got.share>=.5?make(got.t):s;g.calm=!!got&&!g.adrift&&got.off<1.5&&got.pairs>1&&got.n>=40;this.better={from:s,map:this.map,count:g.count,made,got};g.settle(n=>seen(made,n));return made;
     }
     /** Whether the print, taken over some frames, has the tapped spot somewhere else than `other`. Trembling print is
@@ -952,8 +971,10 @@
       if(map.shape?.edge)this.cut(map.shape.edge);if(map.shape?.unlike&&this.body){this.body=this.maybe=this.rim=null;this.drum=null;}if(map.ask&&this.waiting.length<4)this.waiting.push(map.ask);this.settleLean();}
     /** The object has an edge, and only the tapped side of it carries the design. */
     cut(line){
-      this.grip?.beside(line);if(!this.mask)return;const {mask,width}=this.mask,k=width/this.size.width,[a,b,c]=line,side=mask.slice();
-      for(let i=0;i<side.length;i++)if(side[i]&&a*(i%width)/k+b*Math.floor(i/width)/k+c<0)side[i]=0;this.mask.side=side;this.mask.cut=true;this.outline={...this.outline,quad:null};
+      this.grip?.beside(line);if(!this.mask)return;const {mask,width}=this.mask,k=width/this.size.width,[a,b,c]=line,side=mask.slice();let all=0,off=0;
+      for(let i=0;i<side.length;i++)if(side[i]){all++;if(a*(i%width)/k+b*Math.floor(i/width)/k+c<0){side[i]=0;off++;}}
+      // Only a strip along the border, or four corners that were measured to be square: they are those of the tapped side.
+      if(this.outline.quad&&(off<.15*all||this.fit?.extra?.ratio&&off<.4*all))return;this.mask.side=side;this.mask.cut=true;this.outline={...this.outline,quad:null};
     }
     /** Whether a shape would put the design somewhere else altogether than where the object's own marks have it now. */
     denies(map){
@@ -1066,7 +1087,9 @@
       this.watchHand(r,room);this.trace(r);if(this.moved)return r?.valid?{...r,by:'print'}:this.answer(null,'searching');
       // The print leads from the first moment, when the lean was only a guess. With a better one its surface is wrong.
       const bent=this.body?.stood&&r?.valid&&r.surface.kind==='cylinder'&&Math.abs(Math.asin(Math.max(-1,Math.min(1,r.surface.start[7])))-this.body.tilt)>.1;
-      if(this.wayward>3)this.traced=[];if(this.grip?.blind&&room?.state||this.wayward>3&&(this.map?this.follower.camera:this.carry()))r=null;
+      if(this.wayward>3)this.traced=[];if(this.grip?.blind&&(room?.state||this.clearly&&this.map&&this.follower.camera&&this.guess()?.state)||this.wayward>3&&(this.map?this.follower.camera:this.carry()))r=null;
+      // The print follows the shape guessed at the tap. Once the marks have measured a better one, it does not lead again.
+      if(r&&this.gauged()){const other=room?.state&&!room.rough?room:this.map&&this.follower.camera?this.guess():null;if(other?.state)r=null;}
       if(this.shaky(r)||bent){const other=room?.state&&!room.rough?room:this.map&&this.follower.camera?this.guess():null;if(other?.state&&!this.apartFrom(r,other))r=null;}
       if(room&&!room.rough&&r?.valid&&this.agreed<AGREED&&this.map.shape.views<5&&!this.map.shape.sure){
         // The print is right while it lasts. The room takes over once both say the same,
@@ -1102,6 +1125,7 @@
       return this.answer(null,'searching');
     }
     /** Whether the marks on the object have agreed from many sides on the shape it is drawn on. */
+    gauged(){const g=this.grip,got=this.better?.got;return !!g?.calm&&!g.blind&&!g.adrift&&got?.n>=40&&got.share>.9&&got.now<1.2*got.n&&this.follower.agree>.5;}
     known(){const g=this.grip,got=this.better?.got;return !!g?.calm&&!g.blind&&!g.adrift&&got?.pairs>4&&got.n>=60&&got.share>.9&&this.follower.agree>.6;}
     /** The tapped spot has to lie within every newer outline of the object. A place that does not is wrong, whatever it
      *  rests on, and until it does again the design goes by the newest outline itself. */
@@ -1421,5 +1445,5 @@
     let c=0,s=0,n=0;pairs.forEach((q,i)=>{const x=q.a[0]-ax,y=q.a[1]-ay,u=q.b[0]-bx,v=q.b[1]-by;c+=w[i]*(x*u+y*v);s+=w[i]*(x*v-y*u);n+=w[i]*(x*x+y*y);});if(!(n>1e-6))return null;c/=n;s/=n;
     return [c,-s,bx-c*ax+s*ay,s,c,by-s*ax-c*ay];
   }
-  return {Follower,Mapper,Live,Look,place,roundness,rimOf,bottled,turnedLike};
+  return {Follower,Mapper,Live,Look,place,roundness,rimOf,bottled,handled,turnedLike};
 });

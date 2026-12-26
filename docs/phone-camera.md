@@ -426,6 +426,48 @@ Still wrong: clear glasses are 50 to 150 pixels off, one shiny wine bottle slide
 second in some runs, and a black mug slips about 20 pixels just after placing. The last change,
 for flat things on a stand, was made after the 19 clips and checked on eight others and the video.
 
+### Many more clips, 26 December 2026
+
+170 iPhone clips with a recorded true position that had not been used for the repair above (books,
+bottles, cameras, cereal boxes, chairs, cups, laptops, shoes) were run, and 34 clips from other
+people's phones without one (caps, beanies, jackets, shirts, thermos and water bottles, a toolbox
+and more). Good means within 15 pixels nine tenths of the time, bad means more than 40 pixels off
+in the worst tenth, in a picture 1080 wide.
+
+| | version of 25 December | now |
+| --- | --- | --- |
+| All 153 clips scored in every run | 52% good, 24% bad | 50% good, 24% bad |
+| 14 bottles | 35% bad | 14% bad |
+| 15 cups | 46% bad | 33% bad |
+| 34 clips from other phones, by eye | not run | 30 hold |
+
+The first row was measured before the last two repairs (measured corners of a book, and the
+rim rule that also caught bottles). Bottles and cups were run again with them, the other kinds were
+not. The clips have been used for repairs since, so they are no longer unseen. Runs differ: a clip
+can hold in one run and slide in the next.
+
+The recorded position is wrong in many of the bad clips. Of the 42 worst that were looked at, the
+label sits still on the object in about half. By eye about 20 of 158 clips really fail. Of the 15
+cups the label holds on 13.
+
+What was wrong, and what is done now:
+
+- An object with much print was found again, but few marks agreed because its shape was wrong, so
+  the shape was never corrected. Most of the marks now decide, each with a pixel of slack
+  (`majority`).
+- The width of a cup is taken at the height of the tap. Over its whole height it came out wrong for
+  anything that widens, and glasses were taken for flat.
+- Marks on a clear glass are often on the table behind it. When few marks fit the round shape
+  badly, the outlines and the room lead instead (`clearly`).
+- A handle that is filled in hides that a mug is round. A piece is cut off one side, and when a
+  clean rim shows then, the outline without it is used (`handled`). Of 838 outlines it changed only
+  cups and a beanie.
+- When a second side of a box or book was found, the label was laid out anew and jumped. Four
+  corners that belong to the tapped side now stay (`cut`).
+
+Still failing: dark or shiny laptop screens, seats of chairs, shoes seen from above, some cameras, a
+mug of dark glass, clear square bottles, and an empty clear bottle on a plain floor.
+
 ## Verification
 
 Focused commands:

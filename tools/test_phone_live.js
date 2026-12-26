@@ -68,7 +68,7 @@ function cup({rx=60,ry=24,base=48,tall=120,handle=true}={}){
   }
   return m;
 }
-function shapes({rimOf,bottled,turnedLike,Live,Look}){
+function shapes({rimOf,bottled,handled,roundness,turnedLike,Live,Look},cv){
   for(const handle of [false,true]){
     const rim=rimOf(cup({handle}),W,[0,1],W);assert(rim?.sure,'a cup is known by its rim, with a handle and without');
     assert(Math.abs(rim.axis[0])<.06,'the handle does not tip the cup');assert(Math.abs(rim.at[1]-184)<10&&Math.abs(rim.at[0]-180)<8,'the near side of the rim is found');
@@ -82,6 +82,13 @@ function shapes({rimOf,bottled,turnedLike,Live,Look}){
   const glass=(bag=false,neck=22)=>{const m=new Uint8Array(W*H);for(let y=90;y<380;y++){const r=y<190?neck:y<220?neck+(60-neck)*(y-190)/30:60;m.fill(1,y*W+180-Math.round(r),y*W+180+Math.round(r));}if(bag)for(let y=280;y<340;y++)m.fill(1,y*W+240,y*W+320);return m;};
   assert(bottled(glass(),W,[180,300]),'a bottle is known by its neck');const clean=bottled(glass(true),W,[180,300]);assert(clean&&clean[310*W+180]&&!clean[310*W+300],'and what is behind it is left out');
   assert(!bottled(box,W,[180,220]),'a box is no bottle');assert(!bottled(cup({handle:true}),W,[180,240]),'nor is a mug');
+  // A handle that is filled in, as many outlines have it, hides that a mug is round. It is left out, and nothing is cut off a box.
+  const mug=cup({handle:false});for(let y=195;y<255;y++)mug.fill(1,y*W+180,y*W+276);const bare=handled(cv,mug,W,[180,240]);
+  assert(bare&&bare[240*W+180]&&!bare[225*W+272],'a filled handle is left out');assert(roundness(cv,bare,W,W).rim?.sure,'and the rim shows');
+  assert(!handled(cv,box,W,[180,220]),'a box keeps its outline');
+  // Two sides in one outline: the four corners stay those of the front unless a real part of it lies past the edge.
+  const cuts=line=>{const t=Object.create(Live.prototype);Object.assign(t,{size:{width:W,height:H},mask:{mask:box,width:W},outline:{quad:[[120,140],[240,140],[240,300],[120,300]]}});t.cut(line);return !t.outline.quad;};
+  assert(!cuts([1,0,-128]),'a strip along the border changes nothing');assert(cuts([1,0,-160]),'a second side does');
   const spin=a=>[Math.cos(a),0,Math.sin(a),0,1,0,-Math.sin(a),0,Math.cos(a),0,0,5],seen=turnedLike(spin(0),spin(.7));seen.forEach((v,i)=>assert(Math.abs(v-spin(.7)[i])<1e-9));
 
   // A chair: its whole outline is nearly a rectangle, but the design was put near the top and stays there.
@@ -150,7 +157,7 @@ async function main(){
   const L=require(path.join(web,'phone-live.js')),walk=(i,f)=>[-.45+.0085*i,f];
   const say=(name,e)=>console.log(name,`within 12 px ${(100*share(e,12)).toFixed(0)}%, hidden ${e.filter(v=>v===null).length} of ${e.length}, at the end ${e.at(-1)?.toFixed(1)} px`);
 
-  shapes(L);
+  shapes(L,cv);
 
   const usual=play(cv,L,{f:.8*H,frames:110,at:walk});say('A usual lens:',usual);
   assert(share(usual,12)>.85,'a plain board keeps its design while the camera walks round it');assert(usual.at(-1)<8);

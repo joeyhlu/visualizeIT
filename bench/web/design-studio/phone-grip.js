@@ -13,6 +13,8 @@
   const LOOKS=14;                  // pictures of the spot that are kept, from different sides
   const OTHER=.13;                 // how differently the spot must be seen before it is worth another picture
   const SPOTS=50;                  // marks compared in each
+  const SOFT=1;                    // how far marks may be off a plain stretch while the shape is not known, in pixels
+  const MANY=18;                   // marks from which on the most of them are asked when they do not agree
   const LEAST=6;                   // marks that must agree
   const ENOUGH=20;                 // marks wanted before the surroundings are left out
   const PAIRS=60,MOST=18;          // pairs of pictures whose marks are remembered, and those used to measure the shape
@@ -119,12 +121,30 @@
     /** The turn, stretch and shift that the marks agree on, on top of `fix`, or null. A large correction has to be borne
      *  out by the marks, more so once the shape is measured (`calm`). */
     agree(rows,centre,fix,calm=this.calm){
+      const got=this.settled(rows,centre,fix,calm);if(rows.length<MANY||got&&got.n>=.7*rows.length)return got;
+      // Many marks were found and yet few agree: then the shape is well out, and the marks say by how much.
+      // On a cup that widens they do not move by one even stretch either, so each may be off by a pixel.
+      const soft=rows.map(q=>({...q,g:hold(q.g,SOFT)})),start=this.majority(soft,centre),more=start&&start.n>=(calm?.65:.5)*rows.length&&start.n>1.3*(got?.n||0)?this.settled(soft,centre,fix,calm,start.a):null;
+      return more&&more.n>1.3*(got?.n||0)?{...more,soft:true}:got;
+    }
+    /** The turn, stretch and shift that most of the marks share, tried with three of them at a time, or null. */
+    majority(rows,[X,Y]){
+      const r=this.reach,N=rows.length,T=rows.map(q=>[(q.x-X)/r,(q.y-Y)/r]);let best=null,seed=7;const pick=()=>(seed=seed*16807%2147483647)%N;
+      for(let k=0;k<120;k++){
+        const [i,j,l]=[pick(),pick(),pick()],[p,q,t]=[T[i],T[j],T[l]],u=q[0]-p[0],v=q[1]-p[1],w=t[0]-p[0],z=t[1]-p[1],D=u*z-v*w;if(Math.abs(D)<.12)continue;
+        const plane=f=>{const a=rows[i][f],b=rows[j][f]-a,c=rows[l][f]-a,g=(b*z-c*v)/D,h=(c*u-b*w)/D;return [a-g*p[0]-h*p[1],g,h];},A=plane('dx'),B=plane('dy');if(Math.max(...[A[1],A[2],B[1],B[2]].map(Math.abs))>.4*r)continue;
+        let n=0;for(let m=0;m<N;m++){const [x,y]=T[m],ex=rows[m].dx-A[0]-A[1]*x-A[2]*y,ey=rows[m].dy-B[0]-B[1]*x-B[2]*y;if(ex*ex+ey*ey<4)n++;}
+        if(!best||n>best.n)best={n,a:[A[0],B[0],A[1],A[2],B[1],B[2]]};
+      }
+      return best;
+    }
+    settled(rows,centre,fix,calm,start=null){
       if(rows.length<LEAST)return null;const r=this.reach,[X,Y]=centre,back=undo(fix),from=at(back,X,Y),had=this.adrift?[0,0,0,0,0,0]:[X-from[0],Y-from[1],(fix[0]-1)*r,fix[1]*r,fix[3]*r,(fix[4]-1)*r];
-      const give=(calm?.05:rows.length<25?.04:.12)*r,far=calm?5:60,loose=[far,far,give,give,give,give];       // a few marks say where it is, not how it is bent
+      const give=start?.4*r:(calm?.05:rows.length<25?.04:.12)*r,far=start?60:calm?5:60,loose=[far,far,give,give,give,give];       // a few marks say where it is, not how it is bent
       let a=[0,0,0,0,0,0],n=0,off=0,M=null;
-      const mid=k=>{const s=rows.map(q=>q[k]).sort((a,b)=>a-b);return s[s.length>>1];};a[0]=mid('dx');a[1]=mid('dy');
+      const mid=k=>{const s=rows.map(q=>q[k]).sort((a,b)=>a-b);return s[s.length>>1];};if(start)a=start;else{a[0]=mid('dx');a[1]=mid('dy');}
       const T=rows.map(q=>[(q.x-X)/r,(q.y-Y)/r]);
-      for(const limit of [9,6,4,3,3,3]){
+      for(const limit of start?[4,3,3]:[9,6,4,3,3,3]){
         M=Array.from({length:6},()=>new Array(7).fill(0));n=0;off=0;
         rows.forEach((q,i)=>{
           const [u,v]=T[i],ex=q.dx-(a[0]+a[2]*u+a[3]*v),ey=q.dy-(a[1]+a[4]*u+a[5]*v),[A,B,C]=q.g,e=(A*ex*ex+2*B*ex*ey+C*ey*ey)/(limit*limit);if(e>=1||ex*ex+ey*ey>limit*limit)return;n++;off+=ex*ex+ey*ey;const w=(1-e)**2/(1+(2*(u*u+v*v))**2);
@@ -208,9 +228,9 @@
     /** How far the correction moves the spot. */
     shift(){const b=this.last&&undo(this.fix),p=b&&this.last.to(...this.spot),q=p&&at(b,...p);return q?Math.hypot(p[0]-q[0],p[1]-q[1]):0;}
     /** Remember which marks of earlier pictures are where in key frame n. */
-    note(rows,{a},[X,Y],n){
+    note(rows,{a,soft},[X,Y],n){
       const r=this.reach,by=new Map();
-      for(const q of rows){const u=(q.x-X)/r,v=(q.y-Y)/r,ex=q.dx-(a[0]+a[2]*u+a[3]*v),ey=q.dy-(a[1]+a[4]*u+a[5]*v),[A,B,C]=q.g;if(A*ex*ex+2*B*ex*ey+C*ey*ey>9||ex*ex+ey*ey>9||q.look.n===n)continue;const from=q.look.v.to(...q.s);if(from)(by.get(q.look.n)||by.set(q.look.n,[]).get(q.look.n)).push({from,to:[q.x+q.dx,q.y+q.dy],g:q.g});}
+      for(const q of rows){const u=(q.x-X)/r,v=(q.y-Y)/r,ex=q.dx-(a[0]+a[2]*u+a[3]*v),ey=q.dy-(a[1]+a[4]*u+a[5]*v),[A,B,C]=soft?hold(q.g,SOFT):q.g;if(A*ex*ex+2*B*ex*ey+C*ey*ey>9||ex*ex+ey*ey>9||q.look.n===n)continue;const from=q.look.v.to(...q.s);if(from)(by.get(q.look.n)||by.set(q.look.n,[]).get(q.look.n)).push({from,to:[q.x+q.dx,q.y+q.dy],g:q.g});}
       for(const [k,marks] of by)if(marks.length>=4){marks.sort((x,y)=>y.g[0]+y.g[2]-x.g[0]-x.g[2]);this.matches.push({a:k,b:n,marks:marks.slice(0,30)});}
       if(this.matches.length>PAIRS)this.matches.splice(1,this.matches.length-PAIRS);this.count=(this.count||0)+1;
     }

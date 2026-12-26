@@ -56,7 +56,9 @@
       if(!outline){inner.delete();return this.fail('empty-mask');}
       // The long direction of a mug runs aslant through its handle. `body` has the sides without it, and its true axis.
       if(body&&!outline.quad){
-        const [a,b]=outline.axis=body.axis,m=[0,1].map(i=>(body.left[i]+body.right[i])/2),half=Math.hypot(body.right[0]-body.left[0],body.right[1]-body.left[1])/2,k=(outline.point[0]-m[0])*a+(outline.point[1]-m[1])*b,q=[m[0]+k*a,m[1]+k*b];
+        const [a,b]=outline.axis=body.axis,m=[0,1].map(i=>(body.left[i]+body.right[i])/2),wide=Math.hypot(body.right[0]-body.left[0],body.right[1]-body.left[1])/2,k=(outline.point[0]-m[0])*a+(outline.point[1]-m[1])*b,q=[m[0]+k*a,m[1]+k*b];
+        // Most cups widen towards the top, so the width is taken where it was tapped, on the side without a handle.
+        const run=way=>{let n=0;for(;n<2*wide;n++){const x=Math.round(q[0]-way*n*b),y=Math.round(q[1]+way*n*a);if(x<0||y<0||x>=this.width||y>=this.height)return Infinity;if(!this.region[y*this.width+x])break;}return n-.5;},here=Math.min(run(-1),run(1)),half=body.rim&&here>.6*wide&&here<1.6*wide?here:wide;
         outline.left=[q[0]-half*b,q[1]+half*a];outline.right=[q[0]+half*b,q[1]-half*a];outline.open=true;
       }
       if(!outline.quad)outline.across=squareTo(cv,this.first,outline,this.region);
