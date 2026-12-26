@@ -4,7 +4,7 @@
 'use strict';
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const web=path.join(__dirname,'..','bench','web','design-studio'),S=require(path.join(web,'phone-surface.js')),Light=require(path.join(web,'phone-light.js'));
-const file=path.join(__dirname,'..','.cache','phone-camera-runtime','v2','opencv.js'),W=360,H=480;
+const file=process.env.PHONE_OPENCV||path.join(__dirname,'..','.cache','phone-camera-runtime','v2','opencv.js'),W=360,H=480;
 const blank=()=>new Uint8Array(W*H),fill=inside=>{const m=blank();for(let y=0;y<H;y++)for(let x=0;x<W;x++)if(inside(x,y))m[y*W+x]=255;return m;};
 /** A bottle seen from a little above: a neck, shoulders, and a body on a curved foot. */
 const bottle=fill((x,y)=>{const a=Math.abs(x-180);if(y<90||y>400)return false;if(y<170)return a<18;if(y<210)return a<18+42*(y-170)/40;return a<60&&y<370+28*Math.sqrt(Math.max(0,1-(a/60)**2));});
@@ -99,6 +99,8 @@ function glued(){
   // The print is always read a little short, as on a shiny side. The look of the object still holds the design in place.
   const settle=new Settle();let x=0;for(let i=0;i<150;i++)x=settle.ease(drawn(.01*i),'a',null,[1,0,.0085,0,1,0],[2,2],true)[0]-.01*i;assert(Math.abs(x)<.004,`no lag builds up: ${x.toFixed(4)}`);
   // Far off for a second, then right again: the drawing hardly follows.
+  // A jerk: for one picture only the surroundings say how things moved, and wrongly, while the object's own look has found its place.
+  const jerk=new Settle();let left=0;for(let i=0;i<40;i++){const x=jerk.ease(drawn(.01*i),i<20?'a':'b',null,i===20?[1,0,.3,0,1,0]:RIDE,[2,2],true,i===20)[0]-.01*i;if(i>=20)left=Math.max(left,Math.abs(x));}assert(left<.09,`a jerk does not throw it off: ${left.toFixed(3)}`);
   const calm=new Settle(),far=[];for(let i=0;i<100;i++)far.push(calm.ease(drawn(.01*i+(i>20&&i<50?.4:0)),'a',null,RIDE,[2,2])[0]-.01*i);assert(largest(far)<.09,`a place that is wrong for a second does not take the design along: ${largest(far).toFixed(3)}`);
 }
 

@@ -24,6 +24,8 @@ function work(){
 function later(){if(!due&&waiting.length){due=true;setTimeout(work);}}
 let ready=false;
 self.onmessage=({data})=>{port=data.port;port.onmessage=e=>{waiting.push(e.data);if(ready)later();};};
-importScripts('phone-runtime/opencv.js','phone-surface.js','phone-tracker.js','phone-scene.js','phone-grip.js','phone-panel.js','phone-live.js');
+// Browsers that work on several numbers at once get the OpenCV built for that, see tools/phone_opencv.
+const OPENCV=WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,10,10,1,8,0,65,0,253,15,253,98,11]))?'phone-runtime/opencv-simd.js':'phone-runtime/opencv.js';
+importScripts(OPENCV,'phone-surface.js','phone-tracker.js','phone-scene.js','phone-grip.js','phone-panel.js','phone-live.js');
 const go=()=>{ready=true;later();};
 if(self.cv.Mat)go();else self.cv.onRuntimeInitialized=go;

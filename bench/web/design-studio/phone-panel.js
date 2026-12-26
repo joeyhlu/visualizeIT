@@ -25,7 +25,7 @@
      *  `gray` is the tapped picture as a matrix, `mask` the outline of the object, `wide` across. */
   function find(cv,gray,mask,wide,tap,most=1){
     const W=gray.cols,H=gray.rows,k=wide/W,tall=mask.length/wide,soft=new cv.Mat(),gx=new cv.Mat(),gy=new cv.Mat(),edge=new cv.Mat(),found=new cv.Mat();
-    const inside=(x,y,r=0)=>{for(const [a,b] of r?[[0,0],[r,0],[-r,0],[0,r],[0,-r]]:[[0,0]]){const i=Math.round((y+b)*k),j=Math.round((x+a)*k);if(i>=0&&j>=0&&i<tall&&j<wide&&mask[i*wide+j]>0)return true;}return false;};
+    const at=(x,y)=>{const i=Math.round(y*k),j=Math.round(x*k);return i>=0&&j>=0&&i<tall&&j<wide&&mask[i*wide+j]>0;},inside=(x,y,r=0)=>at(x,y)||r>0&&(at(x+r,y)||at(x-r,y)||at(x,y+r)||at(x,y-r));
     let area=0;for(let i=0;i<mask.length;i+=4)if(mask[i])area++;area*=4/k/k;const size=Math.sqrt(area);
     cv.GaussianBlur(gray,soft,new cv.Size(3,3),0);cv.Sobel(soft,gx,cv.CV_16S,1,0);cv.Sobel(soft,gy,cv.CV_16S,0,1);cv.Canny1(gx,gy,edge,8,26,true);
     const E=edge.data;for(let y=0;y<H;y++)for(let x=0;x<W;x++)if(E[y*W+x]&&!inside(x,y,5))E[y*W+x]=0;
@@ -38,7 +38,7 @@
     const borne=(a,b)=>{
       const l=gap(a,b),m=Math.max(8,Math.min(60,Math.round(l/3))),n=[-(b[1]-a[1])/l,(b[0]-a[0])/l];let on=0,seen=0;
       for(let i=0;i<m;i++){const t=(i+.5)/m,x=a[0]+t*(b[0]-a[0]),y=a[1]+t*(b[1]-a[1]);if(x<2||y<2||x>W-3||y>H-3)continue;seen++;let best=0;
-        for(let q=-1;q<=1;q++){const j=Math.round(y+q*n[1])*W+Math.round(x+q*n[0]),g=GX[j]*n[0]+GY[j]*n[1],s=Math.hypot(GX[j],GY[j]);if(Math.abs(g)>.85*s)best=Math.max(best,Math.abs(g));}
+        for(let q=-1;q<=1;q++){const j=Math.round(y+q*n[1])*W+Math.round(x+q*n[0]),u=GX[j],v=GY[j],g=Math.abs(u*n[0]+v*n[1]);if(g>best&&g*g>.7225*(u*u+v*v))best=g;}
         if(best>FAINT)on+=Math.min(1,best/(2*FAINT));}
       return seen>.5*m?on/seen:0;
     };
@@ -49,14 +49,14 @@
     const cross=(a,b)=>{const D=a.n[0]*b.n[1]-a.n[1]*b.n[0];return Math.abs(D)<.35?null:[(a.c*b.n[1]-b.c*a.n[1])/D,(a.n[0]*b.c-b.n[0]*a.c)/D];};
     // Two sides that face each other have the tap between them.
     const pairs=[];for(let i=0;i<lines.length;i++)for(let j=i+1;j<lines.length;j++){const c=dot(lines[i].n,lines[j].n);if(c<-.8)pairs.push([lines[i],lines[j]]);}
-    const good=[],seen=new Map(),side=(a,b)=>{const key=[...a,...b].map(v=>Math.round(v)).join();if(!seen.has(key))seen.set(key,borne(a,b));return seen.get(key);};
+    const good=[],seen=new Map(),side=(a,b)=>{const key=((Math.round(a[0])+1e3)*4e3+Math.round(a[1])+1e3)*16e6+(Math.round(b[0])+1e3)*4e3+Math.round(b[1])+1e3;if(!seen.has(key))seen.set(key,borne(a,b));return seen.get(key);};
     for(let i=0;i<pairs.length;i++)for(let j=i+1;j<pairs.length;j++){
       const [a,c]=pairs[i],[b,d]=pairs[j];if(Math.abs(dot(a.n,b.n))>.8)continue;const q=[cross(a,b),cross(b,c),cross(c,d),cross(d,a)];if(!q.every(Boolean))continue;
       if(!q.every(([x,y])=>x>-.1*W&&y>-.1*H&&x<1.1*W&&y<1.1*H))continue;
       const A=Math.abs((q[2][0]-q[0][0])*(q[3][1]-q[1][1])-(q[2][1]-q[0][1])*(q[3][0]-q[1][0]))/2;if(A<.12*area||A>1.1*area)continue;
       // The corners of a lid are rounded, and those of its outline all the more.
       const mid=[0,1].map(i=>(q[0][i]+q[1][i]+q[2][i]+q[3][i])/4);if(!q.every(([x,y])=>{const l=gap([x,y],mid),r=Math.min(1,ROUND*size/l);return x<0||y<0||x>=W||y>=H||inside(x+r*(mid[0]-x),y+r*(mid[1]-y),5);}))continue;
-      const s=q.map((p,i)=>side(p,q[(i+1)%4])),least=Math.min(...s),mean=(s[0]+s[1]+s[2]+s[3])/4;if(least<.5||mean<.72)continue;
+      const s=[];for(let i=0;i<4&&!(s[i-1]<.5);i++)s.push(side(q[i],q[(i+1)%4]));if(s.length<4)continue;const least=Math.min(...s),mean=(s[0]+s[1]+s[2]+s[3])/4;if(least<.5||mean<.72)continue;
       if(A<THIN*Math.max(...q.map((p,i)=>gap(p,q[(i+1)%4])))**2)continue;let on=0,of=0;
       // The object reaches up to its own edges. Up to a line on the table behind it, it does not.
       q.forEach((p,i)=>{const e=q[(i+1)%4];for(let t=.1;t<.95;t+=.1){const x=p[0]+t*(e[0]-p[0]),y=p[1]+t*(e[1]-p[1]),l=gap([x,y],mid),u=x+4*(mid[0]-x)/l,v=y+4*(mid[1]-y)/l;if(u<0||v<0||u>=W||v>=H)continue;of++;if(inside(u,v))on++;}});

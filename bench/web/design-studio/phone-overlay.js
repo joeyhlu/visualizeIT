@@ -180,7 +180,8 @@ void main(){
         // it, but shows when the measured place hops.
         const few=frames>1.6;let far=0,most=0;for(let i=0;i<n;i++)far=Math.max(far,Math.hypot(this.off[2*i]-was[2*i],this.off[2*i+1]-was[2*i+1]));
         if(this.key===key&&(few?around||held&&far>MISREAD:around&&far<MISREAD))this.off.set(was);
-        if(few){for(let i=0;i<n;i++)most=Math.max(most,Math.hypot(this.off[2*i],this.off[2*i+1]));if(most>ASTRAY)for(let i=0;i<2*n;i++)this.off[i]*=ASTRAY/most;}
+        // So is it where a jerk leaves only the surroundings to go by, and the object's own look has already found its place.
+        if(few||held&&around){for(let i=0;i<n;i++)most=Math.max(most,Math.hypot(this.off[2*i],this.off[2*i+1]));if(most>ASTRAY)for(let i=0;i<2*n;i++)this.off[i]*=ASTRAY/most;}
       }
       this.key=key;this.raw=mesh.slice();
       if(this.off){
@@ -188,7 +189,7 @@ void main(){
         if(flow){
           // What `flow` and the measured place say about the same movement differs. Where it does so to the same side picture
           // after picture, `flow` follows something else, such as a reflection. One big step is a measurement that went wrong.
-          const g=held?HELD:GLIDE,step=held?STEP:SURE,soft=1-Math.exp(-SOFT*frames),late=was&&fits&&this.steady(mesh,was,frames);
+          const g=held?HELD:GLIDE,step=(held?STEP:SURE),soft=1-Math.exp(-SOFT*frames),late=was&&fits&&this.steady(mesh,was,frames);
           for(let i=0;i<n;i++){
             const x=this.off[2*i],y=this.off[2*i+1],l=Math.hypot(x,y),k=Math.min(2*g,step/(l||1)),a=mesh[7*i+2]-.5,b=mesh[7*i+3]-.5;
             for(const [j,o,e] of [[2*i,x,0],[2*i+1,y,3]]){this.speed[j]+=soft*(-k*o-this.speed[j]);this.off[j]=o+(this.speed[j]-(late?late[e]+late[e+1]*a+late[e+2]*b:0))*frames;}most=Math.max(most,l);

@@ -119,7 +119,7 @@
         }
       }
       previous.delete();
-      if(this.lost)this.find();
+      if(this.lost&&!this.patient)this.find();       // `patient`: there is no time for a long search now
       return this.result();
     }
 
@@ -156,7 +156,7 @@
       const {fit,view}=best;
       this.state=fit.state;this.matches=fit.count;this.share=best.share;this.held=0;this.lost=false;this.search=0;this.reason='tracking';
       this.gain+=(Math.min(1.6,Math.max(.4,best.light))-this.gain)*.3;
-      if(this.chain)this.learnShape(best.share);
+      if(this.chain&&!this.patient)this.learnShape(best.share);
       this.learnView(best);
       return true;
     }

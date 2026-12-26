@@ -5,7 +5,7 @@
 'use strict';
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const web=path.join(__dirname,'..','bench','web','design-studio'),S=require(path.join(web,'phone-surface.js'));
-const file=path.join(__dirname,'..','.cache','phone-camera-runtime','v2','opencv.js'),W=360,H=480,F=384;
+const file=process.env.PHONE_OPENCV||path.join(__dirname,'..','.cache','phone-camera-runtime','v2','opencv.js'),W=360,H=480,F=384;
 const LID=[60,130,300,300],SCREEN=[[72,142],[288,142],[288,288],[72,288]],TAP=[180,215];
 const gap=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1]);
 

@@ -222,7 +222,10 @@
      *  where the picture around it went, or none. In a quick turn few things around are followed, and `stay` can be far out. */
     nearer(image,out,stay){
       const found=fix=>{const v=view(out.surface,out.state,fix),bend=v&&this.bend(v);if(!bend||!this.looks.length)return {n:0,p:null};const look=this.looks.map(l=>({l,d:this.unlike(l.bend,bend)})).sort((a,b)=>a.d-b.d)[0].l;return {n:this.compare(look,image,v,false).length,p:v.to(...this.spot)};};
-      const a=found(stay),b=found(SAME);if(!b.p||!a.p||Math.hypot(a.p[0]-b.p[0],a.p[1]-b.p[1])<.04*this.reach)return stay;
+      const a=found(stay),b=found(SAME);
+      // Without a mark to bear it out, a place that is turned or stretched much against the measured shape is no place to stay.
+      if(a.n<LEAST&&a.p&&b.p&&(Math.hypot(stay[0]-1,stay[1],stay[3],stay[4]-1)>.35||Math.hypot(a.p[0]-b.p[0],a.p[1]-b.p[1])>.6*this.reach))return SAME;
+      if(!b.p||!a.p||Math.hypot(a.p[0]-b.p[0],a.p[1]-b.p[1])<.04*this.reach)return stay;
       return a.n>=Math.max(1,b.n)||!b.n?stay:SAME;
     }
     /** How far the correction moves the spot. */

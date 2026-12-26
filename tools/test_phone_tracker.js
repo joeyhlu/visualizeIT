@@ -3,7 +3,7 @@
 'use strict';
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const web=path.join(__dirname,'..','bench','web','design-studio'),S=require(path.join(web,'phone-surface.js'));
-const file=path.join(__dirname,'..','.cache','phone-camera-runtime','v2','opencv.js');
+const file=process.env.PHONE_OPENCV||path.join(__dirname,'..','.cache','phone-camera-runtime','v2','opencv.js');
 const W=360,H=480;
 
 function geometry(){

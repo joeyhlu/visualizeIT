@@ -56,13 +56,13 @@
       return n;
     }
     key(n,image){
-      const cv=this.cv,mask=new cv.Mat(this.height,this.width,cv.CV_8UC1,new cv.Scalar(255)),out=new cv.Mat();
+      const cv=this.cv,most=this.most||CORNERS,mask=new cv.Mat(this.height,this.width,cv.CV_8UC1,new cv.Scalar(255)),out=new cv.Mat();
       for(const l of this.live){const [x,y]=l.at.map(Math.round);for(let j=Math.max(0,y-GAP);j<=Math.min(this.height-1,y+GAP);j++)mask.data.fill(0,j*this.width+Math.max(0,x-GAP),j*this.width+Math.min(this.width,x+GAP+1));}
       cv.goodFeaturesToTrack(image,out,CORNERS*3,.002,GAP,mask,5,false,.04);
       // Take turns between parts of the picture, so one busy corner cannot use up every place.
       const cells=new Map(),size=48;for(const l of this.live)cell(cells,l.at,size).push(null);
       const found=Array.from({length:out.rows},(_,i)=>[out.data32F[i*2],out.data32F[i*2+1]]);for(const p of found)cell(cells,p,size).push(p);
-      for(let row=0;this.live.length<CORNERS&&row<40;row++)for(const c of cells.values())if(c[row]&&this.live.length<CORNERS){this.live.push({id:this.tracks.length,at:c[row]});this.tracks.push({seen:new Map(),X:null});}
+      for(let row=0;this.live.length<most&&row<40;row++)for(const c of cells.values())if(c[row]&&this.live.length<most){this.live.push({id:this.tracks.length,at:c[row]});this.tracks.push({seen:new Map(),X:null});}
       mask.delete();out.delete();
       const k=this.keys.length,frame=this.frames[n],sharp=sharpness(cv,image);
       for(const l of this.live){l.key=n;l.from=l.at;this.tracks[l.id].seen.set(k,l.at);}
@@ -382,6 +382,7 @@
   const spot=({width,height,f},c,X)=>{const [x,y,z]=see(c,X);return z>1e-4?[f*x/z+width/2,f*y/z+height/2]:null;};
   const plus=(a,b,s=1)=>[a[0]+s*b[0],a[1]+s*b[1],a[2]+s*b[2]];
 
+  const KEEP=6;                               // beginnings of a round shape that are worked out to the end
   /** Fit a round object to its outlines. Lines of sight along an outline touch it, so all pass its axis at
    *  one radius. This needs no print at all. `views` are {camera,mask,wide}; views[0] is the tapped one.
    *  `standing`: the direction of the axis, when it is known to stand on a table. `sides`: `left` and `right` are known to
@@ -401,28 +402,33 @@
       });
       return rays;
     };
-    const body=sides?[left,right].map(p=>({o:o0,v:beam(size,c0,p),view:0})):[];
+    const body=sides?[left,right].map(p=>({o:o0,v:beam(size,c0,p),view:0})):[],f=size.f;
+    // This runs a hundred thousand times for one shape, so it is written out.
+    const miss=(s,t,z)=>{
+      const [a,b,c]=t.v,[p,q,r]=s.d,x=s.P[0]-t.o[0],y=s.P[1]-t.o[1],w=s.P[2]-t.o[2],n0=b*r-c*q,n1=c*p-a*r,n2=a*q-b*p,l=Math.sqrt(n0*n0+n1*n1+n2*n2)||1e-9,g=p*a+q*b+r*c,den=1-g*g;
+      return (Math.abs(x*n0+y*n1+w*n2)/l-s.r-s.k*(den<1e-6?0:(g*(a*x+b*y+c*w)-(p*x+q*y+r*w))/den)/Math.sqrt(1+s.k*s.k))*f/z;
+    };
     const measure=(s,rays,limit)=>{
-      const miss=(t,z)=>{const n=cross(t.v,s.d),l=Math.hypot(...n)||1e-9;return (Math.abs(dot(plus(s.P,t.o,-1),n))/l-s.r-s.k*height(s,t.o,t.v)/Math.hypot(1,s.k))*size.f/z;};
-      const r=new Float64Array(rays.length);
-      rays.forEach((t,i)=>{const e=miss(t,t.z),l2=e>0?limit:limit*inward;r[i]=e/Math.sqrt(1+e*e/(l2*l2));});if(!standing&&!sides||limit>1e5)return r;
-      const hold=Math.sqrt(rays.length)*15,z=see(c0,s.P)[2],more=[...standing?cross(s.d,standing).map(v=>v*hold):[],...body.map(t=>miss(t,z)*Math.sqrt(rays.length)*.3)],out=new Float64Array(rays.length+more.length);out.set(r);out.set(more,rays.length);return out;
+      const held=(standing||sides)&&limit<=1e5,n=rays.length,out=new Float64Array(n+(held?(standing?3:0)+body.length:0));
+      for(let i=0;i<n;i++){const e=miss(s,rays[i],rays[i].z),l=e>0?limit:limit*inward;out[i]=e/Math.sqrt(1+e*e/(l*l));}if(!held)return out;
+      const hold=Math.sqrt(n)*15,z=see(c0,s.P)[2];let at=n;if(standing)for(const v of cross(s.d,standing))out[at++]=v*hold;for(const t of body)out[at++]=miss(s,t,z)*Math.sqrt(n)*.3;return out;
     };
     const sum=r=>r.reduce((a,v)=>a+v*v,0),sideways=inPicture((right[0]-left[0])/size.f/half/2,(right[1]-left[1])/size.f/half/2,0);
     // A handle makes one side of the outline stick out. When no plain fit is good, start from a narrower
     // body on either side, and mind lines that cut into the body more than lines that miss it.
     let inward=1;
-    for(const [slim,shift] of [[1,0],[.75,.25],[.75,-.25]]){if(slim<1){if(out.some(o=>o.off<1&&o.used>=views.length-1))break;inward=3;}for(const far of depth)for(const lean of standing?[null]:[-.9,-.45,0,.45,.9])for(const k of [0,-.15,.15]){
-      let s={d:standing||unit(inPicture(axis[0]*Math.cos(lean),axis[1]*Math.cos(lean),Math.sin(lean))),r:half*far*slim,k};s.P=plus(plus(o0,middle,far+s.r),sideways,shift*half*far);
-      const start=s.P;let cost=1e9,rays=[];
-      for(let round=0;round<6;round++){
-        rays=touch(s);if(rays.length<20)break;const limit=[20,12,6,4,3,3][round];let r0=measure(s,rays,limit),lambda=1e-3;cost=sum(r0);
+    /** Move a shape until the lines of sight touch it, from round `from` up to `to`. */
+    const work=(t,from,to)=>{
+      let {s,rays}=t;
+      for(let round=from;round<to;round++){
+        rays=touch(s);if(rays.length<20)break;const limit=[20,12,6,4,3,3][round];let r0=measure(s,rays,limit),lambda=1e-3,cost=sum(r0);
         for(let it=0;it<12;it++){
           const a=unit(Math.abs(s.d[0])<.8?cross(s.d,[1,0,0]):cross(s.d,[0,1,0])),b=cross(s.d,a);
           const move=v=>({P:plus(plus(s.P,a,v[0]*s.r),b,v[1]*s.r),d:unit(plus(plus(s.d,a,v[2]),b,v[3])),r:s.r*Math.exp(v[4]),k:s.k+v[5]});
-          const J=[0,1,2,3,4,5].map(k=>{const v=[0,0,0,0,0,0];v[k]=1e-4;const r=measure(move(v),rays,limit);return r.map((x,i)=>(x-r0[i])/1e-4);});let better=false;
+          const J=[0,1,2,3,4,5].map(k=>{const v=[0,0,0,0,0,0];v[k]=1e-4;const r=measure(move(v),rays,limit);for(let i=0;i<r.length;i++)r[i]=(r[i]-r0[i])/1e-4;return r;}),by=(u,w)=>{let q=0;for(let n=0;n<u.length;n++)q+=u[n]*w[n];return q;};let better=false;
+          const A=J.map(u=>J.map(w=>by(u,w))),g=J.map((u,i)=>-by(u,r0)-(i===5?rays.length*s.k:0));
           for(let t=0;t<4;t++){
-            const M=J.map((u,i)=>[...J.map((w,j)=>u.reduce((q,x,n)=>q+x*w[n],0)*(i===j?1+lambda:1)+(i===j?1e-6+(i===5?rays.length:0):0)),-u.reduce((q,x,n)=>q+x*r0[n],0)-(i===5?rays.length*s.k:0)]),d=solve(M);
+            const d=solve(A.map((u,i)=>[...u.map((q,j)=>q*(i===j?1+lambda:1)+(i===j?1e-6+(i===5?rays.length:0):0)),g[i]]));
             if(d&&d.every(Number.isFinite)){const next=move(d.map(x=>Math.max(-.5,Math.min(.5,x)))),r=measure(next,rays,limit),c=sum(r)+rays.length*(next.k**2-s.k**2);if(c<cost){better=cost-c>1e-4*cost;s=next;r0=r;cost=sum(r);lambda/=5;break;}}
             lambda*=8;
           }
@@ -431,22 +437,37 @@
         // Keep the middle at the height that was tapped.
         const hit=height(s,o0,middle);s.P=plus(s.P,s.d,hit);s.r+=s.k*hit;
       }
-      if(rays.length<20||!(s.r>0)||Math.hypot(...plus(s.P,start,-1))>3*far)continue;
-      const used=new Set(rays.map(t=>t.view)).size,off=median(measure(s,rays,1e6).map(Math.abs));
-      // How far round it was seen: a box also keeps its width when hardly any of it is.
-      const a=unit(Math.abs(s.d[0])<.8?cross(s.d,[1,0,0]):cross(s.d,[0,1,0])),b=cross(s.d,a),way=v=>{const e=plus(eye(v.camera),s.P,-1);return Math.atan2(dot(e,b),dot(e,a));},from=way(views[0]),turns=views.map(v=>{const t=way(v)-from;return Math.atan2(Math.sin(t),Math.cos(t));});
-      out.push({...s,off,used,turn:Math.max(...turns)-Math.min(...turns),score:sum(measure(s,rays,3))/rays.length+4*(1-rays.length/(views.length*18))+4*(1-used/views.length)});
-    }}
+      const used=new Set(rays.map(t=>t.view)).size;
+      if(rays.length<20||!(s.r>0)||Math.hypot(...plus(s.P,t.start,-1))>3*t.far)return null;
+      return {...t,s,rays,used,score:sum(measure(s,rays,3))/rays.length+4*(1-rays.length/(views.length*18))+4*(1-used/views.length)};
+    };
+    for(const [slim,shift] of [[1,0],[.75,.25],[.75,-.25]]){
+      if(slim<1){if(out.some(o=>o.off<1&&o.used>=views.length-1))break;inward=3;}let tries=[];
+      for(const far of depth)for(const lean of standing?[null]:[-.9,-.45,0,.45,.9])for(const k of [0,-.15,.15]){
+        const s={d:standing||unit(inPicture(axis[0]*Math.cos(lean),axis[1]*Math.cos(lean),Math.sin(lean))),r:half*far*slim,k};s.P=plus(plus(o0,middle,far+s.r),sideways,shift*half*far);
+        const t=work({s,rays:[],far,start:s.P},0,2);if(t)tries.push(t);
+      }
+      // Most beginnings end up in the same place. Only the best different ones are worked out to the end.
+      const picked=[];for(const t of tries.sort((a,b)=>a.score-b.score)){if(picked.length===KEEP)break;if(!picked.some(q=>Math.abs(q.s.r/t.s.r-1)<.02&&Math.abs(q.s.k-t.s.k)<.01&&Math.abs(dot(q.s.d,t.s.d))>.9998&&Math.hypot(...plus(q.s.P,t.s.P,-1))<.03*t.s.r))picked.push(t);}
+      for(const p of picked){
+        const t=work(p,2,6);if(!t)continue;const {s,rays,used,score}=t,off=median(measure(s,rays,1e6).map(Math.abs));
+        // How far round it was seen: a box also keeps its width when hardly any of it is.
+        const a=unit(Math.abs(s.d[0])<.8?cross(s.d,[1,0,0]):cross(s.d,[0,1,0])),b=cross(s.d,a),way=v=>{const e=plus(eye(v.camera),s.P,-1);return Math.atan2(dot(e,b),dot(e,a));},from=way(views[0]),turns=views.map(v=>{const t=way(v)-from;return Math.atan2(Math.sin(t),Math.cos(t));});
+        out.push({...s,off,used,turn:Math.max(...turns)-Math.min(...turns),score});
+      }
+    }
     return out.sort((a,b)=>a.score-b.score)[0]||null;
   }
   /** Where along the axis, from s.P, a line of sight meets it closest. */
   function height(s,o,v){const w=plus(s.P,o,-1),b=dot(s.d,v),den=1-b*b;return den<1e-6?0:(b*dot(v,w)-dot(s.d,w))/den;}
   /** Walk from p until the outline ends. Null when it ends at the picture's border or p is outside. */
   function edge({mask,wide},size,p,way){
-    const k=wide/size.width,tall=mask.length/wide;let x=p[0]*k,y=p[1]*k,last=null,gap=0;const at=()=>{const i=Math.round(x),j=Math.round(y);return i<2||j<2||i>=wide-2||j>=tall-2?-1:mask[j*wide+i];};
-    if(at()<=0)return null;
-    for(let i=0;i<wide*1.5;i++){const v=at();if(v<0)return null;if(v>0){last=[x,y];gap=0;}else if(++gap>6)break;x+=way[0];y+=way[1];}
-    return last.map((v,i)=>(v+way[i]*.5)/k);
+    const k=wide/size.width,tall=mask.length/wide,[u,v]=way;let x=p[0]*k,y=p[1]*k,a=x,b=y,gap=-1;
+    for(let i=0;i<wide*1.5;i++){
+      const c=Math.round(x),r=Math.round(y);if(c<2||r<2||c>=wide-2||r>=tall-2)return null;
+      if(mask[r*wide+c]>0){a=x;b=y;gap=0;}else if(gap<0)return null;else if(++gap>6)break;x+=u;y+=v;
+    }
+    return [(a+u*.5)/k,(b+v*.5)/k];
   }
   /** Surface and per-frame states for phone-surface.js from a fitted round object. */
   function roundStates(size,cameras,tapped,s,down){

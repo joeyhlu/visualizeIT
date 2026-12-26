@@ -3,13 +3,15 @@
     python -m tools.phone_runtime --prepare
 
 Three pinned pieces: MediaPipe (runs the outline model), the outline model that
-Studio also uses, and OpenCV.js (tracking). No package scripts are executed, and
-no camera data is handled here.
+Studio also uses, and OpenCV.js (tracking). A faster OpenCV for browsers with SIMD
+comes with this repository, see tools/phone_opencv; the downloaded one is for the
+others. No package scripts are executed, and no camera data is handled here.
 """
 from __future__ import annotations
 
 import argparse
 import base64
+import gzip
 import hashlib
 import io
 import json
@@ -38,6 +40,7 @@ ARCHIVES = {                            # URL: (npm sha512, {served name: member
     OPENCV: ('LtTaph9v/HqLPXEg3m1xs2h7QJh10pUpuDT0nj8g77lelWnTwwQrehtd+fXElLOdrkqc4Fea6Z/sJBvEJLYPfw==',
              {'opencv.js': 'dist/opencv.js'}),
 }
+PACKED = {'opencv-simd.js': ROOT / 'tools/phone_opencv/opencv-simd.js.gz'}
 ASSETS = {                              # served name: (bytes, sha256)
     'vision_bundle.mjs': (156139, 'a84921e02321e582484c1f8126d344b5f33b791fa09c640a52e20ee8632068f1'),
     'wasm/vision_wasm_internal.js': (334128, '6522286aa32dd93eff17c3da002b0649516f87abfec7a80b5bfe5c9625caa5f8'),
@@ -47,6 +50,7 @@ ASSETS = {                              # served name: (bytes, sha256)
     'wasm/vision_wasm_nosimd_internal.js': (333931, '942654dbdcebce08ea039af23d18e58bebf23c8607d74023d2df7071c8a7b638'),
     'wasm/vision_wasm_nosimd_internal.wasm': (12627509, 'c9b1b69bb87baf9e529254d8559dcbcf4c5a9c0eda84f56a12f17d675335ec9c'),
     'opencv.js': (10872779, 'bd0c3e6448043de04f6a64a12cb7b759f78c3ab8f7c35c9f2e0f71c88bb17103'),
+    'opencv-simd.js': (5824503, '68e710f0e414bff4b77a3ec4ae7d958a7eed68d4bf53b4ec3b27903f5cfd6246'),
     'touch.tflite': (6227884, 'e24338a717c1b7ad8d159666677ef400babb7f33b8ad60c4d96db4ecf694cd25'),
 }
 
@@ -108,6 +112,9 @@ def prepare(progress=lambda text: None):
             progress(f'Downloading {url.rsplit("/", 1)[1]}')
             for name, data in _members(url):
                 _store(name, data)
+    for name, path in PACKED.items():
+        if name in missing:
+            _store(name, gzip.decompress(path.read_bytes()))
     if 'touch.tflite' in missing:
         progress('Downloading the outline model')
         _store('touch.tflite', _download(MODEL_URL))

@@ -4,7 +4,7 @@
 'use strict';
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const web=path.join(__dirname,'..','bench','web','design-studio'),S=require(path.join(web,'phone-surface.js'));
-const file=path.join(__dirname,'..','.cache','phone-camera-runtime','v2','opencv.js');
+const file=process.env.PHONE_OPENCV||path.join(__dirname,'..','.cache','phone-camera-runtime','v2','opencv.js');
 const W=360,H=480,LATE=12;                                   // frames until the first outline is ready
 let seed=11;const random=()=>(seed=Math.imul(seed^seed>>>15,2246822519)+0x9e3779b9|0,(seed>>>0)/2**32);
 const SIZE=3072,print=new Float32Array(SIZE*SIZE).fill(140);
@@ -33,25 +33,26 @@ function draw(c,light=v=>v){
 }
 
 /** Plays a walk to the live tracker the way the page does, the mapper a third of a second behind.
+ *  `every`: a slow phone manages only every so many pictures, and takes in the outline in parts between them.
  *  Returns the largest pixel error on the board per frame, null where nothing is shown. */
-function play(cv,{Live,Mapper},{f,frames,at,light=()=>v=>v}){
+function play(cv,{Live,Mapper},{f,frames,at,light=()=>v=>v,every=1}){
   let map=null;const jobs=[],due=[],errors=[],old=[];
   const live=new Live(cv,m=>{if(m.type==='begin')map=new Mapper(cv,m);else if(m.type!=='reset')jobs.push(m);});
-  let truth=null,first=null;
+  let truth=null,first=null,parts=0,ticks=0;if(every>1)live.pace.clock=()=>ticks+=every*1000/60;       // every picture takes long
   const step=i=>{
     while(due.length&&due[0][0]<=i)due.shift()[1]();
     if(i%10===0&&map){while(jobs.length){const j=jobs.shift();({key:()=>map.add(j.key),forget:()=>map.forget(),spot:()=>map.spot(j),tap:()=>map.tapped(j),outline:()=>map.outlined(j)})[j.type]();}const m=map.update();if(m)due.push([i+10,()=>live.use(m)]);}
     const a=live.ask();if(a)due.push([i+8,()=>live.outlined({n:a.n,mask:old[a.n],wide:W})]);due.sort((p,q)=>p[0]-q[0]);
   };
   for(let i=0;i<frames;i++){
-    const c=camera(...at(i,f)),{gray,mask}=draw(c,light(i)),frame={gray,width:W,height:H};old.push(mask);step(i);
+    const c=camera(...at(i,f)),{gray,mask}=draw(c,light(i)),frame={gray,width:W,height:H,...every>1&&{timestamp:i*1000/30}};old.push(mask);step(i);if(i!==20&&i%every)continue;
     if(i<20){live.watch(frame);continue;}
     if(i===20){
       live.start(frame);first={mask,width:W,height:H};const [px,py]=spot(c,[0,-.45,0]);first.point={x:px/W,y:py/H};
       truth=[[-25,-25],[0,0],[25,-25],[25,25],[-25,25]].map(([a,b])=>[[px+a,py+b],onBoard(c,px+a,py+b)]);continue;
     }
-    if(i===20+LATE)live.setMask(first);
-    const r=live.update(frame);if(i<20+LATE)continue;
+    if(!first.taken&&i>=20+LATE){first.taken=true;if(every>1)live.taking=live.took(first);else live.setMask(first);}
+    const r=live.update(frame);if(live.taking){parts++;if(live.more())assert(parts>4,'the outline is taken in between the pictures');continue;}if(i<20+LATE)continue;
     if(!r.valid){errors.push(null);continue;}
     const found=S.fromSpec(r.surface);errors.push(Math.max(...truth.map(([[x,y],p])=>{const uv=found.lift(x,y,found.start),q=uv&&found.project(uv,r.state),t=spot(c,p);return q?Math.hypot(q[0]-t[0],q[1]-t[1]):99;})));
   }
@@ -86,6 +87,9 @@ function shapes({rimOf,bottled,handled,roundness,turnedLike,Live,Look,oval,OVAL}
   const mug=cup({handle:false});for(let y=195;y<255;y++)mug.fill(1,y*W+180,y*W+276);const bare=handled(cv,mug,W,[180,240]);
   assert(bare&&bare[240*W+180]&&!bare[225*W+272],'a filled handle is left out');assert(roundness(cv,bare,W,W).rim?.sure,'and the rim shows');
   assert(!handled(cv,box,W,[180,220]),'a box keeps its outline');
+  // The outline of a real glass mug, from row 252 down: its handle is filled in and its foot is wider than its body, so no straight cut leaves it whole.
+  const jar=new Uint8Array(W*H);'191-207 183-208 178-209 176-211 171-213 167-215 163-217 161-220 159-222 159-224 157-225 156-226 155-228 155-229 154-230 153-230 152-231 152-231 151-232 150-233 149-233 148-233 147-233 147-233 147-234 146-234 146-234 146-234 146-234 145-235 145-235 145-235 144-235 143-235 143-235 142-235 133-235 126-235 123-235 122-235 120-235 115-235 112-235 111-235 111-235 110-235 110-235 110-235 109-235 109-235 109-235 108-235 108-235 108-235 108-235 108-235 108-235 108-235 108-235 108-235 108-235 108-235 108-235 108-235 108-235 108-235 108-235 108-235 108-235 108-235 108-235 108-235 108-235 108-235 108-235 108-235 108-235 108-236 108-236 108-236 108-236 109-236 109-235 109-235 109-235 109-235 109-235 109-235 109-236 109-236 110-236 110-236 110-236 111-236 111-236 111-236 112-236 112-236 112-236 112-236 113-236 113-236 113-236 113-236 114-237 114-237 114-237 115-237 115-237 115-237 116-237 116-237 116-237 117-237 118-238 118-238 119-238 119-238 120-238 121-238 122-238 124-238 125-239 128-136,148-239 148-239 148-239 149-240 149-240 149-240 149-240 149-240 149-240 149-240 150-240 150-239 150-239 151-239 151-239 151-239 152-239 152-239 152-238 153-237 153-236 153-235 154-235 154-234 155-234 155-233 155-232 156-232 156-231 157-230 157-230 158-229 159-228 159-227 160-224 161-222 163-221 167-218 169-216 170-214 173-208 175-205 193-201'.split(' ').forEach((row,y)=>{for(const run of row.split(',')){const [a,b]=run.split('-').map(Number);jar.fill(1,(y+252)*W+a,(y+252)*W+b);}});
+  const tidy=handled(cv,jar,W,[188,324]);assert(tidy&&jar[320*W+124]&&!tidy[320*W+124]&&tidy[320*W+200],'the handle of a glass mug goes');assert(roundness(cv,tidy,W,W).sure>.85,'and it is known to be round');
   // Two sides in one outline: the four corners stay those of the front unless a real part of it lies past the edge.
   const cuts=line=>{const t=Object.create(Live.prototype);Object.assign(t,{size:{width:W,height:H},mask:{mask:box,width:W},outline:{quad:[[120,140],[240,140],[240,300],[120,300]]}});t.cut(line);return !t.outline.quad;};
   assert(!cuts([1,0,-128]),'a strip along the border changes nothing');assert(cuts([1,0,-160]),'a second side does');
@@ -186,6 +190,10 @@ async function main(){
   // that changes the picture more than the print does.
   const flicker=play(cv,L,{f:.8*H,frames:110,at:walk,light:i=>{const down=i>=60&&i<85;return v=>.2*v+(down?70:130);}});say('Exposure steps:',flicker);
   assert(share(flicker,12)>.85,'a change of exposure does not lose the design');
+
+  // A slow phone: a third of the pictures, and the long jobs wait their turn.
+  const slow=play(cv,L,{f:.8*H,frames:140,at:walk,every:3});say('Every third picture:',slow);
+  assert(slow.length>14&&share(slow,12)>.8,'a slow phone holds the design as well');assert(slow.at(-1)<8);
 
   // Look away from the board and back.
   const away=play(cv,L,{f:.8*H,frames:130,at:(i,f)=>{const s=i<75?0:i<90?(i-75)/15:i<100?1:i<115?(115-i)/15:0;return [-.45+.0085*Math.min(i,75),f,2.6*s];}});say('Looking away:',away);

@@ -136,7 +136,7 @@ class PhoneStaticTests(unittest.TestCase):
         with patch.object(runtime, 'RUNTIME', copies), patch.object(runtime, 'prepare'):
             site, _ = build_phone_site.build(self.root / 'site')
             first = (site / 'phone-offline.js').read_text()
-            (copies / 'opencv.js').write_bytes(b'changed')
+            (copies / 'opencv-simd.js').write_bytes(b'changed')
             build_phone_site.build(site)
             other = self.root / 'other'
             other.mkdir()

@@ -27,10 +27,10 @@
       const id=++this.serial;
       return new Promise((resolve,reject)=>{this.waiting.set(id,{type,resolve,reject,stamp:this.stamp,sent:performance.now()});this.worker.postMessage({id,type,epoch:this.epoch,...body},transfer);});
     }
-    start({gray,width,height,timestamp,fine},epoch,point=null){this.epoch=epoch;this.near=null;this.stamp=timestamp;return this.send('start',{gray,width,height,fine,point},[gray.buffer,...fine?[fine.gray.buffer]:[]]);}
+    start({gray,width,height,timestamp,fine},epoch,point=null){this.epoch=epoch;this.near=null;this.stamp=timestamp;return this.send('start',{gray,width,height,timestamp,fine,point},[gray.buffer,...fine?[fine.gray.buffer]:[]]);}
     /** A picture from before any tap: the room is learned from it. */
-    watch({gray,width,height,timestamp}){this.stamp=timestamp;this.busy=true;return this.send('watch',{gray,width,height},[gray.buffer]);}
-    update({gray,width,height,timestamp,fine}){this.stamp=timestamp;this.busy=true;return this.send('update',{gray,width,height,fine},[gray.buffer,...fine?[fine.gray.buffer]:[]]);}
+    watch({gray,width,height,timestamp}){this.stamp=timestamp;this.busy=true;return this.send('watch',{gray,width,height,timestamp},[gray.buffer]);}
+    update({gray,width,height,timestamp,fine}){this.stamp=timestamp;this.busy=true;return this.send('update',{gray,width,height,timestamp,fine},[gray.buffer,...fine?[fine.gray.buffer]:[]]);}
     setMask({mask,width,height,point}){const copy=mask.slice();return this.send('mask',{mask:copy,width,height,point},[copy.buffer]);}
     /** The outline that `onask` asked for, or null when there was none. */
     outline({n,mask,wide}){return this.send('outline',{n,mask,wide},mask?[mask.buffer]:[]);}

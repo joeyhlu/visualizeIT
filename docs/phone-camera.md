@@ -466,6 +466,16 @@ What was wrong, and what is done now:
 - A handle that is filled in hides that a mug is round. A piece is cut off one side, and when a
   clean rim shows then, the outline without it is used (`handled`). Of 838 outlines it changed only
   cups and a beanie.
+- A straight cut also takes a piece of a wide foot, and a glass mug stayed "not round": its label slid off sideways. When
+  no cut works, what stands out against the other side of the mug is left out. Of 372 outlines this changed three, all
+  of glass or china.
+- The drawing rides on the print around it, and behind something narrow or clear that print is a table or a shopping
+  cart. When an outline shows the measured place on the object and the drawing off it, the drawing goes by the measured
+  place alone from then on (`follows`, `loose`).
+- A shaking hand turns the phone more than it carries it. Such movement no longer makes key frames (`beyondTurn`): they
+  showed nothing new, were blurred, and filled the map.
+- After a jerk, one picture may leave only the surroundings to say how the drawing moved. If they say something far from where
+  the object's own look has found its place, the look wins (`ease` in phone-overlay.js).
 - When a second side of a box or book was found, the label was laid out anew and jumped. Four
   corners that belong to the tapped side now stay (`cut`).
 
@@ -563,6 +573,40 @@ What this way of following cannot hold, and why:
 For these the shape of the whole object would have to be measured, not one side of it. More tuning of the
 present way does not get there.
 
+### How fast it has to be, 26 December 2026
+
+No physical phone has been tried. The clips were played on a computer (one core of a 2.3 GHz Xeon) that lets go of
+every picture that comes while the one before is still being worked on, as the page does. For a slower phone
+all times were doubled. How that computer compares with a given phone is an estimate: a recent iPhone is
+probably faster, a phone of the middle range about like it, an old one about half as fast or less.
+
+| 8 clips | before: pictures a second | now | before: held | now |
+| --- | --- | --- | --- | --- |
+| as fast as this computer | 6 to 15 | 10 to 22 | not counted | 6 of 8 |
+| half as fast | 2 to 4 | 4 to 11 | 0 of 8 | 5 of 8 |
+
+On the version before, the label did not even show on 7 of the 8 at half speed: the waiting time was
+counted in pictures, and a slow phone took many seconds to get there.
+
+- **A faster OpenCV.** Nine tenths of the time went into it. `tools/phone_opencv` builds the same version for
+  processors that work on several numbers at once (SIMD). It gives the same answers in about 60% of the time
+  and is half as large. Browsers without SIMD get the published file.
+- **Long jobs take turns** (`Pace`). Searching for the print, making a key frame and finding the camera again
+  no longer come in the same picture, and rest in proportion to what they took. On a fast phone nothing waits.
+- **The outline is taken in between pictures** (`took`, `more`). It took half a second in one go, or a whole one on a
+  slow phone, and the camera had moved on by then.
+- **Waits are counted in time.** `n` and `lost` count thirtieths of a second, not pictures.
+- A place that is turned or stretched far from the measured shape, with no mark to bear it out, is not kept
+  any more (`nearer` in phone-grip.js). It made a cup's label vanish.
+
+- **The round shape is worked out about 6 times faster** (`roundShape`). It used to take up to 3.7 seconds with nine
+  outlines. All beginnings get two rounds and only the six best different ones are finished; the shape is the same to
+  within a degree or so. Trying flat sides (`Look.score`) is written out as well. Until the shape is there, a label on
+  a cup turns by a guess, so this shows on the first seconds of every walk round something curved.
+
+On 20 harder clips the label now holds nearly as well at this computer's own speed as when every picture is
+worked on: 30% good against 35%, but 45% bad against 25%.
+
 ## Verification
 
 Focused commands:
@@ -588,7 +632,8 @@ manufactured; image imports use actual browser encoders/decoders. These do not
 establish real-camera segmentation or physical phone readiness. The tracker test
 draws a printed plane and cylinder at known poses and checks where the design lands.
 The live room test walks a drawn camera round a plain board, with a usual and a long
-lens, exposure steps, and a look away and back.
+lens, exposure steps, a slow phone, and a look away and back. `PHONE_OPENCV` names another OpenCV.js to run
+the tracker's tests with, such as `.cache/phone-camera-runtime/v2/opencv-simd.js`.
 
 `tools/check_iphone_camera_debug_browser.js` covers startup callback starvation,
 copy failures, geometry changes, raw-video recovery, delayed playback promises,
