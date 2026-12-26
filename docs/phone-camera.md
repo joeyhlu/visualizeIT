@@ -538,7 +538,8 @@ difference between the two.
   neck only. When that is much nearer than the print says, the label no longer turns with the print either
   (`behind`). 166 pixels off before, 20 to 37 now; by eye it stands upright on the glass and goes round with it.
 - **Round seats.** They were taken for a barrel. An outline that is an ellipse all round is a flat disc
-  (`oval`), and it lies as level as the floor. By eye the label lies flat and stays on both that failed.
+  (`oval`), and it lies as level as the floor. By eye the label now lies flat and
+  stays on the plain one. On the one of metal mesh it stays too, but bows a little towards the end.
 - **Mug of dark glass.** Its rim is a little less clean than that of other mugs, and its handle hid that it is
   round. Such a rim now counts too (`near`). It is better but not held: 60 pixels off before, 13 to 57 in eight
   runs now, and by eye the label still slips sideways in most of them.
