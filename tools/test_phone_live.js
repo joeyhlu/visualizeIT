@@ -68,7 +68,7 @@ function cup({rx=60,ry=24,base=48,tall=120,handle=true}={}){
   }
   return m;
 }
-function shapes({rimOf,bottled,handled,roundness,turnedLike,Live,Look},cv){
+function shapes({rimOf,bottled,handled,roundness,turnedLike,Live,Look,oval,OVAL},cv){
   for(const handle of [false,true]){
     const rim=rimOf(cup({handle}),W,[0,1],W);assert(rim?.sure,'a cup is known by its rim, with a handle and without');
     assert(Math.abs(rim.axis[0])<.06,'the handle does not tip the cup');assert(Math.abs(rim.at[1]-184)<10&&Math.abs(rim.at[0]-180)<8,'the near side of the rim is found');
@@ -135,6 +135,23 @@ function shapes({rimOf,bottled,handled,roundness,turnedLike,Live,Look},cv){
 
 if(process.env.SEED)seed=Number(process.env.SEED);
 /** A mug whose handle shows from every side it is seen from: its width is that of the body, not of body and handle. */
+/** The seat of a stool is a flat disc, whatever way it is seen; a cup with its round rim and foot is not. */
+function discs({oval,OVAL}){
+  const seat=(rx,ry,lean)=>{const m=new Uint8Array(W*H),c=Math.cos(lean),s=Math.sin(lean);for(let y=0;y<H;y++)for(let x=0;x<W;x++){const u=(x-W/2)*c+(y-H/2)*s,v=(y-H/2)*c-(x-W/2)*s;if((u/rx)**2+(v/ry)**2<1)m[y*W+x]=255;}return m;};
+  for(const [rx,ry,lean] of [[90,70,0],[100,35,.2],[60,50,-.6]])assert(oval(seat(rx,ry,lean),W)>OVAL,`a round seat of ${rx} by ${ry} is a disc`);
+  for(const q of [{handle:false},{handle:false,base:60},{handle:false,tall:60},{handle:true}])assert(oval(cup(q),W)<OVAL,'a cup is no disc');
+}
+
+/** A clear glass shows the table behind it. The place of its foot on the table tells how far away it really is. */
+function glass({Live}){
+  const f=400,mask=new Uint8Array(W*H);for(let y=100;y<300;y++)for(let x=W/2-40;x<W/2+40;x++)mask[y*W+x]=255;
+  // The camera looks down at a table .8 below it; `up` points from the table to the camera, seen from the camera.
+  const up=[0,-Math.cos(.5),-Math.sin(.5)],drum={start:[1,0,0,0,1,0,0,0,1,0,0,2],lift:(x,y)=>[x,y],point:()=>[0,0,0]};
+  const me={upward(){this.above={d:-.8};return up;},mask:{mask,width:W},size:{width:W,height:H},map:{f},outline:{point:[W/2,200]},body:{axis:[0,1],left:[W/2-40,200],right:[W/2+40,200],low:[W/2,299]}};
+  const y=(299-H/2)/f,true_=.8/(Math.cos(.5)*y+Math.sin(.5)),got=Live.prototype.footed.call(me,null,drum);assert(Math.abs(got*2/true_-1)<.02,`the foot stands on the table: ${got*2} for ${true_}`);
+  me.upward=()=>null;assert.equal(Live.prototype.footed.call(me,null,drum),null,'without a table nothing is said');
+}
+
 function handled(){
   const {roundShape}=require(path.join(web,'phone-scene.js')),R=.3,TALL=.7,f=470,size={width:W,height:H,f},views=[],sides=[];
   for(const turn of [0,.12,.25,.38,.5]){
@@ -157,7 +174,7 @@ async function main(){
   const L=require(path.join(web,'phone-live.js')),walk=(i,f)=>[-.45+.0085*i,f];
   const say=(name,e)=>console.log(name,`within 12 px ${(100*share(e,12)).toFixed(0)}%, hidden ${e.filter(v=>v===null).length} of ${e.length}, at the end ${e.at(-1)?.toFixed(1)} px`);
 
-  shapes(L,cv);
+  shapes(L,cv);discs(L);glass(L);
 
   const usual=play(cv,L,{f:.8*H,frames:110,at:walk});say('A usual lens:',usual);
   assert(share(usual,12)>.85,'a plain board keeps its design while the camera walks round it');assert(usual.at(-1)<8);

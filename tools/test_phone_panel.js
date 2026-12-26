@@ -63,9 +63,18 @@ function twoThings({Panel}){
   const flat=panel.settle(cameras,F);assert(!flat||panel.bent||Math.abs(flat.n[1])>.5,'two things one behind the other are not a side that faces the camera');
 }
 
+/** A line in the table that happens to lie along the edge of a lid runs on past its corners: that rectangle comes last. */
+function runsOn(cv,{find}){
+  const pic=new cv.Mat(H,W,cv.CV_8UC1,new cv.Scalar(150)),box=([a,b,c,d],v)=>cv.rectangle(pic,new cv.Point(a,b),new cv.Point(c,d),new cv.Scalar(v),-1);
+  const lid=[110,180,250,300];box(lid,60);box([0,308,W,H],95);cv.GaussianBlur(pic,pic,new cv.Size(3,3),.8);
+  const mask=new Uint8Array(W*H);for(let y=lid[1];y<310;y++)for(let x=lid[0];x<lid[2];x++)mask[y*W+x]=255;
+  const all=find(cv,pic,mask,W,[180,240],6);pic.delete();assert(all.length&&Math.abs(all[0].quad[2][1]-lid[3])<4,`the edge of the lid and not the line behind it: ${JSON.stringify(all.map(o=>[o.quad,o.past]))}`);
+  assert(!(all[0].past>.5),'whose edges end at its corners');for(const o of all)if(o.quad[2][1]>305)assert(o.past>.9,'the line is known to run on');
+}
+
 async function main(){
   if(!fs.existsSync(file)){console.log('NOT tested: run python -m tools.phone_runtime --prepare');process.exitCode=1;return;}
   const cv=require(file);if(!cv.Mat)await new Promise(done=>{cv.onRuntimeInitialized=done;});
-  const api=require(path.join(web,'phone-panel.js'));follows(cv,api);twoThings(api);console.log('Panel: found round the tap, followed while its picture changes, covered, out of sight and found again passed.');
+  const api=require(path.join(web,'phone-panel.js'));follows(cv,api);twoThings(api);runsOn(cv,api);console.log('Panel: found round the tap, followed while its picture changes, covered, out of sight and found again passed.');
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});

@@ -10,6 +10,7 @@
   'use strict';
   const FAINT=11;                  // slope from which on something is an edge
   const THIN=.26;                  // seen from almost beside it, no panel can be followed
+  const PAST=.5;                   // how far past a corner that is looked at, in lengths of the side
   const LINES=64;                  // straight lines looked at for the sides
   const ROUND=.05;                 // how far within a corner the object has to begin, in sizes of it
   const dot=(a,b)=>a[0]*b[0]+a[1]*b[1],gap=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1]);
@@ -59,7 +60,9 @@
       if(A<THIN*Math.max(...q.map((p,i)=>gap(p,q[(i+1)%4])))**2)continue;let on=0,of=0;
       // The object reaches up to its own edges. Up to a line on the table behind it, it does not.
       q.forEach((p,i)=>{const e=q[(i+1)%4];for(let t=.1;t<.95;t+=.1){const x=p[0]+t*(e[0]-p[0]),y=p[1]+t*(e[1]-p[1]),l=gap([x,y],mid),u=x+4*(mid[0]-x)/l,v=y+4*(mid[1]-y)/l;if(u<0||v<0||u>=W||v>=H)continue;of++;if(inside(u,v))on++;}});
-      const cos=askew(q,W,H),score=.4*(of?on/of-1:0)+mean+.5*least+.03*Math.log(A/area)-Math.max(0,cos-.1);good.push({score,q,s,cos,share:A/area});
+      // An edge that goes on past both of its corners belongs to what is behind the object, and will not go with it.
+      const past=Math.max(...q.map((p,i)=>{const e=q[(i+1)%4],on=(a,b)=>{const c=[a[0]+PAST*(a[0]-b[0]),a[1]+PAST*(a[1]-b[1])],d=[a[0]+.05*(a[0]-b[0]),a[1]+.05*(a[1]-b[1])];return borne(d,c);};return Math.min(on(p,e),on(e,p));}));
+      const cos=askew(q,W,H),score=.4*(of?on/of-1:0)+mean+.5*least+.03*Math.log(A/area)-Math.max(0,cos-.1)-8*Math.max(0,past-.9);good.push({score,past,q,s,cos,share:A/area});
     }
     for(const m of [soft,gx,gy,edge,found])m.delete();
     good.sort((a,b)=>b.score-a.score);const out=[];
@@ -67,7 +70,7 @@
       // Clockwise from the upper left.
       let q=best.q;const turn=(q[1][0]-q[0][0])*(q[2][1]-q[1][1])-(q[1][1]-q[0][1])*(q[2][0]-q[1][0]);if(turn<0)q=q.slice().reverse();
       let from=0;for(let i=1;i<4;i++)if(q[i][0]+q[i][1]<q[from][0]+q[from][1])from=i;q=[0,1,2,3].map(i=>q[(from+i)%4]);
-      if(out.some(o=>o.quad.every((p,i)=>gap(p,q[i])<.07*size)))continue;out.push({quad:q,score:best.score,sides:best.s,cos:best.cos,share:best.share});if(out.length>=most)break;
+      if(out.some(o=>o.quad.every((p,i)=>gap(p,q[i])<.07*size)))continue;out.push({quad:q,score:best.score,sides:best.s,past:best.past,cos:best.cos,share:best.share});if(out.length>=most)break;
     }
     return out;
   }

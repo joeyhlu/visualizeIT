@@ -17,6 +17,7 @@
   const LEAST=14;                             // corners needed to place the camera
   const REACH=2.5,FAINT=4;                    // pixels a corner may be off, and the same for faint marks on a bare table
   const KEYS=36;                              // key frames kept in the map
+  const OVAL=.965;                 // an outline this near to an ellipse is a flat disc, such as the seat of a stool, and nothing that stands
   const PANEL=1.2;                 // how clear the four edges of a panel must be, see phone-panel.js
   const RIVALS=6;                  // rectangles that are tried
   const COVERED=60;                // pictures in full view without its edges after which something is in front of a panel
@@ -607,6 +608,11 @@
     let high=0;if(best){const hull=new cv.Mat(),poly=new cv.Mat();cv.convexHull(best,hull);const size=Math.sqrt(Math.max(1,cv.contourArea(hull)));let low=0;high=.4;for(let i=0;i<12;i++){const e=(low+high)/2;cv.approxPolyDP(hull,poly,e*size,true);if(poly.rows<=6)high=e;else low=e;}for(const q of [hull,poly,best])q.delete();}
     for(const q of [m,list,tree])q.delete();return {boxy:high,even:mirrored(mask,wide)};
   }
+  /** How nearly an outline is an ellipse, 0 to 1. The round seat of a chair or a plate is one through and through. */
+  function oval(mask,wide){
+    let a=0,x=0,y=0,xx=0,xy=0,yy=0;for(let i=0;i<mask.length;i++)if(mask[i]>0){const p=i%wide,q=Math.floor(i/wide);a++;x+=p;y+=q;xx+=p*p;xy+=p*q;yy+=q*q;}if(a<100)return 0;
+    x/=a;y/=a;xx=xx/a-x*x;xy=xy/a-x*y;yy=yy/a-y*y;const D=xx*yy-xy*xy;let both=0,any=0;for(let i=0;i<mask.length;i++){const p=i%wide-x,q=Math.floor(i/wide)-y,e=(yy*p*p-2*xy*p*q+xx*q*q)/D<4,m=mask[i]>0;if(e&&m)both++;if(e||m)any++;}return both/any;
+  }
   /** The outline of a mug without its handle, filled in or not, or null when there is none: with a piece cut off at one side
    *  it is the same left and right and shows a clean rim. `spot` is a place on its body, in pixels of the mask. */
   function handled(cv,mask,wide,spot){
@@ -617,7 +623,7 @@
       const off=(x,y)=>side*(x+(y-mid)*lean-(side>0?right-part*(right-left):left+part*(right-left)))>0,cut=small.slice();if(off(spot[0]/by,spot[1]/by))continue;
       let n=0,a=h,b=0;for(let y=top;y<=foot;y++)for(let x=left;x<=right;x++)if(cut[y*w+x]&&off(x,y)){cut[y*w+x]=0;n++;a=Math.min(a,y);b=Math.max(b,y);}
       if(n<.03*all||n>.35*all||b-a>.8*tall||a-top<.08*tall)continue;       // a handle is not as tall as the mug
-      const q=roundness(cv,cut,w,w);if(!q?.rim?.sure||q.x[0]<.93)continue;const bad=q.rim.off+.2*(1-q.x[0]);if(!best||bad<best.bad)best={bad,off};
+      const q=roundness(cv,cut,w,w);if(!(q?.rim?.sure||q?.rim?.near&&q.sure>.88&&q.x[0]>.96)||q.x[0]<.93)continue;const bad=q.rim.off+.2*(1-q.x[0]);if(!best||bad<best.bad)best={bad,off};
     }
     if(!best)return null;const out=mask.slice();for(let i=0;i<out.length;i++)if(out[i]&&best.off(i%wide/by,Math.floor(i/wide)/by))out[i]=0;return out;
   }
@@ -702,7 +708,7 @@
     }
     const {x,half,deep,top,off,side,foot,base}=found,k=step*width/wide,to=(p,q)=>[(mid[0]+p*axis[1]+q*axis[0])*k,(mid[1]-p*axis[0]+q*axis[1])*k];
     const sure=off<.015&&deep>.22*half&&foot-top<3.6*half&&base>.56*half;       // a tall thing with a domed top is no cup, and a bowl has no straight side
-    return {axis,sure,top:to(x,top),at:to(x,top+2*deep),deep:deep/half,off,left:to(x-side,(top+deep+foot)/2),right:to(x+side,(top+deep+foot)/2),foot:to(x,foot)};
+    return {axis,sure,near:!sure&&off<.026&&deep>.22*half&&foot-top<3.6*half&&base>.56*half,top:to(x,top),at:to(x,top+2*deep),deep:deep/half,off,left:to(x-side,(top+deep+foot)/2),right:to(x+side,(top+deep+foot)/2),foot:to(x,foot)};
   }
   function rimAlong(spots,[cx,cy],[a,b]){
     const P=spots.map(([x,y])=>[(x-cx)*b-(y-cy)*a,(x-cx)*a+(y-cy)*b]);let top=Infinity;for(const p of P)top=Math.min(top,p[1]);
@@ -797,8 +803,8 @@
     setMask(data){
       // With a neck over straight sides it is a bottle, whatever else the outline took in.
       const clean=bottled(data.mask,data.width,data.point?[data.point.x*data.width,data.point.y*data.mask.length/data.width]:null);if(clean)data={...data,mask:clean};
-      let round=roundness(this.cv,data.mask,data.width,this.size.width);if(clean&&round&&!round.rim?.sure)round={...round,sure:Math.max(round.sure,.9),neck:true};
-      if(!clean&&round&&!round.rim?.sure){const bare=handled(this.cv,data.mask,data.width,data.point?[data.point.x*data.width,data.point.y*data.mask.length/data.width]:null),cup=bare&&roundness(this.cv,bare,data.width,this.size.width);if(cup?.rim?.sure){data={...data,mask:bare};round=cup;}}
+      const disc=!clean&&oval(data.mask,data.width)>OVAL;let round=disc?null:roundness(this.cv,data.mask,data.width,this.size.width);if(clean&&round&&!round.rim?.sure)round={...round,sure:Math.max(round.sure,.9),neck:true};
+      if(!clean&&round&&!round.rim?.sure){const bare=handled(this.cv,data.mask,data.width,data.point?[data.point.x*data.width,data.point.y*data.mask.length/data.width]:null),cup=bare&&roundness(this.cv,bare,data.width,this.size.width);if(cup?.rim?.sure||cup?.rim?.near&&cup.rim.off<.02&&cup.sure>.85){data={...data,mask:bare};round=cup.rim.sure?cup:{...cup,rim:{...cup.rim,sure:true}};}}
       // Round things have a straight part to put a design on. Without one it is something else, such as a shirt.
       if(round?.sure>ROUND&&!round.rim?.sure&&!Surface.bandOf(Surface.cylinderFrom({...this.size,...round}),data.mask,data.width))round={...round,sure:.5,bowl:true};
       const upright=round?.sure>ROUND?this.straight(round):null,stands=round?.sure>ROUND&&!upright?this.stance(data,round):null;if(upright)round=upright;else if(stands!==null)round={...round,read:round.tilt,tilt:stands,stood:true};const likely=round?.sure>ROUND?round.tilt:null;this.maybe=null;this.votes=0;
@@ -1352,7 +1358,7 @@
         if(drum){
           // The same, for something that looks round: its body at that distance.
           const turn=q=>[0,1,2].map(i=>c[i]*q[0]+c[3+i]*q[1]+c[6+i]*q[2]);
-          const stand=drum=>{const s=drum.start,far=depth/(1-drum.radius);return {kind:'round',leans:!!this.map.shape,off,serial,map:this.map,few:all.length<30,from:this.anchor.n,camera:c,axis:this.body.axis,data:{P:turn([s[9],s[10],s[11]]).map((v,i)=>e[i]+v*far),d:turn([s[1],s[4],s[7]]),r:drum.radius*far,k:0}};};
+          const foot=(this.body.rim||this.body.neck)&&this.footed(c,drum),stands=foot&&foot<.93*depth/(1-drum.radius)&&foot>.4*depth/(1-drum.radius)?foot:null;const stand=drum=>{const s=drum.start,far=stands||depth/(1-drum.radius);return {kind:'round',leans:!!this.map.shape,off,serial,map:this.map,few:all.length<30,from:this.anchor.n,camera:c,axis:this.body.axis,data:{P:turn([s[9],s[10],s[11]]).map((v,i)=>e[i]+v*far),d:turn([s[1],s[4],s[7]]),r:drum.radius*far,k:0}};};
           this.board=stand(drum);
           // One outline says little about how far it leans. The way its print went says more, when that is clear.
           const seen=known===null&&first?this.traced.filter(q=>q.camera&&q.serial===serial):[];if(seen.length>2){
@@ -1373,6 +1379,18 @@
       // The newest outline shows it somewhere else altogether: the map is not good enough yet.
       return this.board.off>ASTRAY?null:place(size,this.improve(this.board),this.board.camera,this.follower.camera);
     }
+    /** How far away something round is when it stands on the table: where the line of sight to its foot meets that. What
+     *  is seen in a clear glass is the table behind it, and says that the glass is farther away than it is. For things
+     *  with a rim or a neck only: a shoe is as round, but lies on the floor. */
+    footed(c,drum){
+      const up=this.upward(c),{mask,width}=this.mask;if(!up)return null;const d=this.above.d,s=drum.start,[a,b]=this.body.axis,k=this.size.width/width;let low=-1/0,at=null;
+      // Its lowest place along the axis, close to the middle line.
+      const [x0,y0]=this.body.low||this.outline.point,half=Math.hypot(this.body.right[0]-this.body.left[0],this.body.right[1]-this.body.left[1])/2;
+      for(let i=0;i<mask.length;i++)if(mask[i]>0){const x=i%width*k,y=Math.floor(i/width)*k;if(Math.abs((x-x0)*b-(y-y0)*a)>.15*half)continue;const h=x*a+y*b;if(h>low){low=h;at=[x,y];}}
+      if(!at)return null;const f=this.map.f,ray=[(at[0]-this.size.width/2)/f,(at[1]-this.size.height/2)/f,1],on=dot(up,ray);if(on>-.1)return null;const table=d/on;
+      for(let i=1;i<8;i++){const uv=drum.lift(at[0]-i*.02*half*a,at[1]-i*.02*half*b,s);if(!uv)continue;const X=drum.point(uv),z=s[6]*X[0]+s[7]*X[1]+s[8]*X[2]+s[11];return z>0&&table>0?table/z:null;}
+      return null;
+    }
     /** Notice when the object itself is picked up: its print then goes somewhere else than its place in the room. */
     watchHand(r,room){
       if(!r?.valid||!room?.state||room.rough||this.map.shape.views<4||this.map.shape.sure)return;const p=this.outline.point,a=this.at(r,p),b=this.at({surface:room.surface,state:room.state},p),o=this.outline.box;if(!a||!b)return;
@@ -1381,7 +1399,7 @@
     /** Which way is up in the room, for the camera of the tapped picture: square to the floor or the table, when enough of
      *  that is seen, or null. */
     upward(c){
-      if(this.above?.map===this.map)return this.above.up;const size={...this.size,f:this.map.f},X=[];for(const p of this.map.X.values()){const q=see(c,p);if(q[2]>.05)X.push([q[0],q[1],q[2]]);}this.above={map:this.map,up:null};if(X.length<30)return null;
+      if(this.above?.map===this.map)return this.above.up;const size={...this.size,f:this.map.f},X=[];for(const p of this.map.X.values()){const q=see(c,p);if(q[2]>.05)X.push([q[0],q[1],q[2]]);}this.above={map:this.map,up:null,d:0};if(X.length<30)return null;
       const pick=X.length>500?X.filter((_,i)=>i%Math.ceil(X.length/500)===0):X;let seed=7,best=null;const any=()=>{seed=seed*16807%2147483647;return pick[seed%pick.length];};
       for(let i=0;i<220;i++){
         const a=any(),b=any(),e=any(),u=Surface.cross(b.map((v,k)=>v-a[k]),e.map((v,k)=>v-a[k])),l=Math.hypot(...u);if(!(l>1e-9))continue;let n=u.map(v=>v/l);if(n[1]>0)n=n.map(v=>-v);if(n[1]>-.35)continue;       // a phone is never held that far over
@@ -1389,7 +1407,7 @@
         const score=s-1.5*under;if(!best||score>best.score)best={score,s,under,n,d};       // nothing is below the floor
       }
       if(!best||best.s<Math.max(20,.2*pick.length)||best.under>.15*pick.length)return null;
-      return this.above.up=best.n;
+      this.above.d=best.d;return this.above.up=best.n;
     }
     /** Where a design fits on the surface: the straight part of a round thing, or a square that lies true on a flat side. */
     fitted(out){
@@ -1508,5 +1526,5 @@
     let c=0,s=0,n=0;pairs.forEach((q,i)=>{const x=q.a[0]-ax,y=q.a[1]-ay,u=q.b[0]-bx,v=q.b[1]-by;c+=w[i]*(x*u+y*v);s+=w[i]*(x*v-y*u);n+=w[i]*(x*x+y*y);});if(!(n>1e-6))return null;c/=n;s/=n;
     return [c,-s,bx-c*ax+s*ay,s,c,by-s*ax-c*ay];
   }
-  return {Follower,Mapper,Live,Look,place,roundness,rimOf,bottled,handled,turnedLike};
+  return {Follower,Mapper,Live,Look,place,roundness,rimOf,bottled,handled,turnedLike,oval,OVAL};
 });

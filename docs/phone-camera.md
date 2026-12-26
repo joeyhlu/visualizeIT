@@ -509,8 +509,51 @@ again with the first and the last of them, 8 with all three.
   largest jump on the mirror-like screen 25 to 5. Added after the full run, checked on 16 laptops and 5
   chairs: the distances stayed the same.
 
-Still failing: a black lid on black stone (about 35 pixels off from the start, 4 before this change), a lid seen almost from
+Still failing then: a black lid on black stone (about 35 pixels off from the start, 4 before this change), a lid seen almost from
 its edge, round and moulded chairs, clear glasses, some cameras, the loafer and one pair of boots.
+
+### Clear glasses, dark mugs, round seats and a black lid, 26 December 2026
+
+The things left over from the round above were looked at one by one. 160 clips were run with the final
+version, 156 have a score in both.
+
+| | version above: good, bad | now: good, bad |
+| --- | --- | --- |
+| All 156 | 59%, 18% | 60%, 18% |
+| 15 cups | 40%, 40% | 40%, 26% |
+| 22 chairs | 31%, 31% | 40%, 27% |
+| 19 laptops | 84%, 0% | 84%, 0% |
+| 20 shoes | 55%, 30% | 45%, 30% |
+| 21 cameras | 28%, 28% | 38%, 33% |
+
+So this repaired single objects, and the total is where it was. One run differs from the next by several
+points for each kind: seven clips that came out worse were run twice more with both versions, and there was no
+difference between the two.
+
+- **Black lid on black stone.** A line in the stone lies along the edge of the lid. An edge that runs on past
+  both corners of a rectangle now counts against it (`past`): 36 pixels off before, 3 now.
+- **Clear glass.** What is seen through it is the table behind, so it was placed too far away and the label
+  drifted off. Where its foot meets the table now says how far it is (`footed`), for things with a rim or a
+  neck only. 166 pixels off before, 20 to 37 now; by eye on the glass.
+- **Mug of dark glass.** Its rim is a little less clean than that of other mugs, and its handle hid that it is round.
+  Such a rim now counts too (`near`): 60 pixels off before, 13 to 51 in four runs now; by eye on the mug.
+- **Round seats.** They were taken for a barrel. An outline that is an ellipse all round is a flat disc
+  (`oval`). By eye the label lies flat and still on both that failed.
+- A first version of these repairs made a book and a laptop worse. The full run showed it, and both are
+  repaired. That is why all clips were run a second time.
+
+What this way of following cannot hold, and why:
+
+- **Boots, and shoes seen from all round.** The design lies on one side that is flat, bent or round. A shoe is
+  curved another way everywhere, and the tapped side turns away. Of the worst four, two slide to another part of the shoe.
+- **Cameras with many sides, or tapped at a thin edge.** The outline is the table or several sides at once.
+- **Shiny things on a plain ground in the first seconds.** Nothing stays the same from picture to picture, so
+  there is no place to hold on to until the room is known.
+- **A plain cushion on a stool.** It has no print, and its edges are round. Laying it level with the floor
+  was tried and made another chair worse, so it was taken out.
+
+For these the shape of the whole object would have to be measured, not one side of it. More tuning of the
+present way does not get there.
 
 ## Verification
 
