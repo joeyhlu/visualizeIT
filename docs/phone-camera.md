@@ -604,6 +604,21 @@ counted in pictures, and a slow phone took many seconds to get there.
   within a degree or so. Trying flat sides (`Look.score`) is written out as well. Until the shape is there, a label on
   a cup turns by a guess, so this shows on the first seconds of every walk round something curved.
 
+- **A hint for big swings** (`swung`). On a slow phone a shaking hand moves the picture up to a quarter of its width between
+  two pictures, further than corners can be followed. The two pictures are compared at an eighth of their size
+  first, and corners and print are looked for from there. Without swings, or on a fast phone, nothing changes.
+- **The outline gets more time.** Each part between two pictures lasts about twice as long as the picture took. With
+  single parts it took 3 to 6 seconds on a slow phone.
+
+Nine clips were shaken on purpose (swings of 4 to 5 degrees, with blur). Pixels are at a picture width of 1080, of 7 clips without two cups:
+
+| 9 shaken clips | before | now |
+| --- | --- | --- |
+| as fast as this computer, two runs now | 3 to 10 typical, 5 to 31 at the worst tenth, box not shown | 1 to 4 typical (one cup 12), 1 to 7 at the worst tenth (that cup 20) |
+| half as fast: label shown | 3 of 9 | 7 or 8 of 9 |
+
+The other two cups are still a weak spot when shaken, also at full speed. At half speed cups often sit wrong or get lost.
+
 On 20 harder clips the label now holds nearly as well at this computer's own speed as when every picture is
 worked on: 30% good against 35%, but 45% bad against 25%.
 

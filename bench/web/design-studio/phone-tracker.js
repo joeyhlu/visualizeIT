@@ -124,14 +124,15 @@
     }
 
     // ------------------------------------------------------------ steps
+    // `swing`, when set from outside, is about how far the whole picture went since the one before.
     follow(previous,next){
-      const {to,ok}=this.track(previous,next,this.chain.map(c=>c.at),this.window,3);
+      const {to,ok}=this.track(previous,next,this.chain.map(c=>c.at),this.window,3,this.swing);
       this.chain=this.chain.map((c,i)=>({from:c.from,at:to[i],ok:ok[i]&&alike(previous,next,c.at,to[i])>.6})).filter(c=>c.ok);
     }
     flow(previous,next){
       const view=this.nearest(this.state),{uvs,pixels}=this.visible(view,this.state);
       if(uvs.length<8)return null;
-      const {to,ok}=this.track(previous,next,pixels,this.window,3),keep=ok.map((v,i)=>v?i:-1).filter(i=>i>=0);
+      const {to,ok}=this.track(previous,next,pixels,this.window,3,this.swing),keep=ok.map((v,i)=>v?i:-1).filter(i=>i>=0);
       return keep.length<8?null:this.fit(keep.map(i=>uvs[i]),keep.map(i=>to[i]),this.state);
     }
     /** Steps 2 and 3. On success the state is final for this frame. */
@@ -382,9 +383,9 @@
         if(a.distance<64&&a.distance<.8*b.distance&&(index||view.marks[a.queryIdx])&&!used.has(a.trainIdx)){used.add(a.trainIdx);out.push([index?a.queryIdx:view.marks[a.queryIdx],now.keys[a.trainIdx]]);}}pair.delete();}
       m.delete();return out;
     }
-    track(a,b,points,window,levels){
+    track(a,b,points,window,levels,hint=null){
       if(!points.length)return {to:[],ok:[]};
-      const cv=this.cv,p=cv.matFromArray(points.length,1,cv.CV_32FC2,points.flat()),q=copy(cv,p),status=new cv.Mat(),err=new cv.Mat();
+      const cv=this.cv,p=cv.matFromArray(points.length,1,cv.CV_32FC2,points.flat()),q=hint?cv.matFromArray(points.length,1,cv.CV_32FC2,points.flatMap(([x,y])=>[x+hint[0],y+hint[1]])):copy(cv,p),status=new cv.Mat(),err=new cv.Mat();
       cv.calcOpticalFlowPyrLK(a,b,p,q,status,err,window,levels,this.criteria,cv.OPTFLOW_USE_INITIAL_FLOW,1e-4);
       const to=[],ok=[];for(let i=0;i<points.length;i++){const x=q.data32F[i*2],y=q.data32F[i*2+1];to.push([x,y]);ok.push(!!status.data[i]&&x>5&&y>5&&x<this.width-6&&y<this.height-6);}
       for(const o of [p,q,status,err])o.delete();return {to,ok};

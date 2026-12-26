@@ -76,7 +76,7 @@
       const image=even(this.cv,gray,this.width,this.height);this.n+=beats;this.beats=beats;this.turn++;this.gray=gray;
       const before=this.last;
       if(before&&this.live.length){
-        const from=this.live.map(l=>l.at),there=this.flow(before,image,from),back=this.flow(image,before,there.to,from,1);
+        const swing=this.swing=this.swung(image,beats),from=this.live.map(l=>l.at),there=this.flow(before,image,from,swing?from.map(([x,y])=>[x+swing[0],y+swing[1]]):undefined),back=this.flow(image,before,there.to,from,1);
         this.live=this.live.filter((l,i)=>{l.was=from[i];l.at=there.to[i];return there.ok[i]&&back.ok[i]&&Math.hypot(back.to[i][0]-from[i][0],back.to[i][1]-from[i][1])<.7;});
       }
       this.last=image;before?.delete();this.locate();
@@ -94,6 +94,15 @@
       const pace=this.pace;if(!fresh||!pace)return fresh?this.mark(image):null;
       if(!wanted&&this.live.length>=SCARCE&&!pace.may('key'))return null;
       this.most=pace.late>.5?FEWER:undefined;const since=pace.clock(),made=this.mark(image);pace.did('key',since);return made;
+    }
+    /** How far the whole picture went since the one before, [x,y] or null when that is little or unclear. On a slow phone a
+     *  shaking hand moves it further between two pictures than corners can be followed without a hint. */
+    swung(image,beats){
+      const cv=this.cv,S=8,w=Math.round(this.width/S),h=Math.round(this.height/S),a=Math.round(.3*w),b=Math.round(.25*h),was=this.tiny,now=this.tiny=new cv.Mat();
+      cv.resize(image,now,new cv.Size(w,h),0,0,cv.INTER_AREA);cv.GaussianBlur(now,now,new cv.Size(3,3),.8);
+      if(!was||beats<2){was?.delete();return null;}
+      const mid=was.roi(new cv.Rect(a,b,w-2*a,h-2*b)),fit=new cv.Mat();cv.matchTemplate(now,mid,fit,cv.TM_CCOEFF_NORMED);const m=cv.minMaxLoc(fit),still=fit.floatAt(b,a);for(const o of [was,mid,fit])o.delete();
+      const d=[(m.maxLoc.x-a)*S,(m.maxLoc.y-b)*S];return (m.maxVal>.6&&m.maxVal>still+.05||m.maxVal>.3&&m.maxVal>still+.2)&&Math.hypot(...d)>S?d:null;
     }
     /** How far corners went since they were picked, beyond what turning the camera from a to b explains. */
     beyondTurn(list,a,b){
@@ -233,7 +242,7 @@
       if(map.slab)for(const k of this.keys.slice(-3))if(k.camera)this.extend(k);
       if(first)this.guess=near||map.cameras.at(-1)[1];if(first)this.camera=null;else if(near&&this.camera)this.camera=near;this.locate();
     }
-    close(){for(const m of this.map?.marks||[])m.descriptors.delete();super.close();}
+    close(){this.tiny?.delete();for(const m of this.map?.marks||[])m.descriptors.delete();super.close();}
   }
 
   /** Compares what surrounds the tap with other key frames, for any surface it could lie on. The edges in the
@@ -825,7 +834,7 @@
   /** What the page talks to. Same calls and answers as phone-tracker.js.
    *  `send` hands work to the mapper: {type:'begin'|'forget'|'key'|'spot'|'tap'|'outline'|'reset', ...}. */
   class Live {
-    constructor(cv,send){this.cv=cv;this.send=send;this.print=new PhoneTracker.Tracker(cv);this.follower=null;this.corrected=0;this.based=null;this.lastAt=null;this.pace=new Pace();this.reset();}
+    constructor(cv,send){this.cv=cv;this.send=send;this.print=new PhoneTracker.Tracker(cv);this.follower=null;this.corrected=0;this.based=null;this.lastAt=null;this.pace=new Pace();this.swing=[0,0];this.reset();}
     reset(){this.follower?.close();this.follower=null;this.print.reset();this.map=null;this.clear();this.send({type:'reset'});}
     /** Forget the object, not the room. */
     clear(){this.glue?.close();this.grip?.close();this.tapped?.mat.delete();for(const q of this.film||[])q.image.mat.delete();Object.assign(this,{taking:null,newer:null,panel:null,reel:null,clearly:false,behind:false,unbent:false,loose:0,loosened:0,drawn:null,drew:null,grip:null,glue:null,ready:false,waited:0,shown:null,tried:null,outside:0,printed:undefined,lies:false,steadily:0,votesOff:0,tapped:null,film:null,stage:null,point:null,better:null,bends:false,outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,parted:0,wayward:0,apart:0,moved:false,gain:1,lean:[0,0],before:null,fit:null,body:null,drum:null,kept:null,where:null,doubt:0,steps:null,mean:null,left:false,tremble:0,trembles:false});}
@@ -845,7 +854,7 @@
     }
     start(frame){
       const {gray,width,height}=frame;this.room(width,height);this.tell(frame.timestamp);this.sharper(frame);this.print.reset();this.clear();if(this.map)this.map.shape=null;this.send({type:'forget'});
-      this.before=gray.slice();this.print.start(frame);this.follower.hold=null;this.step(gray,true);this.tapped=this.fine||this.whole();this.fine=null;this.home=this.follower.hold=this.follower.n;this.film=[];this.reel=[];this.point=frame.point?[frame.point.x*width,frame.point.y*height]:null;this.stage=new Map(this.follower.live.map(l=>[l.id,l.at]));this.stood=this.follower.camera&&{camera:this.follower.camera,serial:this.map.serial};return this.out=this.answer(null,'awaiting-mask');
+      this.before=gray.slice();this.print.start(frame);this.swing=[0,0];this.follower.hold=null;this.step(gray,true);this.tapped=this.fine||this.whole();this.fine=null;this.home=this.follower.hold=this.follower.n;this.film=[];this.reel=[];this.point=frame.point?[frame.point.x*width,frame.point.y*height]:null;this.stage=new Map(this.follower.live.map(l=>[l.id,l.at]));this.stood=this.follower.camera&&{camera:this.follower.camera,serial:this.map.serial};return this.out=this.answer(null,'awaiting-mask');
     }
     /** Until the outline is there: the surroundings of the tapped point, to be sent sharp. */
     trail(){
@@ -866,8 +875,8 @@
     }
     /** The outline of what was tapped, all at once. */
     setMask(data){for(this.taking=this.took(data);!this.more(););return this.out;}
-    /** The same in parts, so that the pictures that come meanwhile are still followed. more() does the next part and says whether that was the last. */
-    more(){const t=this.taking;if(t?.next().done&&this.taking===t){this.taking=null;const map=this.newer;this.newer=null;if(map)this.use(map);}return !this.taking;}
+    /** The same in parts, so that the pictures that come meanwhile are still followed. more() works on it for `least` milliseconds, or one part, and says whether that was the last. */
+    more(least=0){const t=this.taking,until=performance.now()+least;let step;do{step=t?.next();}while(step&&!step.done&&this.taking===t&&performance.now()<until);if(step?.done&&this.taking===t){this.taking=null;const map=this.newer;this.newer=null;if(map)this.use(map);}return !this.taking;}
     *took(data){
       // With a neck over straight sides it is a bottle, whatever else the outline took in.
       const clean=bottled(data.mask,data.width,data.point?[data.point.x*data.width,data.point.y*data.mask.length/data.width]:null);if(clean)data={...data,mask:clean};
@@ -888,14 +897,16 @@
       if(this.panel&&!this.outline.quad)this.outline.quad=this.panel.quad;r=this.print.result();const out=this.fitted(this.choose(r));this.out=out;if(this.first&&this.film?.length>6)yield;yield* this.replay(out);this.out=this.follower.n===this.home||this.follower.turn===this.seen?out:this.fitted(this.choose(this.print.result()));
     }
     update(frame){this.pace.begin();try{return this.updated(frame);}finally{this.pace.end();}}
+    /** Follow the print, which may have been left alone for a few pictures. */
+    printing(frame){this.print.swing=this.swing.some(v=>v)?this.swing:null;this.swing=[0,0];return this.print.update(frame);}
     updated(frame){
       if(!this.follower||this.home===null||frame.width!==this.size.width||frame.height!==this.size.height)return this.out=this.print.update(frame);
-      this.tell(frame.timestamp);this.sharper(frame);this.step(frame.gray,!!this.grip?.want);
-      if(!this.outline||this.taking){this.reel?.push({gray:frame.gray.slice(),live:this.follower.live.map(l=>({id:l.id,at:l.at})),key:this.keyed});if(this.reel?.length>30)this.reel.shift();this.trail();this.film?.push({image:this.fine||this.whole(),live:this.follower.live.map(l=>({id:l.id,at:l.at})),key:this.keyed});this.fine=null;if(this.film?.length>24)this.film=this.film.filter((q,i)=>{if(i%2||q.key!==null)return true;q.image.mat.delete();return false;});this.print.patient=this.pace.late>0;this.print.update(frame);return this.out=this.answer(null,'awaiting-mask');}
+      this.tell(frame.timestamp);this.sharper(frame);this.step(frame.gray,!!this.grip?.want);const by=this.follower.swing;if(by)this.swing=this.swing.map((v,i)=>v+by[i]);
+      if(!this.outline||this.taking){this.reel?.push({gray:frame.gray.slice(),live:this.follower.live.map(l=>({id:l.id,at:l.at})),key:this.keyed});if(this.reel?.length>30)this.reel.shift();this.trail();this.film?.push({image:this.fine||this.whole(),live:this.follower.live.map(l=>({id:l.id,at:l.at})),key:this.keyed});this.fine=null;if(this.film?.length>24)this.film=this.film.filter((q,i)=>{if(i%2||q.key!==null)return true;q.image.mat.delete();return false;});this.print.patient=this.pace.late>0;this.printing(frame);return this.out=this.answer(null,'awaiting-mask');}
       // Once the room carries the design, the print is only looked at now and then.
       const sure=this.scene();let r=null;
       const gripped=this.grip?.held>5&&!!this.follower.camera&&!!this.out?.valid&&(this.out.by!=='print'||!!sure);        // the look of the object itself says more than its print
-      if(!sure&&!gripped&&!(this.print.lost&&this.follower.map&&this.follower.turn%3)||!this.print.lost&&this.print.state&&(!gripped||this.follower.turn%4===0)){const since=this.pace.clock();this.print.patient=!this.pace.may('print');r=this.print.update(frame);if(!this.print.patient)this.pace.did('print',since);}
+      if(!sure&&!gripped&&!(this.print.lost&&this.follower.map&&this.follower.turn%3)||!this.print.lost&&this.print.state&&(!gripped||this.follower.turn%4===0)){const since=this.pace.clock();this.print.patient=!this.pace.may('print');r=this.printing(frame);if(!this.print.patient)this.pace.did('print',since);}
       if(r?.valid&&this.keyed!==null){const tap=this.at(r,this.outline.point);if(tap)this.send({type:'spot',n:this.keyed,tap});}
       const chosen=this.checked(this.choose(r,sure));if(chosen.valid&&['room','guess','nearby'].includes(chosen.by))this.keep(chosen);if(chosen.valid&&chosen.by==='print')this.printed=this.follower.n;const out=this.out=this.fitted(chosen);out.key=this.keyed;
       if(this.keyed!==null&&out.valid&&out.by!=='print'){const p=this.at(out,this.outline.point);if(p){(this.shown||=new Map()).set(this.keyed,p);if(this.shown.size>12)this.shown.delete(this.shown.keys().next().value);}}

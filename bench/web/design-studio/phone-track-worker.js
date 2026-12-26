@@ -1,12 +1,14 @@
 /* Runs the tracker away from the page, so the camera view stays smooth. */
 'use strict';
-const waiting=[];let tracker=null,live=null,port=null,outline=null;
+const waiting=[];let tracker=null,live=null,port=null,outline=null,last=0;
+const LEAST=50;                               // milliseconds
 const reply=(id,type,body={})=>self.postMessage({id,type,...body});
 const answer=(id,epoch,type)=>reply(id,'result',{epoch,result:tracker.result(),near:tracker.near?.()||null,ask:type==='outline'?null:tracker.ask?.()||null});
-/** Taking in an outline is long work: it is done in parts, with the pictures that come meanwhile in between. */
+/** Taking in an outline is long work: it is done in parts, with the pictures that come meanwhile in between.
+ *  Each gets about twice the time the last picture took: with less, a slow phone would show the design only after many seconds. */
 function part(){
   if(!outline)return;const {id,epoch}=outline;
-  try{if(live.more()){outline=null;answer(id,epoch,'mask');}else setTimeout(part);}
+  try{if(live.more(Math.max(LEAST,2*last))){outline=null;answer(id,epoch,'mask');}else setTimeout(part);}
   catch(error){outline=null;live.taking=null;failed(id,epoch,error);}
 }
 function failed(id,epoch,error){
@@ -21,7 +23,7 @@ function handle({id,type,...data}){
     else if(type==='start')tracker.start(data);
     else if(type==='mask'&&live){live.taking=live.took(data);outline={id,epoch:data.epoch};setTimeout(part);return;}
     else if(type==='mask')tracker.setMask(data);
-    else if(type==='update')tracker.update(data);
+    else if(type==='update'){const since=performance.now();tracker.update(data);last=performance.now()-since;}
     else if(type==='outline')tracker.outlined?.(data);
     else if(type==='forget')tracker.forget?tracker.forget():tracker.reset();
     else if(type==='reset')tracker.reset();

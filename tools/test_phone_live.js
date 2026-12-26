@@ -194,6 +194,9 @@ async function main(){
   // A slow phone: a third of the pictures, and the long jobs wait their turn.
   const slow=play(cv,L,{f:.8*H,frames:140,at:walk,every:3});say('Every third picture:',slow);
   assert(slow.length>14&&share(slow,12)>.8,'a slow phone holds the design as well');assert(slow.at(-1)<8);
+  // The same in a shaking hand: up to 85 pixels from one picture to the next, too far to follow a corner without a hint.
+  const shaken=play(cv,L,{f:.8*H,frames:140,at:(i,f)=>[...walk(i,f),.45*Math.sin(i/3.2)],every:4});say('Every fourth picture, shaken:',shaken);
+  assert(shaken.length>7&&share(shaken,14)>.8,'a slow phone holds it in a shaking hand');
 
   // Look away from the board and back.
   const away=play(cv,L,{f:.8*H,frames:130,at:(i,f)=>{const s=i<75?0:i<90?(i-75)/15:i<100?1:i<115?(115-i)/15:0;return [-.45+.0085*Math.min(i,75),f,2.6*s];}});say('Looking away:',away);
