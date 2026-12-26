@@ -497,6 +497,9 @@
       }
       const hit=p=>{const q=look.plane(p),t=(q.d-dot(q.n,e))/dot(q.n,v);return v.map((a,i)=>e[i]+a*t);};
       const tilt=1/f0(c0,v,depth);for(const k of [.8,.9,1,1.12,1.25])tries.push([tilt/k,0,0]);
+      // A round seat, or a plate, is as level as the floor or the table it stands on.
+      const floor=outline.disc&&all.length>=40?flatShape(all.map(q=>q[1]),all.map(()=>1),.015*depth):null;
+      if(floor?.share>.25){const level=[.8,.9,1,1.12,1.25].map(k=>look.numbers({n:floor.n,d:dot(floor.n,v.map((q,i)=>e[i]+q*depth*k))})).filter(p=>look.fine(p));if(level.length)tries.splice(0,tries.length,...level);}
       // Wherever the tapped spot is, it lies inside every outline of the object. Along the line of sight that leaves a
       // stretch, and the side that was tapped is where it begins.
       const inOutlines=X=>{let all=0,on=0;for(const q of views){const p=spot(size,q.camera,X);if(!p||p[0]<4||p[1]<4||p[0]>w-5||p[1]>h-5)continue;all++;const s=q.wide/w,t=q.mask.length/q.wide,r=2;let hit=false;for(const [x,y] of [[0,0],[r,0],[-r,0],[0,r],[0,-r]]){const i=Math.round((p[1]+y)*s),j=Math.round((p[0]+x)*s);if(i>=0&&j>=0&&i<t&&j<q.wide&&q.mask[i*q.wide+j]>0)hit=true;}if(hit)on++;}return all?on/all:1;};
@@ -517,7 +520,7 @@
       // A cup seen from above, or by its handle, may look round only from the other sides. A bowl does from all, but has no
       // straight part, and its print then says more than its outlines.
       const like=views.map(q=>q.like).filter(q=>q!==null),often=like.length>2&&!outline.bowl&&(outline.stands||outline.open)?median(like):0,sure=Math.max(outline.sure??.5,often>.8?often:0),boxy=median(views.map(q=>q.boxy)),even=median(views.map(q=>q.even)),up=this.standing(all,o,c0,near||depth,outline);
-      if(views[0].boxy>.03&&boxy>.06&&views.length>=2){
+      if(views[0].boxy>.03&&boxy>.06&&views.length>=2&&!outline.disc){
         const full={...outline,point:[px,py]},body=sure>ROUND&&!!outline.cup&&!outline.open;round=roundShape(size,views,full,(known?[.85,1,1.15]:[.65,.8,1,1.2,1.5]).map(q=>q*depth),up,body);
         if(known&&near&&(!round||round.off>1.5)){const again=roundShape(size,views,full,[.65,.8,1,1.2,1.5].map(q=>q*near),up,body);if(again&&(!round||again.off<round.off))round=again;}
         // How far the outlines disagree, as a share of the radius.
@@ -766,7 +769,7 @@
     constructor(cv,send){this.cv=cv;this.send=send;this.print=new PhoneTracker.Tracker(cv);this.follower=null;this.corrected=0;this.based=null;this.lastAt=null;this.reset();}
     reset(){this.follower?.close();this.follower=null;this.print.reset();this.map=null;this.clear();this.send({type:'reset'});}
     /** Forget the object, not the room. */
-    clear(){this.glue?.close();this.grip?.close();this.tapped?.mat.delete();for(const q of this.film||[])q.image.mat.delete();Object.assign(this,{panel:null,reel:null,clearly:false,grip:null,glue:null,ready:false,waited:0,shown:null,tried:null,outside:0,printed:undefined,lies:false,steadily:0,votesOff:0,tapped:null,film:null,stage:null,point:null,better:null,bends:false,outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,parted:0,wayward:0,apart:0,moved:false,gain:1,lean:[0,0],before:null,fit:null,body:null,drum:null,kept:null,where:null,doubt:0,steps:null,mean:null,left:false,tremble:0,trembles:false});}
+    clear(){this.glue?.close();this.grip?.close();this.tapped?.mat.delete();for(const q of this.film||[])q.image.mat.delete();Object.assign(this,{panel:null,reel:null,clearly:false,behind:false,grip:null,glue:null,ready:false,waited:0,shown:null,tried:null,outside:0,printed:undefined,lies:false,steadily:0,votesOff:0,tapped:null,film:null,stage:null,point:null,better:null,bends:false,outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,parted:0,wayward:0,apart:0,moved:false,gain:1,lean:[0,0],before:null,fit:null,body:null,drum:null,kept:null,where:null,doubt:0,steps:null,mean:null,left:false,tremble:0,trembles:false});}
     close(){this.clear();this.sharper({});this.follower?.close();this.follower=null;this.print.close();}
     /** Drop the object but stay in the room. */
     forget(){if(!this.follower)return this.reset();this.print.reset();this.clear();if(this.map)this.map.shape=null;this.send({type:'forget'});}
@@ -809,7 +812,7 @@
       if(round?.sure>ROUND&&!round.rim?.sure&&!Surface.bandOf(Surface.cylinderFrom({...this.size,...round}),data.mask,data.width))round={...round,sure:.5,bowl:true};
       const upright=round?.sure>ROUND?this.straight(round):null,stands=round?.sure>ROUND&&!upright?this.stance(data,round):null;if(upright)round=upright;else if(stands!==null)round={...round,read:round.tilt,tilt:stands,stood:true};const likely=round?.sure>ROUND?round.tilt:null;this.maybe=null;this.votes=0;
       const r=this.print.setMask({...data,likely,body:likely===null?null:round});if(!r.outline)return this.out=r;
-      this.outline=r.outline;this.outline.sure=round?round.sure:null;this.outline.bowl=!!round?.bowl;this.outline.cup=!!round?.rim||!!round?.neck;this.outline.stands=round&&[round.axis[0]*Math.cos(round.tilt),round.axis[1]*Math.cos(round.tilt),Math.sin(round.tilt)];this.body=likely!==null&&!r.outline.quad?round:null;if(!this.body&&round&&round.sure>.1&&!r.outline.quad&&Surface.bandOf(Surface.cylinderFrom({...this.size,...round}),data.mask,data.width))this.maybe=round;this.anchor={n:this.home,m:[1,0,0,0,1,0]};this.traced=[];this.scale=this.sat=this.leant=null;this.pin=this.spot=null;this.first=this.heft(data);r.outline.open=!!this.first?.cut;this.tones=this.shades(this.follower.keys.find(k=>k.n===this.home)?.image,data.mask,data.width);this.mask={mask:data.mask,width:data.width};
+      this.outline=r.outline;this.outline.sure=round?round.sure:null;this.outline.disc=disc;this.outline.bowl=!!round?.bowl;this.outline.cup=!!round?.rim||!!round?.neck;this.outline.stands=round&&[round.axis[0]*Math.cos(round.tilt),round.axis[1]*Math.cos(round.tilt),Math.sin(round.tilt)];this.body=likely!==null&&!r.outline.quad?round:null;if(!this.body&&round&&round.sure>.1&&!r.outline.quad&&Surface.bandOf(Surface.cylinderFrom({...this.size,...round}),data.mask,data.width))this.maybe=round;this.anchor={n:this.home,m:[1,0,0,0,1,0]};this.traced=[];this.scale=this.sat=this.leant=null;this.pin=this.spot=null;this.first=this.heft(data);r.outline.open=!!this.first?.cut;this.tones=this.shades(this.follower.keys.find(k=>k.n===this.home)?.image,data.mask,data.width);this.mask={mask:data.mask,width:data.width};
       // A design belongs on the side of a cup, not over its opening.
       const cup=this.body||this.maybe,rim=cup?.rim;this.rim=rim||null;
       // What was tapped is no opening: the seat of a chair can look like one.
@@ -896,7 +899,7 @@
     glued(out,flow){
       if(!this.grip)return;this.glue||=new PhoneGrip.Glue(this.grip);if(!out.valid||!out.surface)return this.glue.close();
       // The print seen through a glass goes another way than the glass: only the measured place counts.
-      if(this.clearly){this.glue.close();out.glue='through';out.held=false;return;}
+      if(this.clearly||this.behind){this.glue.close();out.glue='through';out.held=false;return;}
       out.flow=this.glue.step(this.fine||{mat:this.follower.last,x:0,y:0,k:1},out,flow||this.passed(out));out.glue=this.glue.info.by;out.held=!!out.grip&&this.grip.info?.n>=10;
     }
     /** A place that is not held by the look of the object can hop from one picture to the next, against all that moved
@@ -1358,7 +1361,7 @@
         if(drum){
           // The same, for something that looks round: its body at that distance.
           const turn=q=>[0,1,2].map(i=>c[i]*q[0]+c[3+i]*q[1]+c[6+i]*q[2]);
-          const foot=(this.body.rim||this.body.neck)&&this.footed(c,drum),stands=foot&&foot<.93*depth/(1-drum.radius)&&foot>.4*depth/(1-drum.radius)?foot:null;const stand=drum=>{const s=drum.start,far=stands||depth/(1-drum.radius);return {kind:'round',leans:!!this.map.shape,off,serial,map:this.map,few:all.length<30,from:this.anchor.n,camera:c,axis:this.body.axis,data:{P:turn([s[9],s[10],s[11]]).map((v,i)=>e[i]+v*far),d:turn([s[1],s[4],s[7]]),r:drum.radius*far,k:0}};};
+          const foot=(this.body.rim||this.body.neck)&&this.footed(c,drum),stands=foot&&foot<.93*depth/(1-drum.radius)&&foot>.4*depth/(1-drum.radius)?foot:null;this.behind=!!stands;const stand=drum=>{const s=drum.start,far=stands||depth/(1-drum.radius);return {kind:'round',leans:!!this.map.shape,off,serial,map:this.map,few:all.length<30,from:this.anchor.n,camera:c,axis:this.body.axis,data:{P:turn([s[9],s[10],s[11]]).map((v,i)=>e[i]+v*far),d:turn([s[1],s[4],s[7]]),r:drum.radius*far,k:0}};};
           this.board=stand(drum);
           // One outline says little about how far it leans. The way its print went says more, when that is clear.
           const seen=known===null&&first?this.traced.filter(q=>q.camera&&q.serial===serial):[];if(seen.length>2){

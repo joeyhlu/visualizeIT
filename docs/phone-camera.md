@@ -514,8 +514,8 @@ its edge, round and moulded chairs, clear glasses, some cameras, the loafer and 
 
 ### Clear glasses, dark mugs, round seats and a black lid, 26 December 2026
 
-The things left over from the round above were looked at one by one. 160 clips were run with the final
-version, 156 have a score in both.
+The things left over from the round above were looked at one by one. 160 clips were run, 156 have a score in
+both. Two repairs came after that run, see below.
 
 | | version above: good, bad | now: good, bad |
 | --- | --- | --- |
@@ -531,14 +531,21 @@ points for each kind: seven clips that came out worse were run twice more with b
 difference between the two.
 
 - **Black lid on black stone.** A line in the stone lies along the edge of the lid. An edge that runs on past
-  both corners of a rectangle now counts against it (`past`): 36 pixels off before, 3 now.
+  both corners of a rectangle now counts against it (`past`): 36 pixels off before, 3 now. The label
+  shows about a second later there than before.
 - **Clear glass.** What is seen through it is the table behind, so it was placed too far away and the label
   drifted off. Where its foot meets the table now says how far it is (`footed`), for things with a rim or a
-  neck only. 166 pixels off before, 20 to 37 now; by eye on the glass.
-- **Mug of dark glass.** Its rim is a little less clean than that of other mugs, and its handle hid that it is round.
-  Such a rim now counts too (`near`): 60 pixels off before, 13 to 51 in four runs now; by eye on the mug.
+  neck only. When that is much nearer than the print says, the label no longer turns with the print either
+  (`behind`). 166 pixels off before, 20 to 37 now; by eye it stands upright on the glass and goes round with it.
 - **Round seats.** They were taken for a barrel. An outline that is an ellipse all round is a flat disc
-  (`oval`). By eye the label lies flat and still on both that failed.
+  (`oval`), and it lies as level as the floor. By eye the label lies flat and stays on both that failed.
+- **Mug of dark glass.** Its rim is a little less clean than that of other mugs, and its handle hid that it is
+  round. Such a rim now counts too (`near`). It is better but not held: 60 pixels off before, 13 to 57 in eight
+  runs now, and by eye the label still slips sideways in most of them.
+- The turning label on the glass and the level seat were seen in the video, not in the scores, and repaired after the
+  full run. The 51 cups, bottles and chairs with a score were run again with them: 39% good, 25% bad (45%, 27% in the run
+  before, 41%, 31% with the version above). A bottle and two cups that came out worse were back at their old
+  values when run once more.
 - A first version of these repairs made a book and a laptop worse. The full run showed it, and both are
   repaired. That is why all clips were run a second time.
 
