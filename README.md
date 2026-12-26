@@ -86,7 +86,7 @@ Point a phone at a printed object, tap it and press **Use object**. The design s
 On Windows, double-click **[Start_VisualizeIT_Phone.bat](Start_VisualizeIT_Phone.bat)**. Elsewhere:
 
 ```
-pip install cryptography segno
+pip install cryptography segno numpy pillow
 python scripts/run_phone.py
 ```
 
