@@ -866,7 +866,7 @@
       if(!p.on&&!sure||!sure&&p.missed>LOST&&p.by==='flow')return out;
       if(!p.on&&this.byPrint(p,out,at,gray))return out;
       if(!p.on){p.on=true;p.since=++this.corrected;}
-      p.outline||={...this.outline,quad:p.quad};return Object.assign(this.answer(p.H,'tracking',{surface:{kind:'plane',...this.size}},'panel'),{outline:p.outline,corrected:p.since,gain:this.gain,lean:this.lean,ready:true,flow:null,held:true,glue:'panel'});
+      p.outline||={...this.outline,quad:p.quad};return Object.assign(this.answer(p.drawn(flow),'tracking',{surface:{kind:'plane',...this.size}},'panel'),{outline:p.outline,corrected:p.since,gain:this.gain,lean:this.lean,ready:true,flow:null,held:true,glue:'panel'});
     }
     /** Print is found more exactly than edges, so it leads as long as it goes where the edges go. What is seen in a screen soon does not. */
     byPrint(p,out,at,gray){

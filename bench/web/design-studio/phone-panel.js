@@ -82,6 +82,7 @@
   const HELD=.45;                  // the same while it is being followed
   const SIDES=5,FLAT=2.5;          // places it was seen from, and pixels it may be off a flat side then
   const LIKE=.55;                  // how much a side must look like it did
+  const PULL=.35,LEARN=.07;        // how much of what is left the drawing is moved to the edges in a picture, and is learnt of it
   const TOPS=3,NEAR=.05;           // places for a side that are looked at closely, and what one at the end of the reach loses
   const SAME=[1,0,0,0,1,0,0,0,1];
   const apply=(H,x,y)=>{const w=H[6]*x+H[7]*y+H[8];return w>1e-6?[(H[0]*x+H[1]*y+H[2])/w,(H[3]*x+H[4]*y+H[5])/w]:null;};
@@ -158,6 +159,15 @@
     original(gray){return this.sides.every(s=>{const was=s.was;s.was=s.first;const m=this.match(gray,s,this.H,1);s.was=was;return !m||m.like>=TRUE;});}
     /** Whether every side that is in the picture was found there. */
     whole(got){return got.each.every(v=>v===null||v>=HELD+.05);}
+    /** Where to draw it. The edges say where it is, but each time a little off to another side, and drawn like that it
+     *  trembles. How the picture around it moved, `flow`, is smooth but does not know how far away the panel is. So the
+     *  drawing goes with the picture and is drawn to the edges, and what the picture misses all the time is learnt. */
+    drawn(flow){
+      const now=this.corners();if(!now.every(Boolean))return this.H;
+      if(!flow||!this.calm){this.calm=now.map(p=>({at:p,v:[0,0]}));return this.H;}
+      this.calm=this.calm.map(({at:[x,y],v},i)=>{const to=[flow[0]*x+flow[1]*y+flow[2]+v[0],flow[3]*x+flow[4]*y+flow[5]+v[1]],r=[now[i][0]-to[0],now[i][1]-to[1]];return {at:to.map((q,k)=>q+PULL*r[k]),v:v.map((q,k)=>q+LEARN*Math.max(-2,Math.min(2,r[k])))};});
+      const q=this.calm.map(c=>c.at),H=Surface.quadMap(this.quad,q);if(H&&this.sound(H))return H;this.calm=null;return this.H;
+    }
     corners(H=this.H){return this.quad.map(([x,y])=>apply(H,x,y));}
     /** Whether it is still the same side of a rectangle, of a size that can be. */
     sound(H){

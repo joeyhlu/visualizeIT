@@ -501,11 +501,16 @@ again with the first and the last of them, 8 with all three.
 - The outline of a lid has round corners, so a rectangle may reach a little beyond it there.
 - A rectangle that is no flat side of the room is dropped (`bent`), such as the front of a lid with a
   line on the table behind it.
-- A flat thing taken for round at first is looked at again where the design came to lie. That kept the
-  label on a plain brown loafer (about 330 to 40 to 60 pixels).
+- A flat thing taken for round at first is looked at again where the design came to lie. The label on a
+  plain brown loafer no longer flies off (about 330 to 40 to 60 pixels), but it lies over the opening and
+  not on the toe that was tapped.
+- Drawn straight from its edges a panel trembled about twice as much as a printed book. The drawing now
+  goes with the picture and is drawn to the edges (`drawn`): .5 to .7 pixels before, .2 to .5 now, and the
+  largest jump on the mirror-like screen 25 to 5. Added after the full run, checked on 16 laptops and 5
+  chairs: the distances stayed the same.
 
 Still failing: a black lid on black stone (about 35 pixels off from the start, 4 before this change), a lid seen almost from
-its edge, round and moulded chairs, clear glasses, some cameras and one pair of boots.
+its edge, round and moulded chairs, clear glasses, some cameras, the loafer and one pair of boots.
 
 ## Verification
 
