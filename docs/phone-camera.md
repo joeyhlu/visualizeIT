@@ -622,6 +622,9 @@ The other two cups are still a weak spot when shaken, also at full speed. At hal
 On 20 harder clips the label now holds nearly as well at this computer's own speed as when every picture is
 worked on: 30% good against 35%, but 45% bad against 25%.
 
+26 harder steady clips at this computer's speed: 10 good and 12 bad now, 9 and 12 before, so apart from two cameras these
+are about the same. A clear glass mug holds in some runs and hangs off its side for about a second in others.
+
 ## Verification
 
 Focused commands:
