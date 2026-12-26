@@ -46,7 +46,7 @@
     }
 
     /** `mask` belongs to the tapped frame. `shape` is auto, flat or round. */
-    setMask({mask,width,height,point,shape='auto'}){
+    setMask({mask,width,height,point,shape='auto',likely=null,body=null}){
       if(!this.first)return this.fail('not-started');
       const cv=this.cv,big=new cv.Mat(height,width,cv.CV_8UC1),region=new cv.Mat();
       big.data.set(mask);cv.resize(big,region,new cv.Size(this.width,this.height),0,0,cv.INTER_AREA);cv.threshold(region,region,127,255,cv.THRESH_BINARY);big.delete();
@@ -54,12 +54,21 @@
       this.region=new Uint8Array(region.data);this.whole=this.region;
       const outline=describe(cv,region,point?[point.x*this.width,point.y*this.height]:null);region.delete();
       if(!outline){inner.delete();return this.fail('empty-mask');}
+      // The long direction of a mug runs aslant through its handle. `body` has the sides without it, and its true axis.
+      if(body&&!outline.quad){
+        const [a,b]=outline.axis=body.axis,m=[0,1].map(i=>(body.left[i]+body.right[i])/2),wide=Math.hypot(body.right[0]-body.left[0],body.right[1]-body.left[1])/2,k=(outline.point[0]-m[0])*a+(outline.point[1]-m[1])*b,q=[m[0]+k*a,m[1]+k*b];
+        // Most cups widen towards the top, so the width is taken where it was tapped, on the side without a handle.
+        const run=way=>{let n=0;for(;n<2*wide;n++){const x=Math.round(q[0]-way*n*b),y=Math.round(q[1]+way*n*a);if(x<0||y<0||x>=this.width||y>=this.height)return Infinity;if(!this.region[y*this.width+x])break;}return n-.5;},here=Math.min(run(-1),run(1)),half=body.rim&&here>.6*wide&&here<1.6*wide?here:wide;
+        outline.left=[q[0]-half*b,q[1]+half*a];outline.right=[q[0]+half*b,q[1]-half*a];outline.open=true;
+      }
       if(!outline.quad)outline.across=squareTo(cv,this.first,outline,this.region);
       this.outline=outline;this.forced=shape==='flat'?'plane':shape==='round'?'cylinder':null;
       this.choices=candidates(outline,this.width,this.height);
       const round=this.choices.filter(s=>s.kind==='cylinder');
       // Any object looks flat over a small movement, so start there and let its movement tell.
-      this.surface=this.forced==='cylinder'&&round.length?round[0]:this.choices[0];
+      // `likely` is a lean read from the outline of something that looks round: begin with that, and let the print decide.
+      const first=this.forced!=='plane'&&round.length&&Number.isFinite(likely)?leaning(outline,this.width,this.height,likely):null;if(first)this.choices.push(first);
+      this.surface=first||(this.forced==='cylinder'&&round.length?round[0]:this.choices[0]);
       this.settled=this.forced==='plane'||!round.length;
       const pixels=this.corners(this.first,inner,POINTS,5),view=this.describe(this.first,inner);inner.delete();
       this.views=[{gray:copy(cv,this.first),state:this.surface.start,pixels,...view}];

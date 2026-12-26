@@ -25,19 +25,21 @@
   class Scene {
     constructor(cv,{width,height}){
       Object.assign(this,{cv,width,height,cx:width/2,cy:height/2,long:Math.max(width,height),f:Surface.FOCAL*Math.max(width,height),
-        belief:1,frames:[],keys:[],tracks:[],live:[],last:null,cameras:null});   // belief: how firmly to expect a usual lens
+        belief:1,slip:REACH,frames:[],keys:[],tracks:[],live:[],last:null,cameras:null});   // belief: how firmly to expect a usual lens
       this.window=new cv.Size(17,17);this.none=new cv.Mat();
       this.criteria=new cv.TermCriteria(cv.TermCriteria_EPS+cv.TermCriteria_COUNT,20,.02);
       this.orb=new cv.ORB(900,1.25,6,15,0,2,cv.ORB_HARRIS_SCORE,31,10);this.matcher=new cv.BFMatcher(cv.NORM_HAMMING,false);
     }
-    close(){this.last?.delete();for(const k of this.keys){k.image.delete();k.descriptors.delete();}for(const o of [this.none,this.orb,this.matcher])o.delete();this.keys=[];this.last=null;}
+    /** Lets go of a key frame's pictures. */
+    release(k){k.image.delete();k.descriptors.delete();for(const s of k.small||[])s.image.delete();k.small=null;}
+    close(){this.last?.delete();for(const k of this.keys)this.release(k);for(const o of [this.none,this.orb,this.matcher])o.delete();this.keys=[];this.last=null;}
 
     // ------------------------------------------------------------ following corners
     /** Frames must come in order. */
     add(gray){
       const cv=this.cv,image=new cv.Mat(this.height,this.width,cv.CV_8UC1);image.data.set(gray);
       if(this.last&&this.live.length){
-        const from=this.live.map(l=>l.at),there=this.flow(this.last,image,from),back=this.flow(image,this.last,there.to,from);
+        const from=this.live.map(l=>l.at),there=this.flow(this.last,image,from),back=this.flow(image,this.last,there.to,from,1);
         this.live=this.live.filter((l,i)=>{l.at=there.to[i];return there.ok[i]&&back.ok[i]&&Math.hypot(back.to[i][0]-from[i][0],back.to[i][1]-from[i][1])<.7;});
       }
       const n=this.frames.length,key=this.keys.at(-1);
@@ -70,10 +72,11 @@
       const copy=new cv.Mat();image.copyTo(copy);
       this.keys.push({n,image:copy,count:this.live.length,sharp,spots,descriptors,camera:null});
     }
-    flow(a,b,points,guess=points){
+    /** `deep`: how many times the pictures are halved, so that far jumps are found. Checking a jump starts from the answer and needs little. */
+    flow(a,b,points,guess=points,deep=3){
       if(!points.length)return {to:[],ok:[]};
       const cv=this.cv,p=cv.matFromArray(points.length,1,cv.CV_32FC2,points.flat()),q=cv.matFromArray(points.length,1,cv.CV_32FC2,guess.flat()),status=new cv.Mat(),err=new cv.Mat();
-      cv.calcOpticalFlowPyrLK(a,b,p,q,status,err,this.window,3,this.criteria,cv.OPTFLOW_USE_INITIAL_FLOW,1e-4);
+      cv.calcOpticalFlowPyrLK(a,b,p,q,status,err,this.window,deep,this.criteria,cv.OPTFLOW_USE_INITIAL_FLOW,1e-4);
       const to=[],ok=[];for(let i=0;i<points.length;i++){const x=q.data32F[i*2],y=q.data32F[i*2+1];to.push([x,y]);ok.push(!!status.data[i]&&x>4&&y>4&&x<this.width-5&&y<this.height-5);}
       for(const o of [p,q,status,err])o.delete();return {to,ok};
     }
@@ -99,7 +102,7 @@
       for(let next;(next=this.next());)next.camera=next.found;
       this.cameras=this.frames.map((_,n)=>this.place(n));
       bridgeGaps(this.cameras);
-      const off=[];for(const t of this.tracks)if(t.X)for(const [k,p] of t.seen)if(this.keys[k].camera){const e=this.error(this.keys[k].camera,t.X,p);if(e<REACH)off.push(e);}
+      const off=[];for(const t of this.tracks)if(t.X)for(const [k,p] of t.seen)if(this.keys[k].camera){const e=this.error(this.keys[k].camera,t.X,p);if(e<this.slip)off.push(e);}
       return {placed:this.cameras.filter(Boolean).length,frames:this.frames.length,keys:this.keys.length,points:this.tracks.filter(t=>t.X).length,error:median(off),f:this.f/this.long};
     }
     /** Add key frames one at a time to the ones that are placed. */
@@ -119,7 +122,7 @@
     thin(){
       while(this.keys.length>MOST_KEYS){
         const keep=this.keys.map((k,i)=>i%2===0),to=[];let c=0;keep.forEach((v,i)=>{to[i]=v?c++:-1;});
-        this.keys=this.keys.filter((k,i)=>{if(!keep[i]){k.image.delete();k.descriptors.delete();}return keep[i];});
+        this.keys=this.keys.filter((k,i)=>{if(!keep[i])this.release(k);return keep[i];});
         for(const t of this.tracks)t.seen=new Map([...t.seen].filter(([k])=>keep[k]).map(([k,p])=>[to[k],p]));
       }
     }
@@ -233,13 +236,13 @@
         // One bad sighting should not cost the whole point.
         for(let tries=0;tries<3&&rays.length>1;tries++){
           const X=meet(rays);if(!X)break;const off=rays.map(([c,,p])=>this.error(c,X,p)),most=Math.max(...off);
-          if(most<REACH+slack*4){t.X=X;if(this.angle(t)<(slack?.008:.025))t.X=null;break;}
+          if(most<this.slip+slack*4){t.X=X;if(this.angle(t)<(slack?.008:.025))t.X=null;break;}
           if(rays.length<4)break;rays.splice(off.indexOf(most),1);
         }
       }
     }
-    prune(){for(const t of this.tracks)if(t.X){for(const [k,p] of t.seen){const c=this.keys[k].camera;if(c&&this.error(c,t.X,p)>2*REACH)t.seen.delete(k);}
-      const good=[...t.seen].filter(([k,p])=>this.keys[k].camera&&this.error(this.keys[k].camera,t.X,p)<REACH).length;if(good<2)t.X=null;}}
+    prune(){for(const t of this.tracks)if(t.X){for(const [k,p] of t.seen){const c=this.keys[k].camera;if(c&&this.error(c,t.X,p)>2*this.slip)t.seen.delete(k);}
+      const good=[...t.seen].filter(([k,p])=>this.keys[k].camera&&this.error(this.keys[k].camera,t.X,p)<this.slip).length;if(good<2)t.X=null;}}
     /** The key frame that already sees most placed points. */
     next(){
       const order=this.keys.map((key,k)=>({key,k,...(key.camera?{X:[]}:this.seen(k))})).filter(o=>!o.key.camera&&o.X.length>=LEAST).sort((a,b)=>b.X.length-a.X.length);
@@ -252,11 +255,11 @@
     /** Camera from points and where they are seen, or null when too few agree. */
     pose({X,p},start,least=LEAST){
       if(X.length<least)return null;
-      const good=c=>{let n=0;for(let i=0;i<X.length;i++)if(this.error(c,X[i],p[i])<REACH)n++;return n;};
-      let c=start&&this.polish(X,p,start,[30,12,6,4,3]),n=c?good(c):0;
+      const wide=this.slip/REACH,good=c=>{let n=0;for(let i=0;i<X.length;i++)if(this.error(c,X[i],p[i])<this.slip)n++;return n;};
+      let c=start&&this.polish(X,p,start,[30,12,6,4,3].map(v=>v*wide)),n=c?good(c):0;
       if(n<.6*X.length){
         const cv=this.cv,A=cv.matFromArray(X.length,1,cv.CV_32FC3,X.flat()),B=cv.matFromArray(X.length,1,cv.CV_32FC2,p.flatMap(q=>[q[0],q[1]])),K=cv.matFromArray(3,3,cv.CV_64F,[this.f,0,this.cx,0,this.f,this.cy,0,0,1]),D=new cv.Mat(),r=new cv.Mat(),t=new cv.Mat(),l=new cv.Mat();
-        try{if(cv.solvePnPRansac(A,B,K,D,r,t,false,300,5,.99,l,cv.SOLVEPNP_EPNP)){const d=this.polish(X,p,[...rotation(Array.from(r.data64F)),...t.data64F],[12,6,4,3]),m=d?good(d):0;if(m>n){c=d;n=m;}}}catch(error){/* degenerate points */}
+        try{if(cv.solvePnPRansac(A,B,K,D,r,t,false,300,5,.99,l,cv.SOLVEPNP_EPNP)){const d=this.polish(X,p,[...rotation(Array.from(r.data64F)),...t.data64F],[12,6,4,3].map(v=>v*wide)),m=d?good(d):0;if(m>n){c=d;n=m;}}}catch(error){/* degenerate points */}
         for(const o of [A,B,K,D,r,t,l])o.delete();
       }
       return n>=Math.max(least,.3*X.length)?c:null;
@@ -279,14 +282,14 @@
     adjust(rounds,focal=true){
       const cams=[];this.keys.forEach((k,i)=>{if(k.camera)cams.push(i);});if(cams.length<2)return;
       // Runs beside the camera on phones, so everything sits in flat arrays that are used again each round.
-      const slot=new Map(cams.map((k,i)=>[k,i])),C=cams.length,m=C*6+1,F=m-1,points=this.tracks.filter(t=>t.X),N=points.length,at=new Int32Array(N+1),who=[],px=[],py=[],{cx,cy}=this;
+      const slot=new Map(cams.map((k,i)=>[k,i])),C=cams.length,m=C*6+1,F=m-1,points=this.tracks.filter(t=>t.X),N=points.length,soft=4*(this.slip/REACH)**2,at=new Int32Array(N+1),who=[],px=[],py=[],{cx,cy}=this;
       points.forEach((t,i)=>{for(const [k,p] of t.seen){const c=slot.get(k);if(c!==undefined){who.push(c);px.push(p[0]);py.push(p[1]);}}at[i+1]=who.length;});
       const O=who.length,L=new Float64Array(O*18),l=new Float64Array(O*3),V=new Float64Array(N*9),h=new Float64Array(N*3),Q=new Float64Array(N*9),fine=new Uint8Array(N),ok=new Uint8Array(O),S=new Float64Array(m*m),g=new Float64Array(m),M=new Float64Array(m*m),b=new Float64Array(m),u=new Float64Array(6),v=new Float64Array(6),A=new Float64Array(3),B=new Float64Array(3),y=new Float64Array(18),lf=new Float64Array(3);
       let cs=Float64Array.from(cams.flatMap(k=>this.keys[k].camera)),Xs=Float64Array.from(points.flatMap(t=>t.X)),nX=new Float64Array(N*3),f=this.f,lambda=1e-4;
       const total=(cs,Xs,f)=>{
         let s=0;for(let i=0;i<N;i++){const X=Xs[i*3],Y=Xs[i*3+1],Z=Xs[i*3+2];for(let j=at[i];j<at[i+1];j++){
-          const c=who[j]*12,z=cs[c+6]*X+cs[c+7]*Y+cs[c+8]*Z+cs[c+11];if(z<1e-3){s+=4;continue;}
-          const a=f*(cs[c]*X+cs[c+1]*Y+cs[c+2]*Z+cs[c+9])/z+cx-px[j],b=f*(cs[c+3]*X+cs[c+4]*Y+cs[c+5]*Z+cs[c+10])/z+cy-py[j],e=a*a+b*b;s+=e/(1+e/4);}}
+          const c=who[j]*12,z=cs[c+6]*X+cs[c+7]*Y+cs[c+8]*Z+cs[c+11];if(z<1e-3){s+=soft;continue;}
+          const a=f*(cs[c]*X+cs[c+1]*Y+cs[c+2]*Z+cs[c+9])/z+cx-px[j],b=f*(cs[c+3]*X+cs[c+4]*Y+cs[c+5]*Z+cs[c+10])/z+cy-py[j],e=a*a+b*b;s+=e/(1+e/soft);}}
         return s+PRIOR(f,this.long,N*this.belief);
       };
       let now=total(cs,Xs,f);
@@ -294,7 +297,7 @@
         S.fill(0);g.fill(0);L.fill(0);l.fill(0);V.fill(0);h.fill(0);ok.fill(0);
         for(let i=0;i<N;i++){const X=Xs[i*3],Y=Xs[i*3+1],Z=Xs[i*3+2],i3=i*3,i9=i*9;for(let j=at[i];j<at[i+1];j++){
           const c=who[j]*12,z=cs[c+6]*X+cs[c+7]*Y+cs[c+8]*Z+cs[c+11];if(z<1e-3)continue;ok[j]=1;
-          const x=cs[c]*X+cs[c+1]*Y+cs[c+2]*Z+cs[c+9],w1=cs[c+3]*X+cs[c+4]*Y+cs[c+5]*Z+cs[c+10],iz=1/z,uf=x*iz,vf=w1*iz,ex=px[j]-f*uf-cx,ey=py[j]-f*vf-cy,q=1+(ex*ex+ey*ey)/4,w=1/(q*q),o=who[j]*6;
+          const x=cs[c]*X+cs[c+1]*Y+cs[c+2]*Z+cs[c+9],w1=cs[c+3]*X+cs[c+4]*Y+cs[c+5]*Z+cs[c+10],iz=1/z,uf=x*iz,vf=w1*iz,ex=px[j]-f*uf-cx,ey=py[j]-f*vf-cy,q=1+(ex*ex+ey*ey)/soft,w=1/(q*q),o=who[j]*6;
           u[0]=-f*uf*vf;u[1]=f*(1+uf*uf);u[2]=-f*vf;u[3]=f*iz;u[4]=0;u[5]=-f*uf*iz;v[0]=-f*(1+vf*vf);v[1]=f*uf*vf;v[2]=f*uf;v[3]=0;v[4]=f*iz;v[5]=-f*vf*iz;
           for(let k=0;k<3;k++){A[k]=f*iz*(cs[c+k]-uf*cs[c+6+k]);B[k]=f*iz*(cs[c+3+k]-vf*cs[c+6+k]);}
           for(let r=0;r<6;r++){const a=w*u[r],b=w*v[r],row=(o+r)*m+o;for(let k=r;k<6;k++)S[row+k]+=a*u[k]+b*v[k];S[(o+r)*m+F]+=a*uf+b*vf;g[o+r]+=a*ex+b*ey;for(let k=0;k<3;k++)L[j*18+r*3+k]=a*A[k]+b*B[k];}
@@ -381,8 +384,9 @@
 
   /** Fit a round object to its outlines. Lines of sight along an outline touch it, so all pass its axis at
    *  one radius. This needs no print at all. `views` are {camera,mask,wide}; views[0] is the tapped one.
-   *  `standing`: the direction of the axis, when it is known to stand on a table. */
-  function roundShape(size,views,{point,left,right,axis},depth,standing=null){
+   *  `standing`: the direction of the axis, when it is known to stand on a table. `sides`: `left` and `right` are known to
+   *  be the sides of the body itself. A body around a mug and its handle fits the outlines as well, but not those two. */
+  function roundShape(size,views,{point,left,right,axis},depth,standing=null,sides=false){
     const c0=views[0].camera,o0=eye(c0),middle=beam(size,c0,point),half=Math.hypot(right[0]-left[0],right[1]-left[1])/2/size.f,out=[];
     const inPicture=(x,y,z)=>[0,1,2].map(k=>c0[k]*x+c0[3+k]*y+c0[6+k]*z);
     /** Lines of sight touching either side of the object near the tapped height. */
@@ -397,10 +401,12 @@
       });
       return rays;
     };
+    const body=sides?[left,right].map(p=>({o:o0,v:beam(size,c0,p),view:0})):[];
     const measure=(s,rays,limit)=>{
+      const miss=(t,z)=>{const n=cross(t.v,s.d),l=Math.hypot(...n)||1e-9;return (Math.abs(dot(plus(s.P,t.o,-1),n))/l-s.r-s.k*height(s,t.o,t.v)/Math.hypot(1,s.k))*size.f/z;};
       const r=new Float64Array(rays.length);
-      rays.forEach((t,i)=>{const n=cross(t.v,s.d),l=Math.hypot(...n)||1e-9,e=(Math.abs(dot(plus(s.P,t.o,-1),n))/l-s.r-s.k*height(s,t.o,t.v)/Math.hypot(1,s.k))*size.f/t.z,l2=e>0?limit:limit*inward;r[i]=e/Math.sqrt(1+e*e/(l2*l2));});if(!standing||limit>1e5)return r;
-      const hold=Math.sqrt(rays.length)*15,out=new Float64Array(rays.length+3);out.set(r);out.set(cross(s.d,standing).map(v=>v*hold),rays.length);return out;
+      rays.forEach((t,i)=>{const e=miss(t,t.z),l2=e>0?limit:limit*inward;r[i]=e/Math.sqrt(1+e*e/(l2*l2));});if(!standing&&!sides||limit>1e5)return r;
+      const hold=Math.sqrt(rays.length)*15,z=see(c0,s.P)[2],more=[...standing?cross(s.d,standing).map(v=>v*hold):[],...body.map(t=>miss(t,z)*Math.sqrt(rays.length)*.3)],out=new Float64Array(rays.length+more.length);out.set(r);out.set(more,rays.length);return out;
     };
     const sum=r=>r.reduce((a,v)=>a+v*v,0),sideways=inPicture((right[0]-left[0])/size.f/half/2,(right[1]-left[1])/size.f/half/2,0);
     // A handle makes one side of the outline stick out. When no plain fit is good, start from a narrower
@@ -448,7 +454,7 @@
     const on=[c0[0]*y[0]+c0[1]*y[1]+c0[2]*y[2],c0[3]*y[0]+c0[4]*y[1]+c0[5]*y[2]];if(on[0]*down[0]+on[1]*down[1]<0){y=y.map(v=>-v);flip=-1;}
     const away=plus(s.P,o,-1),z=unit(plus(away,y,-dot(away,y))),x=cross(y,z),B=[x[0],y[0],z[0],x[1],y[1],z[1],x[2],y[2],z[2]];
     const states=cameras.map(c=>c&&[...multiply(c,B),...see(c,s.P).map(v=>v/far)]);
-    return {surface:{kind:'cylinder',width:size.width,height:size.height,focal:size.f,radius:s.r/far,taper:flip*s.k,tilt:0,start:states[tapped]},states:states.map(v=>v&&v[11]>.02?v:null)};
+    return {surface:{kind:'cylinder',width:size.width,height:size.height,focal:size.f,radius:s.r/far,taper:flip*s.k,...(s.c?{swell:s.c*far}:{}),tilt:0,start:states[tapped]},states:states.map(v=>v&&v[11]>.02?v:null)};
   }
 
   /** Flat side through `points` (world), preferring those near `tap`. Returns {n,d,share} with n·X = d. */

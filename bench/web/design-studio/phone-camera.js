@@ -5,7 +5,7 @@
     constructor(){this.worker=null;this.pending=null;this.serial=0;this.ready=false;}
     initialize(epoch){this.close();this.worker=new Worker('phone-segment-worker.js');const worker=this.worker;worker.onmessage=({data})=>{if(this.worker!==worker)return;const pending=this.pending;if(!pending||data.id!==pending.id||data.epoch!==pending.epoch)return;clearTimeout(pending.timer);this.pending=null;if(data.type==='error')pending.reject(Error(data.error));else{if(data.type==='ready')this.ready=true;pending.resolve(data);}};worker.onerror=()=>{if(this.worker===worker)this.fail(Error('The local selection worker could not run.'));};return this.request('initialize',{epoch},60000);}
     request(type,payload,timeout=20000,transfer=[]){if(!this.worker)return Promise.reject(Error('Automatic selection is unavailable.'));if(this.pending)return Promise.reject(Error('A selection request is already running.'));return new Promise((resolve,reject)=>{const id=++this.serial;const timer=setTimeout(()=>this.fail(Error('Local selection timed out. Clear the selection to retry.')),timeout);this.pending={id,epoch:payload.epoch,timer,resolve,reject};try{this.worker.postMessage({id,type,...payload},transfer);}catch(error){this.fail(error);}});}
-    process(image,tag,strokes){return this.request('process',{image,tag,epoch:tag.epoch,strokes},20000,[image]);}
+    process(image,tag,strokes,tap=false){return this.request('process',{image,tag,tap,epoch:tag.epoch,strokes},20000,[image]);}
     reset(epoch){this.close();return this.initialize(epoch);}
     fail(error){const pending=this.pending;this.pending=null;if(pending){clearTimeout(pending.timer);pending.reject(error);}this.worker?.terminate();this.worker=null;this.ready=false;}
     close(){this.fail(Error('Selection cancelled.'));}
@@ -34,7 +34,7 @@
   const QUALITY_GATES=Object.freeze({freshMs:FRESH_MS,sourceMaxEdge:DISPLAY_EDGE,trackerMaxEdge:TRACK_EDGE,startupWatchdogMs:1500,tickIntervalMs:30});
   // The tracker gives up only for these; anything else it recovers from by itself.
   const FATAL=new Set(['insufficient-features','empty-mask','not-started','dimension-change']);
-  let stream=null,animation=null,busy=false,facing='environment',runtime='idle',hover={x:.5,y:.5},sourceTimestamp=0,sourceIdentity=null,lastTick=0,sourceOrientation='',trackingResult=null,trackingLost=false,searching=false,painter=null,placed=null,artBounds=undefined,grabbed=null,grabbedAt=0,candidateReady=false,cameraStalled=false;
+  let stream=null,animation=null,busy=false,facing='environment',runtime='idle',hover={x:.5,y:.5},sourceTimestamp=0,sourceIdentity=null,lastTick=0,sourceOrientation='',trackingResult=null,trackingLost=false,searching=false,painter=null,placed=null,settle=null,placedSerial=0,lamp=null,artBounds=undefined,grabbed=null,grabbedAt=0,candidateReady=false,cameraStalled=false;
   let decodedCallback=null,decodedSerial=0,decodedArrival=0,useDecodedCallback=false,counterSupported=false;
   let cameraGeneration=0;
   let renderMode='raw',cameraStarted=0,acceptedFrames=0,rejectedFrame='not-started',captureError=null,selectionError=null;
@@ -52,7 +52,7 @@
   // In-memory only, numeric/short-state entries. No images, masks, device IDs, storage or network.
   const traceLog=[];
   const inspector={open:false,mode:'rotate',rotationX:0,rotationY:0,scale:1,panX:0,panY:0},pointers=new Map();
-  let recipe={...DesignEngine.DEFAULT,colors:[...DesignEngine.DEFAULT.colors]},placement={x:0,y:0,scale:100,rotation:0,opacity:92};
+  let recipe={...DesignEngine.DEFAULT,colors:[...DesignEngine.DEFAULT.colors]},placement={x:0,y:0,scale:100,rotation:0,opacity:100};
   const imports=new G.ImportGate(new G.WorkToken(),{document});
   const animator=new G.EntranceAnimator($('artwork-entrance'),{window:root,onSettled:()=>ui()});
   let releaseKeyboard=G.bindKeyboardInset(root,document.documentElement);
@@ -379,11 +379,21 @@
     acceptedFrames++;rejectedFrame=null;setRenderMode('synchronized');
   }
   function readFrame(timestamp){const frame=grab(timestamp);if(!frame)return false;commit(frame);return true;}
-  function trackingFrame(canvas,timestamp){
+  /** The surroundings of the design, twice as sharp as the rest: a slide shows there first. */
+  const SHARP=2,SHARPEST=440;let sharpCanvas=null;
+  function sharpPart(canvas,near,most=SHARPEST){
+    if(!near)return null;const {width,height}=tracking,k=Math.min(SHARP,most/Math.max(near.width,near.height),canvas.width/width);if(k<1.1)return null;
+    const w=Math.round(near.width*k),h=Math.round(near.height*k),c=sharpCanvas||=document.createElement('canvas');if(c.width<w)c.width=w;if(c.height<h)c.height=h;
+    const x=c.getContext('2d',{willReadFrequently:true}),p=canvas.width/width,q=canvas.height/height;x.drawImage(canvas,near.x*p,near.y*q,w/k*p,h/k*q,0,0,w,h);return {gray:greyOf(x.getImageData(0,0,w,h).data),width:w,height:h,x:near.x,y:near.y,k};
+  }
+  function around({x,y}){
+    const {width:w,height:h}=tracking,r=.27*Math.max(w,h),a=Math.max(0,Math.round(x*w-r)),b=Math.max(0,Math.round(y*h-r));return {x:a,y:b,width:Math.min(w,Math.round(x*w+r))-a,height:Math.min(h,Math.round(y*h+r))-b};
+  }
+  function greyOf(rgba){const gray=new Uint8Array(rgba.length/4);for(let i=0,j=0;i<gray.length;i++,j+=4)gray[i]=(rgba[j]*77+rgba[j+1]*150+rgba[j+2]*29)>>8;return gray;}
+  function trackingFrame(canvas,timestamp,near=null,most){
     const start=performance.now(),{width,height}=tracking;trackingContext.drawImage(canvas,0,0,width,height);
-    const rgba=trackingContext.getImageData(0,0,width,height).data,gray=new Uint8Array(width*height);
-    for(let i=0,j=0;i<gray.length;i++,j+=4)gray[i]=(rgba[j]*77+rgba[j+1]*150+rgba[j+2]*29)>>8;
-    timings.readbackMs=ms(performance.now()-start);return {gray,width,height,timestamp};
+    const gray=greyOf(trackingContext.getImageData(0,0,width,height).data),fine=sharpPart(canvas,near,most);
+    timings.readbackMs=ms(performance.now()-start);return {gray,width,height,timestamp,fine};
   }
   /** Keep a small picture of a key frame: the tracker may ask for the object's outline in it. */
   function keep(n,canvas){
@@ -414,7 +424,7 @@
   /** Follow the object into this frame. The frame is shown together with its own answer, so a design never trails its object. */
   function track(frame){
     const epoch=state.epoch;
-    tracker.update(trackingFrame(held,frame.timestamp)).then(result=>{
+    tracker.update(trackingFrame(held,frame.timestamp,tracker.near)).then(result=>{
       if(!result||epoch!==state.epoch||state.phase!=='live')return;
       timings.trackerMs=ms(result.ms);keep(result.key,held);
       if(result.valid&&state.mask){if(sourceTimestamp!==frame.timestamp)commit(frame,'held');}
@@ -436,16 +446,22 @@
     ctx.clearRect(0,0,scene.width,scene.height);if(!sourceTimestamp)return;ctx.drawImage(source,0,0);
     // Only a frame with its own valid position draws anything: no stale outline or design.
     if(freshResult()&&candidateReady){
-      const {surface:shape,state:where,gain}=trackingResult,w=tracking.width,h=tracking.height;
+      const {surface:shape,state:where,gain,lean}=trackingResult,w=tracking.width,h=tracking.height;
       if(!painter||painter.lost)dress();
       // The shape is measured better as more sides are seen.
-      if(!placed||placed.outline.key!==state.frame.frameId||(placed.surface.spec!==shape&&String(Object.values(placed.surface.spec))!==String(Object.values(shape))))
-        placed=new Overlay.Placement(root.PhoneSurface.fromSpec(shape),{...trackingResult.outline,key:state.frame.frameId});
-      painter.begin(scene.width,scene.height);
-      if(confirmed&&appliedByUser)painter.draw('design',Overlay.designMesh(placed,where,w,h,placement,artBounds),{mask:'mask',light:gain,opacity:placement.opacity/100});
+      if(!placed||placed.outline.key!==state.frame.frameId||(placed.surface.spec!==shape&&JSON.stringify(placed.surface.spec)!==JSON.stringify(shape)))
+        {if(placed?.outline.key!==state.frame.frameId)settle=new Overlay.Settle();const before=confirmed&&placed?.outline.key===state.frame.frameId&&(placed.shown||placed.surface.kind==='cylinder'&&shape.kind==='cylinder')?placed:null;placed=new Overlay.Placement(root.PhoneSurface.fromSpec(shape),{...trackingResult.outline,key:state.frame.frameId},before);placed.serial=++placedSerial;placed.shown=!!before?.shown;}
+      painter.begin(scene.width,scene.height);if(lamp?.relief)painter.under(scene);
+      // The design waits a moment until its place is measured, see `measured` in phone-live.js. Without a room there is nothing to wait for.
+      if(confirmed&&appliedByUser&&(placed.shown||trackingResult.ready!==false)){
+        placed.shown=true;const put={...placement},moved=settle.placed&&['x','y','scale','rotation'].some(k=>settle.placed[k]!==put[k]),flow=settle.drawn===trackingResult?null:trackingResult.flow;
+        let mesh=settle.ease(Overlay.designMesh(placed,where,w,h,moved?settle.placed:placement,artBounds),`${placed.serial}|${trackingResult.corrected}`,performance.now(),flow,[w,h],!!trackingResult.held,trackingResult.glue==='around');
+        if(moved)mesh=settle.put(Overlay.designMesh(placed,where,w,h,placement,artBounds));settle.placed=put;settle.drawn=trackingResult;
+        painter.draw('design',mesh,{mask:'mask',light:gain,lean,scene:lamp,opacity:placement.opacity/100});
+      }
       else painter.draw('outline',Overlay.outlineMesh(placed,where,w,h));
       ctx.drawImage(painter.canvas,0,0);
-    }
+    }else if(settle)settle.last=null;
     timings.renderMs=ms(performance.now()-start);
   }
   /** Hand the pictures to the graphics chip: on first use, and again if the phone dropped them. */
@@ -466,11 +482,14 @@
       else if(v===2){d[j]=6;d[j+1]=14;d[j+2]=12;d[j+3]=150;}
       else if(v===1){d[j]=214;d[j+1]=246;d[j+2]=228;d[j+3]=34;}}
     c.putImageData(image,0,0);
-    maskCanvas.width=width;maskCanvas.height=height;const m=maskCanvas.getContext('2d'),shape=m.createImageData(width,height);
-    for(let i=0;i<mask.length;i++)shape.data[i*4+3]=mask[i];m.putImageData(shape,0,0);
+    maskCanvas.width=width;maskCanvas.height=height;const m=maskCanvas.getContext('2d'),shape=m.createImageData(width,height),cover=Overlay.whole(mask,width,height);
+    for(let i=0;i<cover.length;i++)shape.data[i*4+3]=cover[i];m.putImageData(shape,0,0);
+    lamp=root.PhoneLight?root.PhoneLight.read(snapshot,mask,width,height):null;matchDesign();
     placed=null;candidateReady=true;if(painter&&!painter.lost){painter.picture('outline',candidate);painter.picture('mask',maskCanvas);}
   }
-  function cacheArtwork(){if(painter&&!painter.lost)painter.picture('design',appliedArtwork);}
+  /** Bring the richest colours of the design into the range of the scene. */
+  function matchDesign(){if(lamp&&appliedArtwork.width>1)lamp={...lamp,dull:root.PhoneLight.fade(lamp,appliedArtwork)};}
+  function cacheArtwork(){matchDesign();if(painter&&!painter.lost)painter.picture('design',appliedArtwork);}
   function tick(timestamp){
     if(state.phase!=='live')return;animation=requestAnimationFrame(tick);
     if(timestamp-lastTick<30)return;lastTick=timestamp;
@@ -521,6 +540,14 @@
     }catch(error){if(generation!==cameraGeneration)return;cancel('error');status(error.name==='NotAllowedError'?'Camera permission denied.':'Camera could not open.',true);captureError={stage:'open',name:error.name};}
   }
   function rejectTap(kind,reason,detail){segmentation.state='rejected';segmentation.reason=reason;if(tapMarker)tapMarker.state='rejected';setIssue(kind,reason,detail);ui();}
+  /** The tapped point, or the place on the object next to it when the finger landed just beside. */
+  function onto(mask,width,height,point){
+    const at=p=>mask[Math.min(height-1,Math.floor(p.y*height))*width+Math.min(width-1,Math.floor(p.x*width))];if(at(point))return point;
+    let n=0,x=0,y=0;for(let i=0;i<mask.length;i++)if(mask[i]){n++;x+=i%width;y+=Math.floor(i/width);}if(!n)return point;
+    const dx=x/n/width-point.x,dy=y/n/height-point.y,step=.004/Math.max(1e-6,Math.hypot(dx,dy)),go=k=>({x:point.x+k*dx,y:point.y+k*dy});
+    for(let k=0;k<1;k+=step)if(at(go(k))){const deeper=go(Math.min(1,k+10*step));return at(deeper)?deeper:go(k);}
+    return point;
+  }
   async function select(point){
     if(state.phase!=='live'||surface!=='camera')return;
     // Acknowledge the request immediately with a labelled marker (never an object outline).
@@ -543,14 +570,14 @@
     snapshot.width=source.width;snapshot.height=source.height;snapshot.getContext('2d').drawImage(source,0,0);
     trackingResult=null;trackingLost=false;candidateReady=false;busy=true;
     Object.assign(segmentation,{state:'pending',reason:null,startedAt:performance.now(),latencyMs:null,pixels:0});segmentation.requests++;
-    tracker.start(trackingFrame(source,sourceTimestamp),tag.epoch).catch(()=>{});
+    tracker.start(trackingFrame(source,sourceTimestamp,around(point),560),tag.epoch,point).catch(()=>{});
     render();ui();status('Outlining…');
     let image=null;
     try{
       if(reuse){await outlining;await client.request('reset',{epoch:tag.epoch});}else await client.initialize(tag.epoch);
       if(!state.accepts(tag))return;
       image=await createImageBitmap(snapshot);if(!state.accepts(tag)){image.close();image=null;return;}
-      const result=await client.process(image,tag,state.strokes);image=null;
+      const result=await client.process(image,tag,state.strokes,true);image=null;
       if(!state.accepts(tag)||!PhoneSelection.sameFrame(result.tag,tag))return;
       const mask=new Uint8Array(result.mask);
       if(mask.length!==tag.width*tag.height)throw Error('The local mask dimensions are invalid.');
@@ -559,7 +586,7 @@
       trace('mask',{ms:segmentation.latencyMs,px:pixels});
       if(!pixels){rejectTap('segmentation','empty-mask','The tap produced an empty outline.');return;}
       // Announce nothing until the tracker has taken this outline for the tapped frame.
-      const taken=await tracker.setMask({mask,width:tag.width,height:tag.height,point});
+      const taken=await tracker.setMask({mask,width:tag.width,height:tag.height,point:onto(mask,tag.width,tag.height,point)});
       if(!taken||!state.accept(tag,mask))return;
       segmentation.state='nonempty';trackingResult=taken;trace('set-mask',{valid:!!taken.valid,reason:taken.reason});
       if(FATAL.has(taken.reason)){segmentation.reason=`tracker-rejected:${taken.reason}`;if(tapMarker)tapMarker.state='rejected';loseTracking(taken.reason,`An outline was found, but it cannot be followed: ${humanReason(taken.reason)}.`);return;}
@@ -860,7 +887,7 @@
   };
   function placementControls(){for(const key of ['x','y','scale','rotation','opacity']){$(`placement-${key}`).value=placement[key];$(`placement-${key}-value`).textContent=`${Math.round(placement[key])}${key==='rotation'?'°':'%'}`;}render();}
   for(const key of ['x','y','scale','rotation','opacity'])$(`placement-${key}`).oninput=event=>{placement[key]=Number(event.target.value);placementControls();};
-  $('center-artwork').onclick=()=>{placement={x:0,y:0,scale:100,rotation:0,opacity:92};placementControls();};
+  $('center-artwork').onclick=()=>{placement={x:0,y:0,scale:100,rotation:0,opacity:100};placementControls();};
   function download(canvas,name){canvas.toBlob(blob=>{if(!blob){status('PNG export is unavailable.',true);return;}const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),30000);},'image/png');}
   $('export-artwork').onclick=()=>download(artwork,'visualizeit-artwork.png');
   $('back-to-studio').onclick=event=>{

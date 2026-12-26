@@ -69,11 +69,77 @@ and twist to turn.
 3. `phone-tracker.js` straightens the design to the object's edges and follows
    the object's own print. It leads until the room is known and agrees, and
    whenever the object itself is moved by hand.
-4. `phone-camera.js` shows a camera frame together with the result for that same
-   frame. Poses are never smoothed, because averaging made the design slide.
-5. When neither the room nor the object can be recognised, the design is hidden.
+4. `phone-grip.js` takes out what is left of a slide. It keeps the look of the object
+   around the design from the tapped picture (and a few later ones, for other sides),
+   warps it to how it should look now, and measures in the same frame how far the
+   object really is from there. The same marks, seen in key frames from several
+   sides, give the real curve of the side under the design (the surface kind `sheet`).
+5. `phone-panel.js` finds a rectangle round the tapped spot, such as a screen, a closed lid or the
+   seat of a chair, and follows its four edges. What is seen in a screen does not belong to it: it
+   reflects the room or plays a video. The edges lead only where there is no print, or where the
+   print turns out to go its own way. On a printed book or box the print leads.
+6. `phone-camera.js` shows a camera frame together with the result for that same
+   frame. Poses are never averaged over time, because that made the design slide. The drawing itself
+   rides on the print, see below.
+7. When neither the room nor the object can be recognised, the design is hidden.
    It comes back in the same place when they are seen again. The tapped side is
    the only side that carries the design.
+
+How the design is made to look right:
+
+- **Round from the first moment.** `roundness` reads the tapped outline. A bottle,
+  cup or can gets a curved surface at once, before its shape is measured. How far
+  it leans comes from its print where there is enough, else from the outline.
+- **A place that fits.** On round things the design stays on the straight part
+  (`bandOf`), off the neck and rim. On flat things it lies square and true to the
+  edges (`layOn`). On clothes and shoes it is the largest square inside the outline.
+  Once shown it keeps that place when the shape is measured again (`steady`).
+- **The scene's light.** `phone-light.js` reads the tapped picture for the colour of
+  the light, how it falls off across the object, and the darkest and richest
+  colours around, and `phone-overlay.js` draws with them.
+- **Folds and shine.** The shader compares the live picture under the design with its
+  surroundings and lets folds, dents and shine through (`relief`). Where the object
+  has strong print of its own this is switched off, so that the print cannot show
+  through. The design is otherwise opaque by default.
+- **No holes.** Outlines of boxes and books often miss a piece of the print. When the
+  rest is nearly the full simple shape, the bites are filled (`whole`).
+- **Same place on a better shape.** When the shape is measured again, the design keeps
+  its middle, size and turn in the tapped picture (`keep` in `phone-overlay.js`). Only its
+  lean and bend change. Placing it afresh made it jump by up to 100 of 1080 pixels.
+- **Drawn on the object's own print.** Every measurement of where the design belongs is a
+  little off to another side, and drawn as they come the design trembles and jumps. So
+  `Glue` in `phone-grip.js` follows the print under the design from one picture to the
+  next, to about a tenth of a pixel, and the drawing moves along with that. The measured
+  place only pulls at it gently (`Settle` in `phone-overlay.js`): quicker where the look of
+  the object says where the place is (`HELD`), slower where only the camera's place does
+  (`GLIDE`, at most `SURE` a picture). A drag with a finger shows at once (`put`). Where
+  the object has no print, the picture around the design leads.
+- **Shown when it is measured.** The first place is a guess, and a design that moves to a
+  better one afterwards looks like it slides. So the outline stays until the side is
+  measured (`measured` in `phone-live.js`), for 36 pictures at most.
+  Round things only wait until it is known which way they stand.
+- **Reflections and slow phones.** A reflection moves on its own, so the drawing takes out
+  what the print steadily moves against the measured place (`steady`). At few pictures a
+  second long moves are easily misread; there the measured place leads.
+- **Mugs with a handle.** The sides of the body are taken from the tapped picture (`sides`
+  in `roundShape`), or mug and handle are measured as one wide body. A visible rim settles
+  that it is round, whatever the outlines or the print say.
+- **One bad outline.** Where the look of the object has agreed from many sides, a single
+  outline that leaves out the tapped spot is not believed (`known` in `checked`).
+- **Short losses.** For up to two seconds the design moves on with the picture
+  around it (`coast`), then the object is looked for by its outline. The same bridges
+  a doubtful picture or two while the shape is still being measured.
+- **Cups.** `rimOf` finds the rim: the outline ends in half an ellipse. That tells a
+  cup from a bowl or a box even with a handle, gives its lean, and keeps the design
+  between the near side of the rim and the foot.
+- **Plain things on a shiny table.** Highlights and a shadow stay with the light, not
+  with the cup, and can outvote the room. The mapper then takes the camera from the flat
+  table alone (`table`). While few corners back the map (`sees`), the newest
+  outline may correct the place of a round thing (`strayed`), the room its turn.
+- **No hop when the print is lost.** The places where the print had the design
+  (`trace`) set how far away the object is and how far it leans, until its shape
+  has been measured. A design that is on show stays on its spot when the
+  angle of a flat side becomes known (`stay` in `layOn`).
 
 Things to keep when changing this:
 
@@ -81,11 +147,74 @@ Things to keep when changing this:
   the map must stay free to move away from the usual lens (`belief`).
 - Phones change the exposure all the time. Corners are followed in a picture
   without its local brightness (`even`), or plain scenes are lost in one frame.
+- Measure slides, not stills: compare the middle of the design with the same spot of
+  the object over the whole clip, in the page itself. A depth or tilt that is a little
+  wrong shows as a slow slide and nothing else.
+- Reflections move on their own. `Grip.blind` and `wayward` keep the design from
+  following them; `adrift` is the opposite case, a badly measured room.
+- The mapper is a second or two behind on a phone. It sends each new key frame's
+  place at once (`quick`), before the whole map is worked over, or a quick walk runs
+  off the map.
+- Round or flat is the choice that goes wrong most, and then the design slides off by
+  50 to 300 of 1080 pixels while the camera's place is right. An outline that is the
+  same left and right from all sides is round (`level`). Shoes and mugs with a handle are not
+  (`never`), and stay that way (`uneven`). While the camera has hardly turned, print that
+  fits a flat side wins (`soon`).
+- A new shape that would throw the design off the marks it is held by is refused
+  (`denies`). When the marks are lost, the whole spot is looked for around where it
+  should be, small and soft (`seek`), but only on things with enough marks.
+- Two flat sides in one outline, such as a screen above a keyboard, are told apart by
+  their marks (`Look.edge`). Only the tapped side then counts for the shape, the grip and
+  the size of the design (`cut`). The two sides together must explain two thirds of
+  the marks, or a bent chair is split where it has no edge.
+- The tapped spot has to lie within the newest outline of the object (`checked`). A place
+  that does not, or that is a whole object away from the newest outline, gives way to that
+  outline. Before this rule a design could leave a shoe or a clear mug for seconds. Three
+  exceptions: a round body measured from several sides stays as it is, a place that lay
+  within the newest outline is not called lost (`agrees`), and once the camera has gone
+  round by half a right angle the design is hidden instead (`gone`).
+- An object tapped partly outside the picture counts as cut off (`open`). Later outlines
+  then only say where the spot can be (`part`), not how far away the object is, and they
+  decide whether it is round.
+- A round body that explains the outlines very well (`clear`) wins over a flat side that
+  fits its print badly. On clear glass that print is the table behind it. When no round
+  body fits four or more outlines, the object is not round (`none`), whatever it looked
+  like from above.
+- The lean of a round thing from one outline (`roundness`) depends on how high in the picture it
+  is seen and on how its sides run together, not only on how far its foot bows. Its axis is that
+  of its body: the long direction of a mug runs aslant through the handle.
+- Up in the room (`upward`) is square to the largest plane under the camera that nothing lies
+  below. A round thing that stands takes its axis and lean from it (`straight`), and a design on a
+  side that stands is upright by it, not by the screen.
+- On a flat side the design is turned like most of its edges (`grain`), or along its length when
+  it lies there and has few straight edges. This needs the side's measured angle. A design on
+  show is never centred or enlarged again. It turns only if it was shown before that
+  angle was known and stands more than 11 degrees askew, and shrinks only if it lies well across an edge.
+- A design starts in the middle of the tapped side or of the straight part of a round thing, unless
+  the tap was clearly nearer to an end.
+- The axis of a round fit may not differ by more than 46 degrees from the one the tapped picture
+  shows. Without this a shoe once turned into a wide cylinder after five seconds.
+- A flat side that fits its print well stands in for the first guess when the newest
+  outline speaks against that guess (`fitting`).
+- Print that was let go a while ago does not take over again from the room, and one poor
+  outline does not overrule a guess that has been standing.
+- Measure the drawn design against the object's own texture, frame by frame: how far it moves
+  in single frames, not only how far it is off after a while. The tracked place does not show this.
+- The movement of the print alone is not enough either. On shiny things reflections move, and a
+  small error in the same direction adds up. That is why the measured place still pulls.
+- Rows of dots look the same one row farther on. `Glue` refuses a movement that is far
+  from what the picture around it did (`ASTRAY`).
+- How far a round thing leans, guessed from one outline, can be out by 40 degrees. A
+  newer outline from another side corrects it: the axis must stand as the outline does.
+- Run a clip four times. Some faults show in one run of four, since the map's timing differs.
 - After a loss, a few chance matches must not place the camera (`enough`,
-  `near`), or the design comes back in the wrong place.
+  `near`), or the design comes back in the wrong place. A return is also checked
+  against a second key frame (`confirmed`). Things with little print are found again by
+  how the whole picture looks (`resembles`).
 
-The room must have something to follow. A plain object on a plain, glossy table
-filling the picture is still lost, and the object must stand still unless it has
+The room must have something to follow. Still weak: cups filmed from almost
+straight above, strongly curved seats, and clear glasses on a plain cloth, where the
+design may not turn with the glass. Also the object must stand still unless it has
 print of its own.
 
 ## Start on a phone
@@ -143,8 +272,20 @@ that followed print only. Every score is a first try on clips not used before.
 | 48 from many phones (uCO3D), share of time the design is missing | 53% | 11% |
 | 32 more from many phones, share of time the design is missing | 69% | 9% |
 
-Judged by eye in strips, the design held properly on 35 of those 48 and 26 of
-those 32. The first row was measured before the changes for other lenses and
+An earlier version of this page said the design held on 35 of those 48 and 26 of
+those 32, judged by eye. That was too generous: it was judged with a small flat
+marker. Drawn at full size with the page's own code, several of them slid. All
+checks since then use that drawing.
+
+With the fitting and light described above, 41 more clips from many phones were
+tried. About 27 held properly on the first try. The faults found there were then
+fixed, and about 33 held, but those 41 are no longer unseen. On 20 iPhone clips the
+design held all the way on 12, against 10 before, and was on the right spot 86% of
+the time, against 81% (runs vary by about 4 points; three later runs held 13, 10 and 12). Still weak: plain cups on shiny
+floors, where the design does not turn with the cup, plain white cups seen close up,
+clear glasses cut off by the picture, and clothes on a chair whose outline takes in the chair.
+
+The first row was measured before the changes for other lenses and
 exposure, and the 41 iPhone clips used while building scored the same after them
 (77%, then 80%). With pictures at 10 a second and a map three times slower, 19
 iPhone clips scored 68% against 43% before. The uCO3D files do not say which
@@ -153,6 +294,274 @@ phone filmed them.
 The whole page was run in an emulated iPhone 13 on some of these clips. It ran
 without page errors, but slower than the replay, and two plain scenes that held
 in the replay were lost there. No physical phone has been measured.
+
+### Sliding, 24 December 2026
+
+The scores above count a clip as right while the design is roughly on its spot. A slow
+slide passes that. Since then sliding is measured directly: the object's own texture
+under the design is followed through the clip, and the distance between that texture and
+the drawn design is the error, in pixels of a 1080 wide picture.
+
+| Check | Before | Now |
+|---|---|---|
+| 21 iPhone clips, typical error | 38 | 3 |
+| Largest jump of the drawing on a quick book clip | 69 | 3 |
+| Largest jump on a pair of boots | 100 | 29 |
+| 14 clips not used before, in the real page in an emulated iPhone, share of time within 15 pixels | 58% | 63% |
+
+The typical error of 38 was measured on the version of the night before; the jumps on the
+version at the start of the last round. The 14 clips not used before gained less than the
+21. On 12 further unused clips, 8
+were typically within 9 pixels. After looking away for 1.5 seconds the design was found
+again on 10 of 10 clips, typically 2 pixels off.
+
+Over 100 more clips of books, boxes, shoes, bottles and cups were measured once each. Typical
+error by kind: books within 4 pixels on 22 of 23, cereal boxes within 6 on 16 of 20, shoes
+within 11 on 12 of 17, bottles within 8 on 10 of 18, cups within 10 on about a third. Many of
+the cups are clear glass, where the recorded truth is often wrong, so that third is too low
+(see below). The rule on newer outlines
+came from these clips. With it the design is more than 150 pixels off 1.3% of the time on 32
+bottles and shoes, against 2.6%; the share within 15 pixels stayed the same (76%). Results
+differ from run to run by a few points.
+
+In the real page, in an emulated iPhone, the book, bottle, shoe and cereal box were typically
+1 to 8 pixels off. A mug was typically 4 to 6 pixels off in two of three runs, and in the third it
+went 90 pixels off for about a second.
+
+Cups were then measured in a second way that also works for clear glass: whether the middle of
+the design lies on the cup at all. 22 cup clips, version before against version after:
+
+| Check | Before | After |
+|---|---|---|
+| Design beside the cup, share of time, each run | 2.4%, 1.1% | 0%, 0%, 0% |
+| Clear beer mug, error at the end of the clip | 301, 306 | 4, 1, 6 |
+| White mug tapped partly outside the picture, beside the mug | 2 of 6 runs | 0 of 11 runs |
+| 59 other clips, more than 60 pixels off, each run | 5.8%, 4.3% | 4.5%, 3.5% |
+| The same, within 15 pixels | 79.9%, 83.3% | 81.7%, 83.4% |
+
+On most cups nothing changed. The distance from the exact spot did not become smaller on cups
+as a whole. A brown loafer that looks like a cup from above was far off in
+3 of 5 runs before and still is in some runs, in the first two seconds.
+
+Sliding says nothing about a design that starts at a wrong angle. The angle was therefore measured
+against the recorded box of 84 objects, as the largest error of the two directions of the design in
+the tapped picture. 83 of them were run again, before the two last rules on size and on mugs
+(described below) were added:
+
+| Check | Before | After |
+|---|---|---|
+| More than 20 degrees off at the first moment | 18% | 16% |
+| More than 20 degrees off over the clip | 13% | 10% |
+| More than 20 degrees off at the end | 13% | 8% |
+| Bottles, typical error at the first moment | 7 | 3 |
+| Books, typical error at the end | 5 | 2 |
+| Cereal boxes, typical error at the end | 3 | 1 |
+| Shoes, typical error at the end | 12 | 11 |
+
+Shoes, cameras and chairs stay the weakest: their first shape is a guess that faces the viewer.
+Sliding did not change with this: on 60 clips without cups the design was within 15 pixels 71% of
+all frames, against 70%, and on 22 cup clips 37.5% both before and after. Four clear glasses count
+as wrong there because their recorded positions are wrong.
+
+Two faults showed only with a square design with writing on it. The design on a cereal box shrank a
+little at every change between two shapes. Once the whole side has been measured it now keeps its
+size. A black mug was taken for flat after seconds of being round in 2 of 6 runs, and in none of
+4 after a rule was added: outlines from more than four sides that fit a round body closely decide.
+
+A pair of white shoes and a camera still slide off for a second or more in about 1 of 7 runs each.
+The version before lost the shoes in 1 of 4 runs and the camera in none of 4.
+
+Not solved: on laptops the design still slides 60 to 140 pixels in the first seconds, until
+the screen has been measured apart from the keyboard. Clear square bottles, the dark
+grip of a camera, and outlines that take in a neighbouring object can still slide.
+The recorded camera positions are wrong for clear glass, so those clips were judged by eye.
+No physical phone has been measured.
+
+### Shaking, 25 December 2026
+
+Typical distances over a clip hide single pictures, so shaking is now measured from one
+picture to the next: how far the drawing moves against the object's own texture. The same
+8 iPhone clips, in pixels of a 1080 wide picture:
+
+| | Before | Now |
+|---|---|---|
+| Trembling (rms), average of the clips | .95 | .29 |
+| Clips with a visible jump of 4 pixels or more | 6 of 8 | none |
+| Typical distance from its spot, middle clip | 9.6 | 2.7 |
+
+The measurement also marks jumps of about 10 pixels on the plain chair and at the very edge
+of the bottle. Looked at picture by picture, the drawing does not jump there.
+
+In the real page in an emulated iPhone the book is typically 4 pixels off, the black mug 7
+and the chair 10. Still weak: the chair (12 to 17 pixels late in the clip), dark laptop
+screens and clear glass. With only every fourth picture, as on a slow phone, the drawing is
+up to 40 pixels off for moments after quick moves. No physical phone has been tried.
+
+### True surface, 25 December 2026
+
+The scores above skipped the white mug, because it has too few points to follow, and its video
+showed the label sliding round the mug and vanishing. So the claim that all eight clips held was
+wrong. The score now compares nine spots of the drawn label with the true surface, worked out
+afterwards from the whole recording. Pixels are of a picture 1080 wide.
+
+| | before | now |
+| --- | --- | --- |
+| 19 clips, typical distance | 11.9 | 6.7 |
+| 19 clips, worst tenth of the pictures | 14.6 | 10.3 |
+| 9 clips not used for the repair, typical distance | 6.6 | 5.2 |
+| 9 clips not used, worst corner | 19.1 | 11.3 |
+| White mug, worst tenth | 32 | 3 to 6 |
+
+What was wrong, and what is done now:
+
+- A rough outline overruled the print on the object after it had been measured well. Print that
+  agrees from several sides (`known`) now stands until more than three outlines speak against it.
+- Mugs widen and bottles have a shoulder. The round shape has a `taper` and a `swell`, measured
+  from the print (`shaped`).
+- The first round body and the mapper's newer shape are both tried on the print, and the one that
+  fits it better is used (`outdone`).
+- A bottle is known by its neck (`bottled`), and what the outline took in beside it is left out.
+  Square bottles have necks too, so the print can still say that the side is flat.
+- One badly read picture could turn the whole shape. The newest picture must agree with those
+  before it. Two in a row that do not are believed.
+- The label is about seven tenths of the visible width, so it no longer hangs over the edge.
+
+Still wrong: clear glasses are 50 to 150 pixels off, one shiny wine bottle slides about 40 pixels for a
+second in some runs, and a black mug slips about 20 pixels just after placing. The last change,
+for flat things on a stand, was made after the 19 clips and checked on eight others and the video.
+
+### Many more clips, 26 December 2026
+
+170 iPhone clips with a recorded true position that had not been used for the repair above (books,
+bottles, cameras, cereal boxes, chairs, cups, laptops, shoes) were run, and 34 clips from other
+people's phones without one (caps, beanies, jackets, shirts, thermos and water bottles, a toolbox
+and more). Good means within 15 pixels nine tenths of the time, bad means more than 40 pixels off
+in the worst tenth, in a picture 1080 wide.
+
+| | version of 25 December | now |
+| --- | --- | --- |
+| All 153 clips scored in every run | 52% good, 24% bad | 50% good, 24% bad |
+| 14 bottles | 35% bad | 14% bad |
+| 15 cups | 46% bad | 33% bad |
+| 34 clips from other phones, by eye | not run | 30 hold |
+
+The first row was measured before the last two repairs (measured corners of a book, and the
+rim rule that also caught bottles). Bottles and cups were run again with them, the other kinds were
+not. The clips have been used for repairs since, so they are no longer unseen. Runs differ: a clip
+can hold in one run and slide in the next.
+
+The recorded position is wrong in many of the bad clips. Of the 42 worst that were looked at, the
+label sits still on the object in about half. By eye about 20 of 158 clips really fail. Of the 15
+cups the label holds on 13.
+
+What was wrong, and what is done now:
+
+- An object with much print was found again, but few marks agreed because its shape was wrong, so
+  the shape was never corrected. Most of the marks now decide, each with a pixel of slack
+  (`majority`).
+- The width of a cup is taken at the height of the tap. Over its whole height it came out wrong for
+  anything that widens, and glasses were taken for flat.
+- Marks on a clear glass are often on the table behind it. When few marks fit the round shape
+  badly, the outlines and the room lead instead (`clearly`).
+- A handle that is filled in hides that a mug is round. A piece is cut off one side, and when a
+  clean rim shows then, the outline without it is used (`handled`). Of 838 outlines it changed only
+  cups and a beanie.
+- When a second side of a box or book was found, the label was laid out anew and jumped. Four
+  corners that belong to the tapped side now stay (`cut`).
+
+Still failing then: dark or shiny laptop screens, seats of chairs, shoes seen from above, some cameras, a
+mug of dark glass, clear square bottles, and an empty clear bottle on a plain floor.
+
+### Screens and other panels, 26 December 2026
+
+The same 170 clips again, one run each of the version above and of this one. 156 have a score in both.
+Good and bad as above.
+
+| | before: good, bad | now: good, bad |
+| --- | --- | --- |
+| All 156 | 50%, 24% | 59%, 18% |
+| 19 laptops | 42%, 36% | 84%, 0% |
+| 22 chairs | 31%, 27% | 31%, 31% |
+| 20 shoes | 45%, 35% | 55%, 30% |
+| 22 cereal boxes | 72%, 4% | 77%, 4% |
+| 23 books | 86%, 4% | 95%, 0% |
+| 15 cups | 20%, 40% | 40%, 40% |
+| 14 bottles | 42%, 28% | 57%, 21% |
+| 21 cameras | 42%, 28% | 28%, 28% |
+
+The change does not touch how cups, bottles and cameras are followed, so their differences show how
+much one run differs from the next. The clips were used while this was built. After the full run three
+rules were added (hidden from behind, hidden when covered, one new start at most); 11 clips were run
+again with the first and the last of them, 8 with all three.
+
+- The edges of a screen lead (`phone-panel.js`). Before, the label followed reflections in dark
+  screens and the pictures on lit ones, up to 235 pixels off. Those clips are now at 1 to 11.
+- An edge of the screen and that of the lid next to it look alike. The nearer one is taken, after each
+  was measured at its best place.
+- The outline of a lid has round corners, so a rectangle may reach a little beyond it there.
+- A rectangle that is no flat side of the room is dropped (`bent`), such as the front of a lid with a
+  line on the table behind it.
+- A flat thing taken for round at first is looked at again where the design came to lie. The label on a
+  plain brown loafer no longer flies off (about 330 to 40 to 60 pixels), but it lies over the opening and
+  not on the toe that was tapped.
+- Drawn straight from its edges a panel trembled about twice as much as a printed book. The drawing now
+  goes with the picture and is drawn to the edges (`drawn`): .5 to .7 pixels before, .2 to .5 now, and the
+  largest jump on the mirror-like screen 25 to 5. Added after the full run, checked on 16 laptops and 5
+  chairs: the distances stayed the same.
+
+Still failing then: a black lid on black stone (about 35 pixels off from the start, 4 before this change), a lid seen almost from
+its edge, round and moulded chairs, clear glasses, some cameras, the loafer and one pair of boots.
+
+### Clear glasses, dark mugs, round seats and a black lid, 26 December 2026
+
+The things left over from the round above were looked at one by one. 160 clips were run, 156 have a score in
+both. Two repairs came after that run, see below.
+
+| | version above: good, bad | now: good, bad |
+| --- | --- | --- |
+| All 156 | 59%, 18% | 60%, 18% |
+| 15 cups | 40%, 40% | 40%, 26% |
+| 22 chairs | 31%, 31% | 40%, 27% |
+| 19 laptops | 84%, 0% | 84%, 0% |
+| 20 shoes | 55%, 30% | 45%, 30% |
+| 21 cameras | 28%, 28% | 38%, 33% |
+
+So this repaired single objects, and the total is where it was. One run differs from the next by several
+points for each kind: seven clips that came out worse were run twice more with both versions, and there was no
+difference between the two.
+
+- **Black lid on black stone.** A line in the stone lies along the edge of the lid. An edge that runs on past
+  both corners of a rectangle now counts against it (`past`): 36 pixels off before, 3 now. The label
+  shows about a second later there than before.
+- **Clear glass.** What is seen through it is the table behind, so it was placed too far away and the label
+  drifted off. Where its foot meets the table now says how far it is (`footed`), for things with a rim or a
+  neck only. When that is much nearer than the print says, the label no longer turns with the print either
+  (`behind`). 166 pixels off before, 20 to 37 now; by eye it stands upright on the glass and goes round with it.
+- **Round seats.** They were taken for a barrel. An outline that is an ellipse all round is a flat disc
+  (`oval`), and it lies as level as the floor. By eye the label now lies flat and
+  stays on the plain one. On the one of metal mesh it stays too, but bows a little towards the end.
+- **Mug of dark glass.** Its rim is a little less clean than that of other mugs, and its handle hid that it is
+  round. Such a rim now counts too (`near`). It is better but not held: 60 pixels off before, 13 to 57 in eight
+  runs now, and by eye the label still slips sideways in most of them.
+- The turning label on the glass and the level seat were seen in the video, not in the scores, and repaired after the
+  full run. The 51 cups, bottles and chairs with a score were run again with them: 39% good, 25% bad (45%, 27% in the run
+  before, 41%, 31% with the version above). A bottle and two cups that came out worse were back at their old
+  values when run once more.
+- A first version of these repairs made a book and a laptop worse. The full run showed it, and both are
+  repaired. That is why all clips were run a second time.
+
+What this way of following cannot hold, and why:
+
+- **Boots, and shoes seen from all round.** The design lies on one side that is flat, bent or round. A shoe is
+  curved another way everywhere, and the tapped side turns away. Of the worst four, two slide to another part of the shoe.
+- **Cameras with many sides, or tapped at a thin edge.** The outline is the table or several sides at once.
+- **Shiny things on a plain ground in the first seconds.** Nothing stays the same from picture to picture, so
+  there is no place to hold on to until the room is known.
+- **A plain cushion on a stool.** It has no print, and its edges are round. Laying it level with the floor
+  was tried and made another chair worse, so it was taken out.
+
+For these the shape of the whole object would have to be measured, not one side of it. More tuning of the
+present way does not get there.
 
 ## Verification
 
@@ -163,6 +572,9 @@ python -m unittest tools.test_phone_static
 node --test tools/test_phone_selection.js tools/test_design_studio_engine.js
 node tools/test_phone_tracker.js
 node tools/test_phone_live.js
+node tools/test_phone_look.js
+node tools/test_phone_grip.js
+node tools/test_phone_panel.js
 ```
 
 `tools/check_phone_camera_browser.js` preserves the earlier frozen-flow regression

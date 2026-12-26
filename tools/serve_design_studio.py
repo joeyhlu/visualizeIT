@@ -39,7 +39,7 @@ PHONE_STATIC = {
     **{path: STATIC[path] for path in ("/studio.css", "/design-engine.js")},
     **{f"/{name}.js": (f"{name}.js", "text/javascript; charset=utf-8")
        for name in ("phone-camera", "phone-segment-worker", "phone-selection", "phone-pipeline", "phone-glass-helpers",
-                    "phone-surface", "phone-overlay", "phone-tracker", "phone-scene", "phone-live",
+                    "phone-surface", "phone-light", "phone-overlay", "phone-tracker", "phone-scene", "phone-grip", "phone-panel", "phone-live",
                     "phone-track-worker", "phone-map-worker", "phone-track-client", "phone-ai")},
 }
 STATIC.update(PHONE_STATIC)

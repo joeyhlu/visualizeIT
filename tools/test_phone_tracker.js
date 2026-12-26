@@ -10,6 +10,7 @@ function geometry(){
   const round=S.cylinderFrom({width:W,height:H,left:[120,240],right:[240,240],axis:[0,1],tilt:.2});
   for(const [x,y] of [[180,240],[140,200],[225,300]]){const p=round.project(round.lift(x,y,round.start),round.start);assert(Math.hypot(p[0]-x,p[1]-y)<1e-9,'a point on the cylinder comes back to its pixel');}
   assert.equal(round.lift(60,240,round.start),null,'beside the cylinder there is no surface');
+  const bent=S.fromSpec({...round.spec,taper:.12,swell:-.3});for(const [x,y] of [[180,240],[150,205],[210,280]]){const uv=bent.lift(x,y,bent.start),p=uv&&bent.project(uv,bent.start);assert(p&&Math.hypot(p[0]-x,p[1]-y)<1e-6,'nor does it move on one that widens and bends in');}
   const H1=[1.1,.05,4,-.03,.95,8,1e-4,2e-4,1],q=S.apply(H1,100,200),back=S.apply(S.invert(H1),...q);assert(Math.hypot(back[0]-100,back[1]-200)<1e-9);
   const quad=S.quadMap([[0,0],[1,0],[1,1],[0,1]],[[10,20],[200,30],[190,300],[5,280]]);assert(Math.hypot(S.apply(quad,1,1)[0]-190,S.apply(quad,1,1)[1]-300)<1e-9);
 }

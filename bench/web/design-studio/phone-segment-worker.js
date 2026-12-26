@@ -16,11 +16,12 @@ self.onmessage=async({data})=>{
     }else if(type==='process'){
       try{
         if(!segmenter||epoch!==activeEpoch)throw Error('Selection session is no longer active.');
-        const {width,height}=data.tag,point=data.strokes[0].points[0];let mask=null;
-        segmenter.segment(data.image,{keypoint:{x:point.x,y:point.y}},result=>{
+        const {width,height}=data.tag,point=data.strokes[0].points[0];
+        const outline=at=>{let mask=null;segmenter.segment(data.image,{keypoint:{x:at.x,y:at.y}},result=>{
           const found=result.confidenceMasks?.at(-1);
-          if(found&&found.width===width&&found.height===height)mask=clicked(found.getAsFloat32Array(),width,height,point);
-        });
+          if(found&&found.width===width&&found.height===height)mask=clicked(found.getAsFloat32Array(),width,height,at);
+        });return mask;};
+        const mask=data.tap?aimed(outline,width,height,point):outline(point);
         if(!mask)throw Error('No object was selected. Tap another point on the object.');
         self.postMessage({id,type:'mask',epoch,tag:data.tag,mask:mask.buffer},[mask.buffer]);
       }finally{data.image?.close();}
@@ -51,3 +52,22 @@ function clicked(values,width,height,point){
   const mask=new Uint8Array(n);for(let i=0;i<n;i++)mask[i]=label[i]===2?0:255;
   return mask;
 }
+/** The outline for a finger's tap. In a moving picture it easily lands just beside a slim object, on the wall or the
+ *  table. When what it hit runs out of the picture and two spots around it agree on something whole, that was meant. */
+function aimed(outline,width,height,point){
+  const first=outline(point),index=(x,y)=>Math.floor(y*height)*width+Math.floor(x*width),until=performance.now()+700;if(first&&whole(first,width,height))return first;
+  const r=.05*Math.min(width,height),seen=[];
+  for(const i of [0,3,1,4,2,5]){
+    const at={x:point.x+r*Math.cos(i*Math.PI/3)/width,y:point.y+r*Math.sin(i*Math.PI/3)/height};if(at.x<0||at.y<0||at.x>=1||at.y>=1)continue;
+    const mask=outline(at);if(mask&&!mask[index(point.x,point.y)]&&whole(mask,width,height)){if(seen.some(m=>same(m,mask)))return mask;seen.push(mask);}
+    if(performance.now()>until)break;
+  }
+  return first;
+}
+/** Whether an outline is a thing of some size that the picture shows nearly all of. */
+function whole(mask,width,height){
+  let area=0,x0=0,x1=0,y0=0,y1=0;for(let i=0;i<mask.length;i++)if(mask[i])area++;
+  for(let y=0;y<height;y++){if(mask[y*width+1])x0++;if(mask[y*width+width-2])x1++;}for(let x=0;x<width;x++){if(mask[width+x])y0++;if(mask[(height-2)*width+x])y1++;}
+  return area>.004*mask.length&&(x0+x1)/height+(y0+y1)/width<=.12;
+}
+function same(a,b){let both=0,any=0;for(let i=0;i<a.length;i++){if(a[i]&&b[i])both++;if(a[i]||b[i])any++;}return both>.7*any;}

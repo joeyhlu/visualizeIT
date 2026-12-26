@@ -174,7 +174,7 @@ def main(argv=None):
             try:
                 files = certificate(address)
             except ImportError:
-                parser.exit(1, 'One more package is needed: python -m pip install cryptography segno\n')
+                parser.exit(1, 'One more package is needed: python -m pip install cryptography segno numpy pillow\n')
             server = create_server(address, args.port, tls=files, videos=videos)
             url = f'https://{address}:{server.server_port}/#key={server.token}'
             note = ('  The phone must be on the same Wi-Fi as this computer.\n'
