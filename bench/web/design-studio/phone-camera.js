@@ -29,9 +29,9 @@
   const trackingContext=tracking.getContext('2d',{willReadFrequently:true});
   const Overlay=root.PhoneOverlay,tracker=root.PhoneTrackerClient?new root.PhoneTrackerClient():null;
   const pictures=new Map();let outlining=null;         // small pictures of key frames, for more outlines of the object
-  const DISPLAY_EDGE=960,TRACK_EDGE=480,PICTURE_EDGE=640,PICTURES=24,FRESH_MS=700,HISTORY_LIMIT=6,TRACE_LIMIT=32;
+  const DISPLAY_EDGE=960,TRACK_EDGE=480,PICTURE_EDGE=640,PICTURES=24,FRESH_MS=700,OLDEST=600,LONGEST=3000,SEEN=700,GONE=300,HISTORY_LIMIT=6,TRACE_LIMIT=32;
   // Limits reported with diagnostics.
-  const QUALITY_GATES=Object.freeze({freshMs:FRESH_MS,sourceMaxEdge:DISPLAY_EDGE,trackerMaxEdge:TRACK_EDGE,startupWatchdogMs:1500,tickIntervalMs:30});
+  const QUALITY_GATES=Object.freeze({freshMs:FRESH_MS,sourceMaxEdge:DISPLAY_EDGE,trackerMaxEdge:TRACK_EDGE,startupWatchdogMs:1500,tickIntervalMs:14});
   // The tracker gives up only for these; anything else it recovers from by itself.
   const FATAL=new Set(['insufficient-features','empty-mask','not-started','dimension-change']);
   let stream=null,animation=null,busy=false,facing='environment',runtime='idle',hover={x:.5,y:.5},sourceTimestamp=0,sourceIdentity=null,lastTick=0,sourceOrientation='',trackingResult=null,trackingLost=false,searching=false,painter=null,placed=null,settle=null,placedSerial=0,lamp=null,artBounds=undefined,grabbed=null,grabbedAt=0,candidateReady=false,cameraStalled=false;
@@ -48,7 +48,8 @@
   // Segmentation: idle | pending | nonempty | rejected. Tap marker acknowledges a tap; it is not an outline.
   const segmentation={state:'idle',reason:null,startedAt:0,latencyMs:null,pixels:0,requests:0};
   let tapMarker=null;
-  const timings={captureMs:null,readbackMs:null,trackerMs:null,renderMs:null,segmentationMs:null};
+  const ride=root.PhoneRide?new root.PhoneRide.Ride():null;let eased=null,traced=null,tapped=null;
+  const timings={rideMs:null,captureMs:null,readbackMs:null,trackerMs:null,renderMs:null,segmentationMs:null};
   // In-memory only, numeric/short-state entries. No images, masks, device IDs, storage or network.
   const traceLog=[];
   const inspector={open:false,mode:'rotate',rotationX:0,rotationY:0,scale:1,panX:0,panY:0},pointers=new Map();
@@ -110,8 +111,9 @@
   }
   function clearIssue(){issue=null;renderStatus();}
   function orientation(){return `${screen.orientation?.angle??root.orientation??0}:${video.videoWidth}x${video.videoHeight}`;}
+  /** The newest answer of the tracker counts for the picture on screen as long as `ride` can carry it there. */
   function freshResult(){
-    return renderMode==='synchronized'&&!!state.mask&&!!trackingResult?.valid&&trackingResult.timestamp===sourceTimestamp&&performance.now()-sourceTimestamp<=FRESH_MS&&!trackingLost;
+    return renderMode==='synchronized'&&!!state.mask&&!!trackingResult?.valid&&(trackingResult.timestamp===sourceTimestamp||!!ride?.since(trackingResult.timestamp)&&sourceTimestamp-trackingResult.timestamp<=OLDEST)&&performance.now()-sourceTimestamp<=FRESH_MS&&!trackingLost;
   }
   function correspondence(){
     if(!state.frame||!trackingResult)return 'none';
@@ -329,7 +331,7 @@
   async function prepare(epoch){
     runtime='loading';setRuntime('Preparing verified local object selection…');ui();
     try{
-      if(!tracker||!Overlay)throw Error('Local tracking did not load.');
+      if(!tracker||!Overlay||!ride)throw Error('Local tracking did not load.');
       await Promise.all([client.initialize(epoch),tracker.open()]);if(epoch!==state.epoch||state.phase!=='live')return;
       runtime='ready';selectionError=null;setRuntime('Object selection and tracking run on this device.');trace('worker-ready');
       if(issue?.kind==='initialization')clearIssue();
@@ -368,13 +370,13 @@
     return {...size,angle,identity,timestamp:grabbedAt};
   }
   const sameShape=frame=>source.width===frame.width&&source.height===frame.height&&sourceOrientation===frame.angle;
-  /** Make a grabbed frame the visible one. `from` names the canvas that holds it. */
-  function commit(frame,from){
+  /** Make a grabbed frame the visible one. */
+  function commit(frame){
     const changed=!sameShape(frame),hadSelection=changed&&!!state.frame;
     if(hadSelection)clearSelection(true,false);
-    const previous=source;if(from==='held'){source=held;held=previous;}else{source=staging;staging=previous;}
+    const previous=source;source=staging;staging=previous;
     sourceTimestamp=frame.timestamp;sourceIdentity=frame.identity;sourceOrientation=frame.angle;
-    if(changed){pictures.clear();scene.width=frame.width;scene.height=frame.height;const small=PhoneSelection.boundedSize(frame.width,frame.height,TRACK_EDGE);tracking.width=small.width;tracking.height=small.height;}
+    if(changed){pictures.clear();scene.width=frame.width;scene.height=frame.height;ride?.reset();const small=PhoneSelection.boundedSize(frame.width,frame.height,TRACK_EDGE);tracking.width=small.width;tracking.height=small.height;}
     if(hadSelection)setIssue('frames','geometry-changed','The camera size or orientation changed, so the selection was cleared.','The view turned. Tap the object again.');
     acceptedFrames++;rejectedFrame=null;setRenderMode('synchronized');
   }
@@ -390,9 +392,10 @@
     const {width:w,height:h}=tracking,r=.27*Math.max(w,h),a=Math.max(0,Math.round(x*w-r)),b=Math.max(0,Math.round(y*h-r));return {x:a,y:b,width:Math.min(w,Math.round(x*w+r))-a,height:Math.min(h,Math.round(y*h+r))-b};
   }
   function greyOf(rgba){const gray=new Uint8Array(rgba.length/4);for(let i=0,j=0;i<gray.length;i++,j+=4)gray[i]=(rgba[j]*77+rgba[j+1]*150+rgba[j+2]*29)>>8;return gray;}
-  function trackingFrame(canvas,timestamp,near=null,most){
-    const start=performance.now(),{width,height}=tracking;trackingContext.drawImage(canvas,0,0,width,height);
-    const gray=greyOf(trackingContext.getImageData(0,0,width,height).data),fine=sharpPart(canvas,near,most);
+  function smallGrey(canvas){const {width,height}=tracking;trackingContext.drawImage(canvas,0,0,width,height);return greyOf(trackingContext.getImageData(0,0,width,height).data);}
+  function trackingFrame(canvas,timestamp,near=null,most,gray=null){
+    const start=performance.now(),{width,height}=tracking;gray=gray?gray.slice():smallGrey(canvas);
+    const fine=sharpPart(canvas,near,most);
     timings.readbackMs=ms(performance.now()-start);return {gray,width,height,timestamp,fine};
   }
   /** Keep a small picture of a key frame: the tracker may ask for the object's outline in it. */
@@ -421,14 +424,12 @@
   function watch(frame){
     const epoch=state.epoch;tracker.watch(trackingFrame(held,frame.timestamp)).then(result=>{if(result&&epoch===state.epoch&&!state.frame)keep(result.key,held);}).catch(()=>{});
   }
-  /** Follow the object into this frame. The frame is shown together with its own answer, so a design never trails its object. */
-  function track(frame){
+  /** Follow the object into this frame. The answer comes a few pictures later, and `ride` carries it to the one then on screen. */
+  function track(frame,gray){
     const epoch=state.epoch;
-    tracker.update(trackingFrame(held,frame.timestamp,tracker.near)).then(result=>{
+    tracker.update(trackingFrame(held,frame.timestamp,tracker.near,undefined,gray)).then(result=>{
       if(!result||epoch!==state.epoch||state.phase!=='live')return;
-      timings.trackerMs=ms(result.ms);keep(result.key,held);
-      if(result.valid&&state.mask){if(sourceTimestamp!==frame.timestamp)commit(frame,'held');}
-      absorb(result);render();syncLive();
+      timings.trackerMs=ms(result.ms);keep(result.key,held);absorb(result);syncLive();
     }).catch(error=>{if(epoch===state.epoch&&state.phase==='live'){runtime='unavailable';selectionError=error.message;setIssue('initialization','tracker-stopped',error.message);ui();}});
   }
   function absorb(result){
@@ -444,7 +445,7 @@
     if(renderMode!=='synchronized')return;
     const start=performance.now();
     ctx.clearRect(0,0,scene.width,scene.height);if(!sourceTimestamp)return;ctx.drawImage(source,0,0);
-    // Only a frame with its own valid position draws anything: no stale outline or design.
+    // Only an answer that can be carried to this very picture draws anything: no stale outline or design.
     if(freshResult()&&candidateReady){
       const {surface:shape,state:where,gain,lean}=trackingResult,w=tracking.width,h=tracking.height;
       if(!painter||painter.lost)dress();
@@ -454,15 +455,28 @@
       painter.begin(scene.width,scene.height);if(lamp?.relief)painter.under(scene);
       // The design waits a moment until its place is measured, see `measured` in phone-live.js. Without a room there is nothing to wait for.
       if(confirmed&&appliedByUser&&(placed.shown||trackingResult.ready!==false)){
-        placed.shown=true;const put={...placement},moved=settle.placed&&['x','y','scale','rotation'].some(k=>settle.placed[k]!==put[k]),flow=settle.drawn===trackingResult?null:trackingResult.flow;
-        let mesh=settle.ease(Overlay.designMesh(placed,where,w,h,moved?settle.placed:placement,artBounds),`${placed.serial}|${trackingResult.corrected}`,performance.now(),flow,[w,h],!!trackingResult.held,trackingResult.glue==='around');
-        if(moved)mesh=settle.put(Overlay.designMesh(placed,where,w,h,placement,artBounds));settle.placed=put;settle.drawn=trackingResult;
-        painter.draw('design',mesh,{mask:'mask',light:gain,lean,scene:lamp,opacity:placement.opacity/100});
+        placed.shown=true;const put={...placement},moved=!!settle.placed&&['x','y','scale','rotation'].some(k=>settle.placed[k]!==put[k]),fresh=settle.drawn!==trackingResult;
+        if(fresh)eased=settle.ease(Overlay.designMesh(placed,where,w,h,moved?settle.placed:placement,artBounds),`${placed.serial}|${trackingResult.corrected}`,performance.now(),trackingResult.flow,[w,h],!!trackingResult.held,trackingResult.glue==='around').slice();
+        if(moved){eased=settle.put(Overlay.designMesh(placed,where,w,h,placement,artBounds)).slice();ride.off=ride.shown=null;}settle.placed=put;settle.drawn=trackingResult;
+        const mesh=ride.show(eased,trackingResult.timestamp);
+        if(mesh)painter.draw('design',mesh,{mask:'mask',light:gain,lean,scene:lamp,opacity:placement.opacity/100});
       }
-      else painter.draw('outline',Overlay.outlineMesh(placed,where,w,h));
+      else if(trackingResult.ready!==false||!drawTapped()){
+        if(traced?.of!==trackingResult)traced={of:trackingResult,mesh:Overlay.outlineMesh(placed,where,w,h)};
+        const mesh=ride.show(traced.mesh,trackingResult.timestamp,'outline');if(mesh)painter.draw('outline',mesh);
+      }
       ctx.drawImage(painter.canvas,0,0);
-    }else if(settle)settle.last=null;
+    }else{
+      if(settle)settle.last=null;
+      if(candidateReady&&!trackingLost&&tapped&&!placed?.shown&&sourceTimestamp-tapped.id<LONGEST){if(!painter||painter.lost)dress();painter.begin(scene.width,scene.height);if(drawTapped())ctx.drawImage(painter.canvas,0,0);}
+    }
     timings.renderMs=ms(performance.now()-start);
+  }
+  /** The outline just as it was found, carried along from the tapped picture. It is there before the tracker knows the shape and
+   *  place of the object, and fits better than a first guess of them. It goes again before it could drift off. */
+  function drawTapped(){
+    if(!tapped)return false;tapped.first??=sourceTimestamp;const left=1-(sourceTimestamp-tapped.first-SEEN)/GONE;if(left<=0)return true;
+    const mesh=ride.show(tapped.mesh,tapped.id,'tapped');if(mesh)painter.draw('outline',mesh,{opacity:Math.min(1,left)});return !!mesh;
   }
   /** Hand the pictures to the graphics chip: on first use, and again if the phone dropped them. */
   function dress(){painter=new Overlay.Painter();painter.picture('design',appliedArtwork);painter.picture('mask',maskCanvas);painter.picture('outline',candidate);}
@@ -492,11 +506,8 @@
   function cacheArtwork(){matchDesign();if(painter&&!painter.lost)painter.picture('design',appliedArtwork);}
   function tick(timestamp){
     if(state.phase!=='live')return;animation=requestAnimationFrame(tick);
-    if(timestamp-lastTick<30)return;lastTick=timestamp;
+    if(timestamp-lastTick<14)return;lastTick=timestamp;
     try{
-      // While a design is being followed, the next frame waits for the answer to this one.
-      const following=!!state.mask&&!!trackingResult?.valid&&!trackingLost;
-      if(following&&tracker.busy)return;
       const frame=grab(performance.now());
       if(!frame){
         const now=performance.now();
@@ -511,10 +522,11 @@
       }else if(runtime==='ready'&&!issue&&statusText==='Waiting for camera frames'){
         status('Tap an object to put a design on it');
       }
-      const send=!!state.frame&&!trackingLost&&!tracker.busy&&sameShape(frame),learn=!state.frame&&runtime==='ready'&&!tracker.busy;
-      if(send&&following){const spare=held;held=staging;staging=spare;track(frame);return;}
+      const riding=!!state.frame&&!trackingLost&&sameShape(frame),send=riding&&!tracker.busy,learn=!state.frame&&runtime==='ready'&&!tracker.busy;
       commit(frame);
-      if(send||learn){if(held.width!==frame.width)held.width=frame.width;if(held.height!==frame.height)held.height=frame.height;held.getContext('2d').drawImage(source,0,0);if(send)track(frame);else watch(frame);}
+      // Every picture is shown. The tracker gets the next one whenever it is done with the last.
+      let gray=null;if(riding&&ride){const start=performance.now();gray=smallGrey(source);ride.add(gray,tracking.width,tracking.height,frame.timestamp);timings.rideMs=ms(performance.now()-start);}
+      if(send||learn){if(held.width!==frame.width)held.width=frame.width;if(held.height!==frame.height)held.height=frame.height;held.getContext('2d').drawImage(source,0,0);if(send)track(frame,gray);else watch(frame);}
       render();syncLive();
     }catch(error){captureError={stage:rejectedFrame==='camera-copy-failed'?'camera-copy':'tracking-or-render',name:error.name,message:String(error.message).slice(0,120)};previewOnly('frame-processing-failed','Camera frame processing failed, so selection is paused.');syncLive();}
   }
@@ -569,6 +581,7 @@
     const tag=state.select(point,source.width,source.height,sourceOrientation,sourceTimestamp);if(!tag)return;
     snapshot.width=source.width;snapshot.height=source.height;snapshot.getContext('2d').drawImage(source,0,0);
     trackingResult=null;trackingLost=false;candidateReady=false;busy=true;
+    const sourceId=sourceTimestamp;tapped=null;ride?.reset();ride?.add(smallGrey(source),tracking.width,tracking.height,sourceTimestamp);ride?.tap(point.x*tracking.width,point.y*tracking.height);
     Object.assign(segmentation,{state:'pending',reason:null,startedAt:performance.now(),latencyMs:null,pixels:0});segmentation.requests++;
     tracker.start(trackingFrame(source,sourceTimestamp,around(point),560),tag.epoch,point).catch(()=>{});
     render();ui();status('Outlining…');
@@ -585,12 +598,13 @@
       segmentation.latencyMs=timings.segmentationMs=ms(performance.now()-segmentation.startedAt);segmentation.pixels=pixels;
       trace('mask',{ms:segmentation.latencyMs,px:pixels});
       if(!pixels){rejectTap('segmentation','empty-mask','The tap produced an empty outline.');return;}
-      // Announce nothing until the tracker has taken this outline for the tapped frame.
+      // It shows at once. What can be done with it waits until the tracker has taken it for the tapped frame.
+      tapped={id:sourceId,mesh:Overlay.maskMesh(mask,tag.width,tag.height)};buildCandidate(mask,tag.width,tag.height);status('Outline found');
       const taken=await tracker.setMask({mask,width:tag.width,height:tag.height,point:onto(mask,tag.width,tag.height,point)});
       if(!taken||!state.accept(tag,mask))return;
       segmentation.state='nonempty';trackingResult=taken;trace('set-mask',{valid:!!taken.valid,reason:taken.reason});
       if(FATAL.has(taken.reason)){segmentation.reason=`tracker-rejected:${taken.reason}`;if(tapMarker)tapMarker.state='rejected';loseTracking(taken.reason,`An outline was found, but it cannot be followed: ${humanReason(taken.reason)}.`);return;}
-      buildCandidate(mask,tag.width,tag.height);searching=!taken.valid;
+      searching=!taken.valid;
       status(searching?'Point at the object again':'Outline found');render();
     }catch(error){
       if(state.accepts(tag)){
@@ -786,7 +800,7 @@
   const attached=()=>confirmed&&appliedByUser&&!trackingLost;
   function grip(){
     const [a,b]=[...fingers.values()],middle=b?{x:(a.x+b.x)/2,y:(a.y+b.y)/2}:a,p=PhoneSelection.coverPointInCanvas(middle.x,middle.y,scene.getBoundingClientRect(),scene.width,scene.height);
-    return {at:p&&placed&&freshResult()?placed.locate(p.x*tracking.width,p.y*tracking.height,trackingResult.state):null,apart:b?Math.hypot(b.x-a.x,b.y-a.y):0,angle:b?Math.atan2(b.y-a.y,b.x-a.x):0,count:fingers.size};
+    return {at:p&&placed&&freshResult()?placed.locate(...ride.back(p.x*tracking.width,p.y*tracking.height,trackingResult.timestamp),trackingResult.state):null,apart:b?Math.hypot(b.x-a.x,b.y-a.y):0,angle:b?Math.atan2(b.y-a.y,b.x-a.x):0,count:fingers.size};
   }
   let gripped=null;
   scene.addEventListener('pointerdown',event=>{

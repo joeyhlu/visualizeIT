@@ -136,6 +136,11 @@ void main(){
     const H=carry(placement,state),[x0,y0,x1,y1]=placement.outline.box,p=8;if(!H)return new Float32Array(0);
     return grid((u,v)=>{const x=x0-p+u*(x1-x0+2*p),y=y0-p+v*(y1-y0+2*p),at=Surface.apply(H,x,y);return at&&[at[0]/width*2-1,1-at[1]/height*2,x/width,y/height,0,0,1];});
   }
+  /** The same where the tapped frame itself had it, before anything is known of the object. */
+  function maskMesh(mask,width,height){
+    let x0=width,y0=height,x1=0,y1=0;for(let y=0,i=0;y<height;y++)for(let x=0;x<width;x++,i++)if(mask[i]){if(x<x0)x0=x;if(x>x1)x1=x;if(y<y0)y0=y;if(y>y1)y1=y;}
+    const p=8;return grid((u,v)=>{const x=(x0-p+u*(x1-x0+2*p))/width,y=(y0-p+v*(y1-y0+2*p))/height;return [x*2-1,1-y*2,x,y,0,0,1];});
+  }
   function grid(vertex){
     const points=[],out=[];for(let j=0;j<=GRID;j++)for(let i=0;i<=GRID;i++)points.push(vertex(i/GRID,j/GRID));
     for(let j=0;j<GRID;j++)for(let i=0;i<GRID;i++){const a=j*(GRID+1)+i,b=a+GRID+1;for(const t of [[a,b,a+1],[a+1,b,b+1]]){const q=t.map(k=>points[k]);if(q.every(Boolean))out.push(...q[0],...q[1],...q[2]);}}
@@ -280,5 +285,5 @@ void main(){
     for(let y=ends[0][2];y<=ends.at(-1)[2];y++)for(let x=Math.ceil(left[y]);x<=right[y];x++){out[y*width+x]=255;full++;}
     return area>.92*full?out:mask;
   }
-  return {whole,Placement,Painter,Settle,content,designMesh,outlineMesh,proportion};
+  return {whole,Placement,Painter,Settle,content,designMesh,outlineMesh,maskMesh,proportion};
 });

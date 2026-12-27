@@ -972,8 +972,9 @@
      *  like it slides. So it waits until its side is measured, but not for long. */
     measured(out){
       if(this.ready||!out.valid||!out.surface)return !!this.ready;this.waited=(this.waited||0)+this.beats;const s=out.surface;
-      // On a round thing the first guess is good once it is known which way it stands.
-      return this.ready=this.waited>WAIT||(this.body?!!this.body.stood:!!s.lay?.true)||s.kind==='cylinder'&&out.by==='room'&&this.map?.shape?.views>2;
+      // On a round thing the first guess is good once it is known which way it stands. As long as its place only comes from
+      // what is around the tap, that is not so: a glass mug started askew.
+      return this.ready=this.waited>WAIT||(this.body?!!this.body.stood&&['guess','room'].includes(out.by):!!s.lay?.true)||s.kind==='cylinder'&&out.by==='room'&&this.map?.shape?.views>2;
     }
     /** Tell the drawing how the object itself moved since the picture before. */
     glued(out,flow){
