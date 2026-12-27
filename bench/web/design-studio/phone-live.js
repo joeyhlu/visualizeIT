@@ -838,7 +838,7 @@
     constructor(cv,send){this.cv=cv;this.send=send;this.print=new PhoneTracker.Tracker(cv);this.follower=null;this.corrected=0;this.based=null;this.lastAt=null;this.pace=new Pace();this.swing=[0,0];this.reset();}
     reset(){this.follower?.close();this.follower=null;this.print.reset();this.map=null;this.clear();this.send({type:'reset'});}
     /** Forget the object, not the room. */
-    clear(){this.glue?.close();this.grip?.close();this.tapped?.mat.delete();for(const q of this.film||[])q.image.mat.delete();Object.assign(this,{taking:null,newer:null,panel:null,reel:null,clearly:false,behind:false,unbent:false,loose:0,loosened:0,drawn:null,drew:null,ended:new Map(),aloof:0,grip:null,glue:null,ready:false,waited:0,shown:null,tried:null,outside:0,printed:undefined,lies:false,steadily:0,votesOff:0,tapped:null,film:null,stage:null,point:null,better:null,bends:false,outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,parted:0,wayward:0,apart:0,moved:false,gain:1,lean:[0,0],before:null,fit:null,body:null,drum:null,kept:null,where:null,doubt:0,steps:null,mean:null,left:false,tremble:0,trembles:false});}
+    clear(){this.glue?.close();this.grip?.close();this.tapped?.mat.delete();for(const q of this.film||[])q.image.mat.delete();Object.assign(this,{taking:null,newer:null,panel:null,reel:null,clearly:false,behind:false,unbent:false,loose:0,loosened:0,drawn:null,drew:null,ended:new Map(),aloof:0,proved:0,grip:null,glue:null,ready:false,waited:0,shown:null,tried:null,outside:0,printed:undefined,lies:false,steadily:0,votesOff:0,tapped:null,film:null,stage:null,point:null,better:null,bends:false,outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,parted:0,wayward:0,apart:0,moved:false,gain:1,lean:[0,0],before:null,fit:null,body:null,drum:null,kept:null,where:null,doubt:0,steps:null,mean:null,left:false,tremble:0,trembles:false});}
     close(){this.clear();this.sharper({});this.follower?.close();this.follower=null;this.print.close();}
     /** Drop the object but stay in the room. */
     forget(){if(!this.follower)return this.reset();this.print.reset();this.clear();if(this.map)this.map.shape=null;this.send({type:'forget'});}
@@ -975,7 +975,11 @@
       if(this.ready||!out.valid||!out.surface)return !!this.ready;this.waited=(this.waited||0)+this.beats;const s=out.surface;
       // On a round thing the first guess is good once it is known which way it stands. As long as its place only comes from
       // what is around the tap, that is not so: a glass mug started askew.
-      return this.ready=this.waited>WAIT||(this.body?!!this.body.stood&&['guess','room'].includes(out.by):!!s.lay?.true)||s.kind==='cylinder'&&out.by==='room'&&this.map?.shape?.views>2;
+      // A clear one shows no marks to check a guess with, and waits for the room.
+      const seen=this.grip?.calm&&this.grip.info?.n||0;
+      // A flat side is right when its own marks have been where the room says for a few pictures.
+      this.proved=!this.body&&s.kind!=='cylinder'&&out.by==='room'&&seen>=30?(this.proved||0)+1:0;
+      return this.ready=this.waited>WAIT||this.proved>4||(this.body?!!this.body.stood&&(out.by==='room'||out.by==='guess'&&seen>=10):!!s.lay?.true)||s.kind==='cylinder'&&out.by==='room'&&this.map?.shape?.views>2;
     }
     /** Tell the drawing how the object itself moved since the picture before. */
     glued(out,flow){

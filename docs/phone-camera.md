@@ -78,9 +78,9 @@ and twist to turn.
    seat of a chair, and follows its four edges. What is seen in a screen does not belong to it: it
    reflects the room or plays a video. The edges lead only where there is no print, or where the
    print turns out to go its own way. On a printed book or box the print leads.
-6. `phone-camera.js` shows a camera frame together with the result for that same
-   frame. Poses are never averaged over time, because that made the design slide. The drawing itself
-   rides on the print, see below.
+6. `phone-camera.js` shows every camera picture at once. The tracker's newest answer is a few pictures
+   old by then, and `phone-ride.js` carries it to the picture on screen, see "Every camera picture". Poses are never
+   averaged over time, because that made the design slide. The drawing itself rides on the print, see below.
 7. When neither the room nor the object can be recognised, the design is hidden.
    It comes back in the same place when they are seen again. The tapped side is
    the only side that carries the design.
@@ -625,6 +625,29 @@ worked on: 30% good against 35%, but 45% bad against 25%.
 26 harder steady clips at this computer's speed: 10 good and 12 bad now, 9 and 12 before, so apart from two cameras these
 are about the same. A clear glass mug holds in some runs and hangs off its side for about a second in others.
 
+### Every camera picture, 27 December 2026
+
+The page used to show only the pictures the tracker had answered: 12 to 20 a second, with stand-stills of up to a third of
+a second. Every label was in its place and the whole still looked bad. Judge the drawing as it plays, not from stills.
+
+- **The design rides along** (`phone-ride.js`). The movement of the object under the design is worked out from each camera
+  picture to the next by comparing brightness, which takes 3 to 5 milliseconds here. The last answer is carried along with it, and
+  a newer one that differs is made up for over a few pictures. On a book, a bottle and a cup the ride is typically .4 to .9
+  pixels a picture (1080 wide) away from what optical flow measures.
+- **The tracker is told how far the picture went** (`went`). When it was busy for up to a third of a second in quick movement, it lost its
+  corners, and with them the room, at times for seconds. It now looks for them where the ride says. 17 clips, one run each: one cup had the
+  room lost 72% of the time without this and never with it, another 9% and never. The other clips are about the same.
+- **The outline shows as soon as it is found**, about half a second after the tap, and rides along for a second. It drifts a little on round and
+  clear things, so it goes again before that is seen much.
+- **A straight start.** A round thing waits until it is known which way it stands, and a clear one until the room has measured its place.
+  A flat side is shown as soon as its own marks have agreed with the room for five pictures (cereal box 2.7 to 2.0 seconds after the tap).
+  Labels appear 1 to 2.5 seconds after the tap at this computer's speed.
+- **Nothing hangs in the air** (`beside`). When two newer outlines in a row have the object well away from the design, it fades out until
+  one has it within again. In the clips it has not been needed since the tracker keeps the room; the test covers it.
+
+In the page in an emulated iPhone, with software graphics, 17 to 24 pictures a second were shown. No physical phone has been tried.
+Still weak: wine glasses, one plain white mug on a shelf (label a little beside it for moments), a chair seat that slid 25 pixels in one of four runs.
+
 ## Verification
 
 Focused commands:
@@ -637,6 +660,7 @@ node tools/test_phone_live.js
 node tools/test_phone_look.js
 node tools/test_phone_grip.js
 node tools/test_phone_panel.js
+node tools/test_phone_ride.js
 ```
 
 `tools/check_phone_camera_browser.js` preserves the earlier frozen-flow regression
