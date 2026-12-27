@@ -30,7 +30,8 @@
     start({gray,width,height,timestamp,fine},epoch,point=null){this.epoch=epoch;this.near=null;this.stamp=timestamp;return this.send('start',{gray,width,height,timestamp,fine,point},[gray.buffer,...fine?[fine.gray.buffer]:[]]);}
     /** A picture from before any tap: the room is learned from it. */
     watch({gray,width,height,timestamp}){this.stamp=timestamp;this.busy=true;return this.send('watch',{gray,width,height,timestamp},[gray.buffer]);}
-    update({gray,width,height,timestamp,fine}){this.stamp=timestamp;this.busy=true;return this.send('update',{gray,width,height,timestamp,fine},[gray.buffer,...fine?[fine.gray.buffer]:[]]);}
+    /** `went`: how the picture moved since the one sent before. */
+    update({gray,width,height,timestamp,fine,went}){this.stamp=timestamp;this.busy=true;return this.send('update',{gray,width,height,timestamp,fine,went},[gray.buffer,...fine?[fine.gray.buffer]:[]]);}
     setMask({mask,width,height,point}){const copy=mask.slice();return this.send('mask',{mask:copy,width,height,point},[copy.buffer]);}
     /** The outline that `onask` asked for, or null when there was none. */
     outline({n,mask,wide}){return this.send('outline',{n,mask,wide},mask?[mask.buffer]:[]);}

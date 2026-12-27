@@ -83,16 +83,16 @@
     /** The next camera picture, numbered `id`. */
     add(gray,w,h,id){
       const now=[{a:gray,w,h}];while(now.length<LEVELS)now.push(halve(now.at(-1)));const was=this.last;this.last=now;
-      if(!was||was[0].w!==w||was[0].h!==h){this.steps=[{id,M:null}];this.shown=null;return;}
+      if(!was||was[0].w!==w||was[0].h!==h){this.steps=[{id,M:null,whole:null}];this.shown=null;return;}
       if(!this.wide||this.wide.w!==w||this.wide.h!==h){const p=[];for(let y=6;y<h-6;y+=9)for(let x=6;x<w-6;x+=9)p.push(x,y);this.wide={p:new Float32Array(p),w,h};}
       let M=shift(was,now);for(const level of [3,2,1])M=align(was,now,level,this.wide.p,M,level===1?2:4)?.M||M;
-      const spots=this.shown&&this.spots(this.shown,w,h);
+      const whole=M,spots=this.shown&&this.spots(this.shown,w,h);
       if(spots){
         // The object moves a little differently from what is around it. With little to see on it, the picture as a whole counts more.
         const there=align(was,now,1,spots,M,0),a=align(was,now,1,spots,M,4,.05),b=a&&align(was,now,0,spots,a.M,3,.05),as=align(was,now,0,spots,M,0);
         if(there&&b&&as&&b.off<=as.off){let far=0;for(let i=0;i<spots.length;i+=20){const x=spots[i],y=spots[i+1];far=Math.max(far,Math.hypot((b.M[0]-M[0])*x+(b.M[1]-M[1])*y+b.M[2]-M[2],(b.M[3]-M[3])*x+(b.M[4]-M[4])*y+b.M[5]-M[5]));}if(far<STRAY*h)M=b.M;}
       }
-      this.steps.push({id,M});if(this.steps.length>KEEP)this.steps.shift();if(this.alone&&this.shown)this.shown=this.carry(this.shown,M);
+      this.steps.push({id,M,whole});if(this.steps.length>KEEP)this.steps.shift();if(this.alone&&this.shown)this.shown=this.carry(this.shown,M);
     }
     /** Until something is drawn, what lies around the tapped spot [x,y] in the newest picture is followed. */
     tap(x,y){
@@ -108,7 +108,9 @@
       return p.length>120?new Float32Array(p):null;
     }
     /** The movement since picture `id`, or null when that is not known any more. */
-    since(id){let i=this.steps.length-1,M=SAME;for(;i>=0&&this.steps[i].id!==id;i--){if(!this.steps[i].M)return null;M=after(M,this.steps[i].M);}return i<0?null:M;}
+    since(id,what='M'){let i=this.steps.length-1,M=SAME;for(;i>=0&&this.steps[i].id!==id;i--){if(!this.steps[i][what])return null;M=after(M,this.steps[i][what]);}return i<0?null:M;}
+    /** The same for the picture as a whole. The tracker looks for its corners there after the pictures it had to leave out. */
+    went(id){return this.since(id,'whole');}
     /** Where the spot [x,y] of the newest picture was in picture `id`. */
     back(x,y,id){const M=this.since(id)||SAME,d=M[0]*M[4]-M[1]*M[3],u=x-M[2],v=y-M[5];return [(M[4]*u-M[1]*v)/d,(M[0]*v-M[3]*u)/d];}
     carry(mesh,M){

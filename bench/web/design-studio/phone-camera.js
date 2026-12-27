@@ -48,7 +48,7 @@
   // Segmentation: idle | pending | nonempty | rejected. Tap marker acknowledges a tap; it is not an outline.
   const segmentation={state:'idle',reason:null,startedAt:0,latencyMs:null,pixels:0,requests:0};
   let tapMarker=null;
-  const ride=root.PhoneRide?new root.PhoneRide.Ride():null;let eased=null,traced=null,tapped=null;
+  const ride=root.PhoneRide?new root.PhoneRide.Ride():null;let eased=null,traced=null,tapped=null,seen=1;
   const timings={rideMs:null,captureMs:null,readbackMs:null,trackerMs:null,renderMs:null,segmentationMs:null};
   // In-memory only, numeric/short-state entries. No images, masks, device IDs, storage or network.
   const traceLog=[];
@@ -427,7 +427,7 @@
   /** Follow the object into this frame. The answer comes a few pictures later, and `ride` carries it to the one then on screen. */
   function track(frame,gray){
     const epoch=state.epoch;
-    tracker.update(trackingFrame(held,frame.timestamp,tracker.near,undefined,gray)).then(result=>{
+    tracker.update({...trackingFrame(held,frame.timestamp,tracker.near,undefined,gray),went:ride?.went(tracker.stamp)||null}).then(result=>{
       if(!result||epoch!==state.epoch||state.phase!=='live')return;
       timings.trackerMs=ms(result.ms);keep(result.key,held);absorb(result);syncLive();
     }).catch(error=>{if(epoch===state.epoch&&state.phase==='live'){runtime='unavailable';selectionError=error.message;setIssue('initialization','tracker-stopped',error.message);ui();}});
@@ -459,7 +459,8 @@
         if(fresh)eased=settle.ease(Overlay.designMesh(placed,where,w,h,moved?settle.placed:placement,artBounds),`${placed.serial}|${trackingResult.corrected}`,performance.now(),trackingResult.flow,[w,h],!!trackingResult.held,trackingResult.glue==='around').slice();
         if(moved){eased=settle.put(Overlay.designMesh(placed,where,w,h,placement,artBounds)).slice();ride.off=ride.shown=null;}settle.placed=put;settle.drawn=trackingResult;
         const mesh=ride.show(eased,trackingResult.timestamp);
-        if(mesh)painter.draw('design',mesh,{mask:'mask',light:gain,lean,scene:lamp,opacity:placement.opacity/100});
+        // It fades out while newer outlines have the object somewhere else.
+        seen=Math.max(0,Math.min(1,seen+(trackingResult.beside?-.2:.2)));if(mesh&&seen)painter.draw('design',mesh,{mask:'mask',light:gain,lean,scene:lamp,opacity:seen*placement.opacity/100});
       }
       else if(trackingResult.ready!==false||!drawTapped()){
         if(traced?.of!==trackingResult)traced={of:trackingResult,mesh:Overlay.outlineMesh(placed,where,w,h)};
@@ -581,7 +582,7 @@
     const tag=state.select(point,source.width,source.height,sourceOrientation,sourceTimestamp);if(!tag)return;
     snapshot.width=source.width;snapshot.height=source.height;snapshot.getContext('2d').drawImage(source,0,0);
     trackingResult=null;trackingLost=false;candidateReady=false;busy=true;
-    const sourceId=sourceTimestamp;tapped=null;ride?.reset();ride?.add(smallGrey(source),tracking.width,tracking.height,sourceTimestamp);ride?.tap(point.x*tracking.width,point.y*tracking.height);
+    const sourceId=sourceTimestamp;tapped=null;seen=1;ride?.reset();ride?.add(smallGrey(source),tracking.width,tracking.height,sourceTimestamp);ride?.tap(point.x*tracking.width,point.y*tracking.height);
     Object.assign(segmentation,{state:'pending',reason:null,startedAt:performance.now(),latencyMs:null,pixels:0});segmentation.requests++;
     tracker.start(trackingFrame(source,sourceTimestamp,around(point),560),tag.epoch,point).catch(()=>{});
     render();ui();status('Outlining…');

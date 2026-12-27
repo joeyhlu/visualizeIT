@@ -3,7 +3,7 @@
 // Needs the pinned OpenCV.js: python -m tools.phone_runtime --prepare
 'use strict';
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
-const web=path.join(__dirname,'..','bench','web','design-studio'),S=require(path.join(web,'phone-surface.js'));
+const web=path.join(__dirname,'..','bench','web','design-studio'),S=require(path.join(web,'phone-surface.js')),{Ride}=require(path.join(web,'phone-ride.js'));
 const file=process.env.PHONE_OPENCV||path.join(__dirname,'..','.cache','phone-camera-runtime','v2','opencv.js');
 const W=360,H=480,LATE=12;                                   // frames until the first outline is ready
 let seed=11;const random=()=>(seed=Math.imul(seed^seed>>>15,2246822519)+0x9e3779b9|0,(seed>>>0)/2**32);
@@ -130,6 +130,9 @@ function shapes({rimOf,bottled,handled,roundness,turnedLike,Live,Look,oval,OVAL}
   const part=(was,like)=>{const l=Object.create(Live.prototype);Object.assign(l,{size:{width:360,height:480},outline:{point:[150,200]},home:0,anchor:{n:0,m:[1,0,0,0,1,0]},follower:{n:9,keys:[]},body:null,maybe:null,first:was,carry:()=>[1,0,150,0,1,0],alike:()=>like,send(){},asking:true});l.outlined({n:5,mask,wide});return l;};
   const whole={x:150,y:200,area:200*100,cut:false},cut=part({...whole,cut:true},true);assert.equal(cut.anchor.n,5,'an outline counts although the tapped one was cut off');
   assert(cut.away([150+cut.anchor.m[2],200+cut.anchor.m[5]],mask,wide)<30,'and the spot is moved into it');
+  // A design hangs in the air when two outlines in a row have the object elsewhere, and is back once one has it within.
+  const hung=l=>{l.asking=true;l.outlined({n:5,mask,wide});return l.aloof;},lone=part(whole,true);Object.assign(lone,{ended:new Map([[5,[330,200]]]),aloof:0});hung(lone);assert.equal(hung(lone),2,'a design beside the object is noticed');
+  lone.ended.set(5,lone.nearest([150,200],mask,wide));assert.equal(hung(lone),0,'and shown again when it is on it');lone.ended.set(5,[330,200]);lone.alike=()=>false;assert.equal(hung(lone),0,'the outline of something else does not count');
   assert.equal(part(whole,true).anchor.n,5,'the same object, moved');assert.equal(part(whole,false).anchor.n,0,'another one beside it');
   // A measured flat side stands in for a guess, but only when it fits its print and lies within the newest outline.
   const side=(flat,x)=>{const l=Object.create(Live.prototype);Object.assign(l,{size:{width:360,height:480},outline:{point:[180,240]},anchor:{n:5,seen:{mask:mask.map((v,i)=>+(Math.abs(i%wide-18)<5&&Math.abs((i/wide|0)-24)<8)),wide,span:15}},follower:{keys:[{n:5,camera:[...I,x,0,0]}]},map:{f:400,shape:{kind:'flat',camera:[...I,0,0,0],data:{n:[0,0,1],d:2},corners:[[120,160],[240,160],[240,320],[120,320]],notes:{flat,inside:40,round:null}}}});return l.fitting();};
@@ -144,6 +147,13 @@ function discs({oval,OVAL}){
   const seat=(rx,ry,lean)=>{const m=new Uint8Array(W*H),c=Math.cos(lean),s=Math.sin(lean);for(let y=0;y<H;y++)for(let x=0;x<W;x++){const u=(x-W/2)*c+(y-H/2)*s,v=(y-H/2)*c-(x-W/2)*s;if((u/rx)**2+(v/ry)**2<1)m[y*W+x]=255;}return m;};
   for(const [rx,ry,lean] of [[90,70,0],[100,35,.2],[60,50,-.6]])assert(oval(seat(rx,ry,lean),W)>OVAL,`a round seat of ${rx} by ${ry} is a disc`);
   for(const q of [{handle:false},{handle:false,base:60},{handle:false,tall:60},{handle:true}])assert(oval(cup(q),W)<OVAL,'a cup is no disc');
+}
+
+/** When the tracker had to leave out pictures, those still tell how far it has to look for its corners. */
+function told(cv,{Follower}){
+  const at=k=>camera(-.3+.01*k,.8*H,.16*k),ride=new Ride(),kept=[];for(let k=0;k<=8;k++)ride.add(draw(at(k)).gray,W,H,k);
+  for(const went of [null,ride.went(0)]){const f=new Follower(cv,{width:W,height:H});f.next(draw(at(0)).gray);const n=f.live.length;f.next(draw(at(8)).gray,false,8,went);kept.push(f.live.filter(l=>l.was).length/n);f.close();}
+  console.log('Corners kept over 8 pictures left out: not told',kept[0].toFixed(2),'told',kept[1].toFixed(2));assert(kept[1]>.4&&kept[1]>1.5*kept[0],'corners are found again after pictures that were left out');
 }
 
 /** A clear glass shows the table behind it. The place of its foot on the table tells how far away it really is. */
@@ -178,7 +188,7 @@ async function main(){
   const L=require(path.join(web,'phone-live.js')),walk=(i,f)=>[-.45+.0085*i,f];
   const say=(name,e)=>console.log(name,`within 12 px ${(100*share(e,12)).toFixed(0)}%, hidden ${e.filter(v=>v===null).length} of ${e.length}, at the end ${e.at(-1)?.toFixed(1)} px`);
 
-  shapes(L,cv);discs(L);glass(L);
+  shapes(L,cv);discs(L);glass(L);told(cv,L);
 
   const usual=play(cv,L,{f:.8*H,frames:110,at:walk});say('A usual lens:',usual);
   assert(share(usual,12)>.85,'a plain board keeps its design while the camera walks round it');assert(usual.at(-1)<8);

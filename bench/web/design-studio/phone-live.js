@@ -71,12 +71,13 @@
   class Follower extends Scene {
     constructor(cv,size){super(cv,size);this.map=null;this.camera=null;this.last3=null;this.serial=0;this.lost=0;this.tries=0;this.turn=0;this.n=-1;this.own=new Map();this.pace=null;}
     /** Returns the key frame to hand to the mapper, or null. `beats`: thirtieths of a second since the picture before.
+     *  `went`: how the picture moved since then, [a,b,c,d,e,f], when that is known.
      *  `n` and `lost` count those, so that waits last as long on a phone that manages fewer pictures. */
-    next(gray,wanted=false,beats=1){
+    next(gray,wanted=false,beats=1,went=null){
       const image=even(this.cv,gray,this.width,this.height);this.n+=beats;this.beats=beats;this.turn++;this.gray=gray;
       const before=this.last;
       if(before&&this.live.length){
-        const swing=this.swing=this.swung(image,beats),from=this.live.map(l=>l.at),there=this.flow(before,image,from,swing?from.map(([x,y])=>[x+swing[0],y+swing[1]]):undefined),back=this.flow(image,before,there.to,from,1);
+        const m=beats>1?went:null,mid=[this.width/2,this.height/2],to=([x,y])=>[m[0]*x+m[1]*y+m[2],m[3]*x+m[4]*y+m[5]],by=m&&to(mid).map((v,i)=>v-mid[i]),swing=this.swing=m?Math.hypot(...by)>8?by:null:this.swung(image,beats),from=this.live.map(l=>l.at),there=this.flow(before,image,from,m?from.map(to):swing?from.map(([x,y])=>[x+swing[0],y+swing[1]]):undefined),back=this.flow(image,before,there.to,from,1);
         this.live=this.live.filter((l,i)=>{l.was=from[i];l.at=there.to[i];return there.ok[i]&&back.ok[i]&&Math.hypot(back.to[i][0]-from[i][0],back.to[i][1]-from[i][1])<.7;});
       }
       this.last=image;before?.delete();this.locate();
@@ -837,7 +838,7 @@
     constructor(cv,send){this.cv=cv;this.send=send;this.print=new PhoneTracker.Tracker(cv);this.follower=null;this.corrected=0;this.based=null;this.lastAt=null;this.pace=new Pace();this.swing=[0,0];this.reset();}
     reset(){this.follower?.close();this.follower=null;this.print.reset();this.map=null;this.clear();this.send({type:'reset'});}
     /** Forget the object, not the room. */
-    clear(){this.glue?.close();this.grip?.close();this.tapped?.mat.delete();for(const q of this.film||[])q.image.mat.delete();Object.assign(this,{taking:null,newer:null,panel:null,reel:null,clearly:false,behind:false,unbent:false,loose:0,loosened:0,drawn:null,drew:null,grip:null,glue:null,ready:false,waited:0,shown:null,tried:null,outside:0,printed:undefined,lies:false,steadily:0,votesOff:0,tapped:null,film:null,stage:null,point:null,better:null,bends:false,outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,parted:0,wayward:0,apart:0,moved:false,gain:1,lean:[0,0],before:null,fit:null,body:null,drum:null,kept:null,where:null,doubt:0,steps:null,mean:null,left:false,tremble:0,trembles:false});}
+    clear(){this.glue?.close();this.grip?.close();this.tapped?.mat.delete();for(const q of this.film||[])q.image.mat.delete();Object.assign(this,{taking:null,newer:null,panel:null,reel:null,clearly:false,behind:false,unbent:false,loose:0,loosened:0,drawn:null,drew:null,ended:new Map(),aloof:0,grip:null,glue:null,ready:false,waited:0,shown:null,tried:null,outside:0,printed:undefined,lies:false,steadily:0,votesOff:0,tapped:null,film:null,stage:null,point:null,better:null,bends:false,outline:null,home:null,out:null,keyed:null,anchor:null,origin:null,first:null,stood:null,board:null,mask:null,asked:-1,waiting:[],asking:false,agreed:0,parted:0,wayward:0,apart:0,moved:false,gain:1,lean:[0,0],before:null,fit:null,body:null,drum:null,kept:null,where:null,doubt:0,steps:null,mean:null,left:false,tremble:0,trembles:false});}
     close(){this.clear();this.sharper({});this.follower?.close();this.follower=null;this.print.close();}
     /** Drop the object but stay in the room. */
     forget(){if(!this.follower)return this.reset();this.print.reset();this.clear();if(this.map)this.map.shape=null;this.send({type:'forget'});}
@@ -867,10 +868,10 @@
     /** The sharper part of the picture that came with a frame, {gray,width,height,x,y,k}, less its local brightness. */
     sharper({fine}){this.fine?.mat.delete();this.fine=fine?{mat:even(this.cv,fine.gray,fine.width,fine.height,fine.k),x:fine.x,y:fine.y,k:fine.k}:null;}
     whole(){return {mat:PhoneGrip.copy(this.cv,this.follower.last),x:0,y:0,k:1};}
-    step(gray,wanted=false){
+    step(gray,wanted=false,went=null){
       // Corners on and beside the object are not on the table.
       if(this.map?.slab&&this.outline){const m=this.carry(),[a,b,c,d]=this.outline.box,p=.12*Math.max(c-a,d-b);if(m){const q=[[a-p,b-p],[c+p,b-p],[c+p,d+p],[a-p,d+p]].map(([x,y])=>[m[0]*x+m[1]*y+m[2],m[3]*x+m[4]*y+m[5]]),x=q.map(v=>v[0]),y=q.map(v=>v[1]);this.follower.veil=[Math.min(...x),Math.min(...y),Math.max(...x),Math.max(...y)];}}
-      const key=this.follower.next(gray,wanted,this.beats);this.keyed=key?key.n:null;
+      const key=this.follower.next(gray,wanted,this.beats,went);this.keyed=key?key.n:null;
       if(key)this.send({type:'key',key});
     }
     /** The outline of what was tapped, all at once. */
@@ -901,7 +902,7 @@
     printing(frame){this.print.swing=this.swing.some(v=>v)?this.swing:null;this.swing=[0,0];return this.print.update(frame);}
     updated(frame){
       if(!this.follower||this.home===null||frame.width!==this.size.width||frame.height!==this.size.height)return this.out=this.print.update(frame);
-      this.tell(frame.timestamp);this.sharper(frame);this.step(frame.gray,!!this.grip?.want);const by=this.follower.swing;if(by)this.swing=this.swing.map((v,i)=>v+by[i]);
+      this.tell(frame.timestamp);this.sharper(frame);this.step(frame.gray,!!this.grip?.want,frame.went);const by=this.follower.swing;if(by)this.swing=this.swing.map((v,i)=>v+by[i]);
       if(!this.outline||this.taking){this.reel?.push({gray:frame.gray.slice(),live:this.follower.live.map(l=>({id:l.id,at:l.at})),key:this.keyed});if(this.reel?.length>30)this.reel.shift();this.trail();this.film?.push({image:this.fine||this.whole(),live:this.follower.live.map(l=>({id:l.id,at:l.at})),key:this.keyed});this.fine=null;if(this.film?.length>24)this.film=this.film.filter((q,i)=>{if(i%2||q.key!==null)return true;q.image.mat.delete();return false;});this.print.patient=this.pace.late>0;this.printing(frame);return this.out=this.answer(null,'awaiting-mask');}
       // Once the room carries the design, the print is only looked at now and then.
       const sure=this.scene();let r=null;
@@ -912,7 +913,7 @@
       if(this.keyed!==null&&out.valid&&out.by!=='print'){const p=this.at(out,this.outline.point);if(p){(this.shown||=new Map()).set(this.keyed,p);if(this.shown.size>12)this.shown.delete(this.shown.keys().next().value);}}
       // Tells the drawing apart from the camera's movement when the place itself was corrected.
       const base=`${out.by}|${this.map?.serial}|${out.valid?JSON.stringify(out.surface):''}`;const changed=out.valid&&(this.based?.base!==base||this.based.map!==this.map||this.based.fit!==this.fit),flow=out.valid&&(changed||this.grip)?this.passed(out):null;if(changed){this.based={base,map:this.map,fit:this.fit};this.corrected++;out.flow=flow;}
-      this.tighten(out,flow);this.leap(out,flow);out.corrected=this.corrected;if(out.valid){out.gain=this.light(frame.gray,out);out.lean=this.lean;}this.glued(out,flow);out.ready=this.measured(out);return this.out=this.paneled(frame.gray,out);
+      this.tighten(out,flow);this.leap(out,flow);out.corrected=this.corrected;if(out.valid){out.gain=this.light(frame.gray,out);out.lean=this.lean;}this.glued(out,flow);out.ready=this.measured(out);this.out=this.paneled(frame.gray,out);if(this.keyed!==null&&this.out.valid){const p=this.at(this.out,this.outline.point);if(p){this.ended.set(this.keyed,p);if(this.ended.size>12)this.ended.delete(this.ended.keys().next().value);}}this.out.beside=this.aloof>1;return this.out;
     }
     /** What was tapped may be a screen or another plain panel within the object. Its four edges are then followed, see
      *  phone-panel.js, through the pictures that came while the outline was being found as well. */
@@ -1191,6 +1192,8 @@
       // On a flat side the design turns away with the side. When it leaves the outline sideways instead, twice in a row, the thing is round.
       if(this.maybe&&!this.body&&this.shown?.has(n)&&this.first&&!this.first.cut){const beside=this.beside(this.shown.get(n),mask,wide);this.votesOff=beside?(this.votesOff||0)+1:0;if(this.votesOff>1){this.body=this.maybe;this.drum=null;}}
       const m=this.carry(n)||this.where,sure=!!this.carry(n),now=this.heft({mask,width:wide}),was=this.first;
+      // Twice in a row clear of the object: a design hanging in the air is worse than none. It is shown again once an outline has it within.
+      const end=this.ended?.get(n);if(end&&now&&was&&!now.cut){const off=this.away(end,mask,wide),size=Math.sqrt(now.area);if(off<.02*size)this.aloof=0;else if(off>.1*size&&now.area>.3*was.area&&now.area<3*was.area&&this.alike(n,mask,wide))this.aloof++;}
       if(m&&now&&was){
         // Keep the turn from the surroundings and take size and place from the outline.
         if(!sure){const s=Math.sqrt(was.area)*Math.hypot(m[0],m[3]),x=m[0]*was.x+m[1]*was.y+m[2],y=m[3]*was.x+m[4]*was.y+m[5];if(Math.hypot(now.x-x,now.y-y)>.8*s||now.cut||!this.alike(n,mask,wide))return;}
