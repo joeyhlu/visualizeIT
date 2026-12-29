@@ -478,7 +478,7 @@
   function seemsRight(){
     if(doubted?.result===trackingResult)return false;
     if(ride.fits(Overlay.designMesh(placed,trackingResult.state,tracking.width,tracking.height,placement,artBounds),trackingResult.timestamp)){doubted=null;return true;}
-    if(!doubted)trace('place-doubted',{like:+(ride.like||0).toFixed(2)});const since=doubted?.since??performance.now();doubted={since,result:trackingResult};return performance.now()-since>DOUBT;
+    if(!doubted)trace('place-doubted',{like:+(ride.like||0).toFixed(2),gone:+(ride.gone||0).toFixed(2)});const since=doubted?.since??performance.now();doubted={since,result:trackingResult};return performance.now()-since>DOUBT;
   }
   /** The outline just as it was found, carried along from the tapped picture. It is there before the tracker knows the shape and
    *  place of the object, and fits better than a first guess of them. It goes again before it could drift off. */

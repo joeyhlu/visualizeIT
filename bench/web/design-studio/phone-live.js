@@ -18,6 +18,7 @@
   const REACH=2.5,FAINT=4;                    // pixels a corner may be off, and the same for faint marks on a bare table
   const KEYS=36;                              // key frames kept in the map
   const OVAL=.965;                 // an outline this near to an ellipse is a flat disc, such as the seat of a stool, and nothing that stands
+  const LOOKS=6;                   // sides of an object seen before a design on a flat side may turn out to be on a round one
   const PANEL=1.2;                 // how clear the four edges of a panel must be, see phone-panel.js
   const RIVALS=6;                  // rectangles that are tried
   const COVERED=60;                // thirtieths of a second in full view without its edges after which something is in front of a panel
@@ -1102,10 +1103,11 @@
         // A plain side with all the marks beyond its edge, such as a dark screen above a keyboard: they are on another side.
         if(s.kind==='flat'&&got.aside>(g.blind?.55:.65)){g.blind=true;g.adrift=false;}}
       // A few marks seen through a clear glass must not tilt it.
-      const few=s.kind==='flat'&&this.outline.round&&got?.n<40;
+      // Nor may a few beyond the edge of a plain side that do not even agree, such as those on the back of a chair next to its seat.
+      const few=s.kind==='flat'&&(this.outline.round&&got?.n<40||got?.n<100&&got.share<.92&&got.aside>.3);
       // Marks on something round that fit it badly and only when it is bent far: they are on what lies behind the glass.
       this.clearly=s.kind==='round'&&!!got&&!sound&&got.n<60&&(got.share<.7||got.share<.85&&got.far>2);if(this.clearly){g.blind=true;g.adrift=false;}
-      const made=got&&!g.blind&&!g.adrift&&!few&&got.share>=.5?make(got.t):s;g.calm=!!got&&!g.adrift&&got.off<1.5&&got.pairs>1&&got.n>=40;this.better={from:s,map:this.map,count:g.count,made,got};g.settle(n=>seen(made,n));return made;
+      const made=got&&!g.blind&&!g.adrift&&!few&&got.share>=.5?make(got.t):s;g.calm=!!got&&!few&&!g.adrift&&got.off<1.5&&got.pairs>1&&got.n>=40;this.better={from:s,map:this.map,count:g.count,made,got};g.settle(n=>seen(made,n));return made;
     }
     /** Whether the print, taken over some frames, has the tapped spot somewhere else than `other`. Trembling print is
      *  still right on average, and a first guess that is far from it is worse. */
@@ -1131,11 +1133,16 @@
       if(this.taking){this.follower.use(map);this.newer=map;return;}if(map.shape&&map.shape.home!==this.home)map={...map,shape:null,ask:null};
       // Marks that have held on a flat or gently bent side for a while say more than outlines that a round body also fits, such as those of a pair of shoes.
       const s=map.shape;if(s?.kind==='round'&&!s.alike&&s.board&&!this.body?.rim&&!this.body?.neck&&(this.lies||=this.flatter(s)))map={...map,shape:{...s,kind:'flat',data:s.board,rough:false}};
-      const from=this.map;this.follower.use(map);if(this.denies(map))map={...map,shape:from?.serial===map.serial&&from.shape&&!this.denies({...map,shape:from.shape})?from.shape:null};
+      const from=this.map;
+      // A shadow that crosses a seat can look like the side of something round.
+      if(this.wraps(map,from))map={...map,shape:map.shape.board?{...map.shape,kind:'flat',data:map.shape.board,rough:false}:from.shape};
+      this.follower.use(map);if(this.denies(map))map={...map,shape:from?.serial===map.serial&&from.shape&&!this.denies({...map,shape:from.shape})?from.shape:null};
       if(this.map&&this.map.serial!==map.serial){this.moved=false;this.apart=0;this.agreed=0;}this.map=map;if(this.outdone(map))this.map=map={...map,shape:null};
       // Square bottles have necks too. Then much print fits the flat side far better than anything round.
       else if(this.body?.neck&&!this.body.rim&&map.shape?.kind==='flat'&&this.duel?.n>=60&&this.duel.m>=60&&this.duel.body>1.6*this.duel.other){this.map=map={...map,shape:{...map.shape,rough:false}};this.body=null;this.drum=this.board=null;}
       if(map.shape?.edge)this.cut(map.shape.edge);if(map.shape?.unlike&&this.body){this.body=this.maybe=this.rim=null;this.drum=null;}if(map.ask&&this.waiting.length<4)this.waiting.push(map.ask);this.settleLean();}
+    /** Whether a design on show on a flat side would be wrapped round something that was seen from a few sides only. */
+    wraps(map,from){const s=map.shape;return s?.kind==='round'&&s.views<LOOKS&&!s.firm&&!this.body&&!!this.ready&&!!this.out?.valid&&this.out.surface?.kind!=='cylinder'&&from?.shape?.kind==='flat'&&from.serial===map.serial;}
     /** The object has an edge, and only the tapped side of it carries the design. */
     cut(line){
       this.grip?.beside(line);if(!this.mask)return;const {mask,width}=this.mask,k=width/this.size.width,[a,b,c]=line,side=mask.slice();let all=0,off=0;

@@ -65,4 +65,12 @@ const I=[1,0,0,0,1,0],turn=(a,s,dx,dy)=>{const c=Math.cos(a)*s,n=Math.sin(a)*s,x
   const at=T=>seen.map((v,i,m)=>{if(i%7>1)return v;const j=i-i%7,q=go(T,...px(m,j));return i%7?1-(q[1]+.5)/H*2:(q[0]+.5)/W*2-1;});
   assert.ok(ride.fits(at(N),1));assert.ok(!ride.fits(at(turn(.05,1.05,40,30)),1));
 }
+{ // Something plain looks the same a little beside. There the whole object, followed from the tap on, tells a wrong first place.
+  const ride=new Ride(),mesh=design(45),seen=mesh.map((v,i,m)=>i%7===4?(m[i-4]+1)/2:i%7===5?(1-m[i-4])/2:v),all=[];for(let y=-66;y<=66;y+=5)for(let x=-66;x<=66;x+=5)if(Math.hypot(x,y)<66)all.push(W/2+x,H/2+y);
+  const bare=(M,N)=>{const p=picture(M,N);for(let y=0;y<H;y++)for(let x=0;x<W;x++){const q=undo(N,x,y);if(Math.hypot(q[0]-W/2,q[1]-H/2)<48)p[y*W+x]=200;}return p;};
+  let N=I;ride.add(bare(I,I),W,H,0);ride.tap(W/2,H/2);
+  for(let i=1;i<=12;i++){N=after(turn(.004,1.004,2,.5),N);ride.add(bare(N,N),W,H,i);if(i===3)ride.show(mesh,0,'tapped',new Float32Array(all));}
+  const at=T=>seen.map((v,i,m)=>{if(i%7>1)return v;const j=i-i%7,q=go(T,...px(m,j));return i%7?1-(q[1]+.5)/H*2:(q[0]+.5)/W*2-1;});
+  assert.ok(ride.fits(at(N),12)&&ride.gone<.05,`right place is ${ride.gone} off`);ride.fits(at(after(turn(0,1,45,0),N)),12);assert.ok(ride.gone>.35,`half a design beside is ${ride.gone} off`);
+}
 console.log('phone ride: OK');

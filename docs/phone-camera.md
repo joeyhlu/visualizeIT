@@ -682,7 +682,18 @@ There the ride is typically 7.5 pixels from the screen's own four edges at the w
 - **A doubtful first place waits** (`seemsRight` in phone-camera.js). In the page, with quick movement right after the tap, the printed mug's label
   came up far too large and beside it. A design is now first shown when the object there looks like what was tapped, or after 2.5 seconds.
 
-Still weak: a plain chair seat in the page (label crooked or late in some runs), mugs turned quickly, clear glass. No physical phone has been tried.
+Later that day the chair in the page, a plain seat with a shadow passing over it, was run again and again:
+
+- The shadow made the seat look like the side of something round, and the label shrank to a sliver and was gone. A design on
+  show on a flat side is now wrapped round something only once that was seen from six sides (`wraps`).
+- A plain seat looks the same everywhere, so a wrong first place was not noticed. The whole object is now followed from the tap
+  until the design shows, and a place more than a third of the design away from the tapped spot waits (`strays`).
+- A few marks on the back of the chair were taken for part of the seat and pulled its place off. Few marks that lie beyond the
+  edge and do not agree are left out now.
+
+After that 9 of 9 runs kept the label on the seat, in one of them a little off centre. It shows up to two seconds later in some runs.
+
+Still weak: how late the label shows on a plain chair seat, mugs turned quickly, clear glass. No physical phone has been tried.
 
 ## Verification
 

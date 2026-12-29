@@ -13,7 +13,7 @@
   const FADE=.85;                  // how much of a correction by the tracker is still to be made up one picture later
   const LIKELY=.8;                 // how much an object found again looks like it did (1 is the same)
   const SEEK=.2;                   // how far around it is looked for otherwise, in picture heights
-  const ALIKE=.3;                  // how much the object under a new design must look like it did when it was tapped
+  const ALIKE=.3,ASTRAY=.35;                  // how much the object under a new design must look like it did when it was tapped
   const SEEN=6;                    // steps in brightness that count as something to see
   const KEEP=90;                   // pictures remembered
   const STRAY=.03;                 // how far the object may move differently from the whole picture, in picture heights
@@ -121,7 +121,7 @@
 
   class Ride {
     constructor(){this.reset();}
-    reset(){this.found=false;this.sought=0;this.origin=null;this.side=null;this.ref=null;this.alone=false;this.steps=[];this.last=null;this.shown=null;this.off=null;this.base=null;}
+    reset(){this.own=null;this.found=false;this.sought=0;this.origin=null;this.side=null;this.ref=null;this.alone=false;this.steps=[];this.last=null;this.shown=null;this.off=null;this.base=null;}
     /** The next camera picture, numbered `id`. */
     add(gray,w,h,id){
       const now=[{a:gray,w,h}];while(now.length<LEVELS)now.push(halve(now.at(-1)));const was=this.last;this.last=now;
@@ -134,6 +134,7 @@
         const [hold,stiff]=this.what==='design'?[HOLD,STIFF]:[LOOSE,BODY],there=align(was,now,1,spots,M,0),a=align(was,now,1,spots,M,6,hold,stiff),b=a&&align(was,now,0,spots,a.M,6,hold,stiff),as=align(was,now,0,spots,M,0);
         if(there&&b&&as&&b.off<=as.off){const far=apart(spots,b.M,M);if(far<STRAY*h&&hold===HOLD)M=this.lock(was,now,spots,b.M,b.off);else{this.ref=null;if(far<STRAY*h)M=b.M;}}else this.ref=null;
       }
+      if(this.own){const a=align(was,now,1,this.own.spots,whole,6,LOOSE,BODY),b=a&&align(was,now,0,this.own.spots,a.M,4,LOOSE,BODY);this.own=b&&{spots:move(this.own.spots,b.M),M:after(b.M,this.own.M)};}
       this.steps.push({id,M,whole});if(this.side)this.side=move(this.side,M);if(this.steps.length>KEEP)this.steps.shift();if(this.alone&&this.shown)this.shown=this.carry(this.shown,M);
     }
     /** Small errors from picture to picture add up. So the object is also compared with how it looked some pictures ago. */
@@ -174,14 +175,31 @@
     /** The outline of the object in the tapped picture `id` comes some pictures later. By then the way there is a sum of many
      *  steps. So the whole object, `spots` in that picture, is looked for in the newest one directly. */
     hug(spots,id){
-      const from=this.since(id),step=this.steps.at(-1);if(!from||!step.M||!this.origin)return true;const one=this.origin,two=this.last;let best=null;
+      const from=this.since(id),step=this.steps.at(-1);if(!from||!step.M||!this.origin)return true;const M=this.find(spots,from);
+      if(!M)return false;step.M=after(after(M,back(from)),step.M);this.own={spots:move(spots,M),M};return true;
+    }
+    /** The movement of the tapped object, `spots` in the tapped picture, to the newest one. `from` is a first guess. Null when it
+     *  does not look alike anywhere. Looking all around takes a while, so that is done a few times only. */
+    find(spots,from){
+      const one=this.origin,two=this.last;let best=null;
       const fit=(start,levels)=>{let a={M:start};for(const level of levels){a=align(one,two,level,spots,a.M,10,HOLD);if(!a)return;}const like=alike(one[1],two[1],spots,a.M);if(!best||like>best.like)best={M:a.M,like};};
       fit(from,[2,1,0]);
       if(!(best?.like>LIKELY)&&this.sought<2){this.sought++;for(const start of seek(one,two,spots,from))fit(start,[3,2]);if(best)fit(best.M,[1,0]);}
-      if(!(best?.like>LIKELY))return false;step.M=after(after(best.M,back(from)),step.M);return true;
+      this.best=best?.like;return best?.like>LIKELY?best.M:null;
     }
     /** Whether the object under a design at `mesh` in picture `id`, not drawn yet, looks like it did when it was tapped. */
-    fits(mesh,id){const M=this.since(id),like=M&&this.alike(this.carry(mesh,M));this.like=like;return like===null||like>=ALIKE;}
+    fits(mesh,id){
+      const M=this.since(id),now=M&&this.carry(mesh,M),like=M&&this.alike(now);this.like=like;this.gone=now?this.strays(now):null;
+      return (like===null||like>=ALIKE)&&!(this.gone>ASTRAY);
+    }
+    /** How far a design at `mesh` in the newest picture is from the spot that was tapped, in parts of its own size. A plain side looks
+     *  the same everywhere, so the whole object is followed from the tap until the design shows. Null when it was not found. */
+    strays(mesh){
+      const M=this.own?.M;if(!M)return null;
+      const {w,h}=this.last[0];let x=0,y=0,n=0,l=1e9,r=-1e9,t=1e9,b=-1e9;
+      for(let i=0;i<mesh.length;i+=7){if(mesh[i+6]<.3)continue;const X=mesh[i+4]*w-.5,Y=mesh[i+5]*h-.5,u=(mesh[i]+1)/2*w-.5,v=(1-mesh[i+1])/2*h-.5;x+=u-(M[0]*X+M[1]*Y+M[2]);y+=v-(M[3]*X+M[4]*Y+M[5]);n++;l=Math.min(l,u);r=Math.max(r,u);t=Math.min(t,v);b=Math.max(b,v);}
+      return n?Math.hypot(x,y)/n/Math.max(8,Math.sqrt((r-l)*(b-t))):null;
+    }
     /** How much the object under the drawn `mesh` looks like what the design was put on in the tapped picture, from -1 to 1.
      *  Null when there is hardly anything to see there. */
     alike(mesh){
