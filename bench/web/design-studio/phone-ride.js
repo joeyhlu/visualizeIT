@@ -10,14 +10,23 @@
 })(typeof globalThis!=='undefined'?globalThis:this,function(){
   'use strict';
   const LEVELS=4,SEARCH=6;         // halvings of the picture, and how far it is searched in the smallest one, in its pixels
-  const FADE=.75;                  // how much of a correction by the tracker is still to be made up one picture later
+  const FADE=.85;                  // how much of a correction by the tracker is still to be made up one picture later
   const KEEP=90;                   // pictures remembered
   const STRAY=.03;                 // how far the object may move differently from the whole picture, in picture heights
-  const STIFF=10;                  // how much more the turn and stretch of the whole picture count than where it went, on a small part of it
+  const STIFF=1;                  // how much more the turn and stretch of the whole picture count than where it went, on a small part of it
   const NEAR=.09;                  // how far around the tapped spot belongs to the object for sure, in picture heights
+  const PLAIN=5.5;                 // with less to see than this under the design, what is around it on the same side counts as well
+  const HOLD=.001;                 // how much the whole picture's movement counts for what is under the design. More pulls it along with the background
   const SAME=[1,0,0,0,1,0];
   const after=(a,b)=>[a[0]*b[0]+a[1]*b[3],a[0]*b[1]+a[1]*b[4],a[0]*b[2]+a[1]*b[5]+a[2],a[3]*b[0]+a[4]*b[3],a[3]*b[1]+a[4]*b[4],a[3]*b[2]+a[4]*b[5]+a[5]];
 
+  const back=M=>{const d=M[0]*M[4]-M[1]*M[3];return [M[4]/d,-M[1]/d,(M[1]*M[5]-M[4]*M[2])/d,-M[3]/d,M[0]/d,(M[3]*M[2]-M[0]*M[5])/d];};
+  const move=(p,M)=>{const o=new Float32Array(p.length);for(let i=0;i<p.length;i+=2){o[i]=M[0]*p[i]+M[1]*p[i+1]+M[2];o[i+1]=M[3]*p[i]+M[4]*p[i+1]+M[5];}return o;};
+  /** How much there is to see on the spots, in the picture of half the size: the mean step in brightness, along the weaker of two directions. */
+  function seams({a,w,h},spots){
+    let xx=0,yy=0,xy=0,n=0;for(let i=0;i<spots.length;i+=2){const x=Math.round(spots[i]/2),y=Math.round(spots[i+1]/2);if(x<1||y<1||x>w-2||y>h-2)continue;const p=y*w+x,u=(a[p+1]-a[p-1])/2,v=(a[p+w]-a[p-w])/2;xx+=u*u;yy+=v*v;xy+=u*v;n++;}
+    return Math.sqrt(Math.max(0,(xx+yy-Math.hypot(xx-yy,2*xy))/2/(n||1)));
+  }
   function halve({a,w,h}){
     const W=w>>1,H=h>>1,o=new Uint8Array(W*H);
     for(let y=0,k=0;y<H;y++)for(let x=0,i=2*y*w;x<W;x++,i+=2)o[k++]=(a[i]+a[i+1]+a[i+w]+a[i+w+1]+2)>>2;
@@ -79,21 +88,35 @@
 
   class Ride {
     constructor(){this.reset();}
-    reset(){this.alone=false;this.steps=[];this.last=null;this.shown=null;this.off=null;this.base=null;}
+    reset(){this.side=null;this.ref=null;this.alone=false;this.steps=[];this.last=null;this.shown=null;this.off=null;this.base=null;}
     /** The next camera picture, numbered `id`. */
     add(gray,w,h,id){
       const now=[{a:gray,w,h}];while(now.length<LEVELS)now.push(halve(now.at(-1)));const was=this.last;this.last=now;
       if(!was||was[0].w!==w||was[0].h!==h){this.steps=[{id,M:null,whole:null}];this.shown=null;return;}
       if(!this.wide||this.wide.w!==w||this.wide.h!==h){const p=[];for(let y=6;y<h-6;y+=9)for(let x=6;x<w-6;x+=9)p.push(x,y);this.wide={p:new Float32Array(p),w,h};}
       let M=shift(was,now);for(const level of [3,2,1])M=align(was,now,level,this.wide.p,M,level===1?2:4)?.M||M;
-      const whole=M,spots=this.shown&&this.spots(this.shown,w,h);
+      const whole=M,print=this.shown&&this.spots(this.shown,w,h),plain=print&&seams(was[1],print)<PLAIN,spots=plain&&this.side||print;
       if(spots){
         // The object moves a little differently from what is around it. With little to see on it, the picture as a whole counts more.
-        const there=align(was,now,1,spots,M,0),a=align(was,now,1,spots,M,4,.05),b=a&&align(was,now,0,spots,a.M,3,.05),as=align(was,now,0,spots,M,0);
-        if(there&&b&&as&&b.off<=as.off){let far=0;for(let i=0;i<spots.length;i+=20){const x=spots[i],y=spots[i+1];far=Math.max(far,Math.hypot((b.M[0]-M[0])*x+(b.M[1]-M[1])*y+b.M[2]-M[2],(b.M[3]-M[3])*x+(b.M[4]-M[4])*y+b.M[5]-M[5]));}if(far<STRAY*h)M=b.M;}
+        const there=align(was,now,1,spots,M,0),a=align(was,now,1,spots,M,6,HOLD),b=a&&align(was,now,0,spots,a.M,6,HOLD),as=align(was,now,0,spots,M,0);
+        if(there&&b&&as&&b.off<=as.off){let far=0;for(let i=0;i<spots.length;i+=20){const x=spots[i],y=spots[i+1];far=Math.max(far,Math.hypot((b.M[0]-M[0])*x+(b.M[1]-M[1])*y+b.M[2]-M[2],(b.M[3]-M[3])*x+(b.M[4]-M[4])*y+b.M[5]-M[5]));}if(far<STRAY*h){M=this.lock(was,now,spots,b.M,b.off);}else this.ref=null;}else this.ref=null;
       }
-      this.steps.push({id,M,whole});if(this.steps.length>KEEP)this.steps.shift();if(this.alone&&this.shown)this.shown=this.carry(this.shown,M);
+      this.steps.push({id,M,whole});if(this.side)this.side=move(this.side,M);if(this.steps.length>KEEP)this.steps.shift();if(this.alone&&this.shown)this.shown=this.carry(this.shown,M);
     }
+    /** Small errors from picture to picture add up. So the object is also compared with how it looked some pictures ago. */
+    lock(was,now,spots,M,off){
+      const p=this.ref;
+      if(p){
+        const to=after(M,p.M),a=align(p.pic,now,0,p.spots,to,4,.002);
+        if(a&&a.off<1.6*Math.max(off,1)+1){
+          let far=0;for(let i=0;i<p.spots.length;i+=20){const x=p.spots[i],y=p.spots[i+1];far=Math.max(far,Math.hypot((a.M[0]-to[0])*x+(a.M[1]-to[1])*y+a.M[2]-to[2],(a.M[3]-to[3])*x+(a.M[4]-to[4])*y+a.M[5]-to[5]));}
+          if(far<3){M=after(a.M,back(p.M));p.M=a.M;p.age++;const m=a.M;if(p.age<15&&Math.abs(m[0]-1)+Math.abs(m[1])+Math.abs(m[3])+Math.abs(m[4]-1)<.35)return M;}
+        }
+      }
+      this.ref={pic:now,M:SAME,age:0,spots:move(spots,M)};return M;
+    }
+    /** The person moved the design: the next one shows at once where it belongs. */
+    put(){this.shown=this.off=null;}
     /** Until something is drawn, what lies around the tapped spot [x,y] in the newest picture is followed. */
     tap(x,y){
       const {w,h}=this.last[0],N=10,s=NEAR*h/N,p=[],at=(i,j)=>[(x+i*s+.5)/w*2-1,1-(y+j*s+.5)/h*2,0,0,0,0,1];
@@ -119,15 +142,15 @@
     /** Where to draw the design in the newest picture. `mesh` is where the last answer has it, in picture `id`. A newer
      *  answer that differs from the ride so far is made up for over a few pictures. Null when it is too old.
      *  `what` is drawn: one thing does not turn into another. */
-    show(mesh,id,what='design'){
-      if(this.what!==what){this.what=what;this.shown=this.off=null;}
-      const M=this.since(id);if(!M){this.shown=this.off=null;return null;}this.alone=false;
+    show(mesh,id,what='design',side=null){
+      if(this.what!==what){this.what=what;this.shown=this.off=this.base=null;}
+      const M=this.since(id);if(!M){this.shown=this.off=this.side=null;return null;}this.alone=false;
       const out=this.carry(mesh,M),step=this.steps.at(-1),n=mesh.length/7,again=this.at===step.id;
-      if(this.shown?.length===mesh.length&&step.M){
+            if(this.shown?.length===mesh.length&&step.M){
         if(this.base!==mesh){const due=again?this.shown:this.carry(this.shown,step.M);this.off=new Float32Array(2*n);for(let i=0;i<n;i++){this.off[2*i]=due[7*i]-out[7*i];this.off[2*i+1]=due[7*i+1]-out[7*i+1];}}
         if(this.off)for(let i=0;i<n;i++){if(!again){this.off[2*i]*=FADE;this.off[2*i+1]*=FADE;}out[7*i]+=this.off[2*i];out[7*i+1]+=this.off[2*i+1];}
       }else this.off=null;
-      this.base=mesh;this.at=step.id;return this.shown=out;
+      if(this.base!==mesh)this.side=side&&move(side,M);this.base=mesh;this.at=step.id;return this.shown=out;
     }
   }
   return {Ride,align,shift,halve,LEVELS};

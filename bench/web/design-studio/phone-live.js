@@ -988,7 +988,7 @@
       if(this.clearly||this.behind||this.loose){this.glue.close();out.glue='through';out.held=false;this.follows(out);return;}
       out.flow=this.glue.step(this.fine||{mat:this.follower.last,x:0,y:0,k:1},out,flow||this.passed(out));out.glue=this.glue.info.by;out.held=!!out.grip&&this.grip.info?.n>=10;this.follows(out);
     }
-    /** Where the drawing has the tapped spot, much as `Settle` in phone-overlay.js goes about it: it rides on `flow` and
+    /** Where the tapped spot is when it rides on `flow` and
      *  is drawn only gently to the measured place. A cage or a table behind something narrow can carry it off. */
     follows(out){
       const p=this.at(out,this.outline.point);if(!p){this.drawn=null;return;}const m=out.flow,d=this.drawn;let q=p;

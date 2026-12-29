@@ -2,6 +2,7 @@
  * into movements across that surface. */
 (function(root,factory){const api=factory(typeof module==='object'&&module.exports?require('./phone-surface.js'):root.PhoneSurface);if(typeof module==='object'&&module.exports)module.exports=api;else root.PhoneOverlay=api;})(typeof globalThis!=='undefined'?globalThis:this,function(Surface){
   'use strict';
+  const SPOTS=26,AROUND=1.3,BROAD=2.4;       // how finely the side of the object is looked at to follow it, and how much further than the design: on something round, and on a flat side
   const GRID=18,FIT=.82;
   const VERTEX='attribute vec2 at;attribute vec2 art;attribute vec2 seen;attribute float fade;varying vec2 a;varying vec2 s;varying float f;void main(){gl_Position=vec4(at,0.,1.);a=art;s=seen;f=fade;}';
   // Colours are lit on linear values: the design as print under the light of the scene (phone-light.js), then brighter
@@ -131,6 +132,18 @@ void main(){
       return at&&seen&&[at[0]/width*2-1,1-at[1]/height*2,u,v,seen[0]/width,seen[1]/height,s.kind!=='cylinder'?1:Math.min(1,(at[2]-.14)*7)];
     });
   }
+  /** Spots [x,y,...] in pixels of the picture on the tapped side of the object, under the design and around it. `mask` is the
+   *  object in the tapped picture, `wide` pixels wide. Null when little of it is in view. */
+  function sideSpots(placement,state,width,{x,y,scale,rotation},mask,wide){
+    const s=placement.surface,turn=rotation*Math.PI/180,c=Math.cos(turn)*scale/100,n=Math.sin(turn)*scale/100,quad=placement.outline.quad,H=quad&&Surface.quadMap(quad,[[0,0],[1,0],[1,1],[0,1]]),k=wide/s.spec.width,tall=mask.length/wide,p=[],far=s.kind==='cylinder'?AROUND:BROAD,N=SPOTS*Math.sqrt(far/AROUND)|0;
+    for(let j=0;j<=N;j++)for(let i=0;i<=N;i++){
+      const a=(i/N-.5)*far,b=(j/N-.5)*far,uv=placement.at(a*c-b*n+x/100,a*n+b*c+y/100),at=uv&&s.project(uv,state),was=at&&at[2]>.3&&s.project(uv,s.start);if(!was)continue;
+      if(H){const q=Surface.apply(H,was[0],was[1]);if(!q||Math.abs(q[0]-.5)>.53||Math.abs(q[1]-.5)>.53)continue;}
+      else{const X=Math.floor(was[0]*k),Y=Math.floor(was[1]*k);if(!(X>=0&&Y>=0&&X<wide&&Y<tall&&mask[Y*wide+X]))continue;}
+      p.push(at[0],at[1]);
+    }
+    return p.length>120?new Float32Array(p):null;
+  }
   /** Triangles for a picture the size of the tapped frame, such as its outline. */
   function outlineMesh(placement,state,width,height){
     const H=carry(placement,state),[x0,y0,x1,y1]=placement.outline.box,p=8;if(!H)return new Float32Array(0);
@@ -147,95 +160,6 @@ void main(){
     return new Float32Array(out);
   }
 
-  /** Every measurement of where the design belongs is a little off to another side, and the shape of the object is
-   *  measured anew about once a second. Drawn as they come, the design trembles and jumps on the object. So the drawing
-   *  moves with the object's own print from one picture to the next (`Glue` in phone-grip.js), and the measured place
-   *  only pulls at it, too gently to be seen. */
-  const GLIDE=.06,HELD=.09;        // how quickly, per frame of a 30 a second camera: in general, and where the object's own look says where the place is
-  const STEP=.004;                 // the most that is taken out per frame, in half widths of the picture
-  const SURE=.003;                // the same while only the camera's place says where the design belongs, which can be far off for a second
-  const PAST=9;                   // pictures in which `flow` is compared with the measured place
-  const LOOSE=1;                  // how far that must stand out from how much it differs between pictures
-  const MISREAD=.03,ASTRAY=.08;    // how far the print may differ from the look of the object in one picture, and the drawing from it at all
-  const SOFT=.4;                   // how quickly the pull itself changes
-  class Settle {
-    constructor(){this.last=this.raw=this.off=this.speed=this.key=this.time=null;this.past=[];}
-    /** `mesh` is the design at its measured place. `flow` is how the object moved in the picture since the frame before, for
-     *  a picture of `size`: the drawing goes along with that, and what then still lies between it and the measured place is
-     *  taken out slowly, so that neither the trembling of the measurements nor a corrected one shows. Without `flow` the
-     *  design follows its measured place, and glides only when `key` says that this was corrected.
-     *  `held`: the look of the object says where the place is. `around`: `flow` is only that of the picture around it.
-     *  `now` is in milliseconds, or left out for one frame at a time. */
-    ease(mesh,key,now=null,flow=null,size=[1,1],held=false,around=false){
-      const n=mesh.length/7,frames=now===null||this.time===null?1:Math.max(.2,Math.min(4,(now-this.time)*.03)),fits=this.last?.length===mesh.length;this.time=now;
-      if(!fits){this.off=null;this.past.length=0;}const turned=this.off&&moved(this.raw,mesh);
-      if(turned)for(const a of flow?[this.speed]:[this.off,this.speed])for(let i=0;i<n;i++){const x=a[2*i],y=a[2*i+1];a[2*i]=turned[0]*x+turned[1]*y;a[2*i+1]=turned[2]*x+turned[3]*y;}
-      const was=flow&&this.off&&this.off.slice();
-      if(fits&&this.key!==null&&(flow||this.key!==key)){
-        if(!this.off){this.speed=new Float32Array(2*n);this.off=new Float32Array(2*n);}const [w,h]=size,m=flow||[1,0,0,0,1,0],bend=flow&&this.key===key?bending(this.raw,mesh):null;
-        for(let i=0;i<n;i++){
-          const x=(this.last[7*i]+1)/2*w,y=(1-this.last[7*i+1])/2*h;this.off[2*i]=(m[0]*x+m[1]*y+m[2])/w*2-1-mesh[7*i];this.off[2*i+1]=1-(m[3]*x+m[4]*y+m[5])/h*2-mesh[7*i+1];
-          // Something round turns: its middle goes faster than its sides, which `flow` as a whole cannot say.
-          if(bend){this.off[2*i]+=bend[2*i];this.off[2*i+1]+=bend[2*i+1];}
-        }
-      }
-      if(was){
-        // In few pictures a second a quick move is long, and the print can be misread. The measured place is then right, most
-        // of all where the look of the object holds it. What is only around the object moves a little differently from
-        // it, but shows when the measured place hops.
-        const few=frames>1.6;let far=0,most=0;for(let i=0;i<n;i++)far=Math.max(far,Math.hypot(this.off[2*i]-was[2*i],this.off[2*i+1]-was[2*i+1]));
-        if(this.key===key&&(few?around||held&&far>MISREAD:around&&far<MISREAD))this.off.set(was);
-        // So is it where a jerk leaves only the surroundings to go by, and the object's own look has already found its place.
-        if(few||held&&around){for(let i=0;i<n;i++)most=Math.max(most,Math.hypot(this.off[2*i],this.off[2*i+1]));if(most>ASTRAY)for(let i=0;i<2*n;i++)this.off[i]*=ASTRAY/most;}
-      }
-      this.key=key;this.raw=mesh.slice();
-      if(this.off){
-        let most=0;
-        if(flow){
-          // What `flow` and the measured place say about the same movement differs. Where it does so to the same side picture
-          // after picture, `flow` follows something else, such as a reflection. One big step is a measurement that went wrong.
-          const g=held?HELD:GLIDE,step=(held?STEP:SURE),soft=1-Math.exp(-SOFT*frames),late=was&&fits&&this.steady(mesh,was,frames);
-          for(let i=0;i<n;i++){
-            const x=this.off[2*i],y=this.off[2*i+1],l=Math.hypot(x,y),k=Math.min(2*g,step/(l||1)),a=mesh[7*i+2]-.5,b=mesh[7*i+3]-.5;
-            for(const [j,o,e] of [[2*i,x,0],[2*i+1,y,3]]){this.speed[j]+=soft*(-k*o-this.speed[j]);this.off[j]=o+(this.speed[j]-(late?late[e]+late[e+1]*a+late[e+2]*b:0))*frames;}most=Math.max(most,l);
-          }
-        }else{
-          // A spring that never swings past its rest.
-          this.past.length=0;const e=Math.exp(-GLIDE*frames);for(let i=0;i<2*n;i++){const o=this.off[i],b=this.speed[i]+GLIDE*o;this.off[i]=(o+b*frames)*e;this.speed[i]=(this.speed[i]-GLIDE*b*frames)*e;most=Math.max(most,Math.abs(this.off[i]));}
-        }
-        for(let i=0;i<n;i++){mesh[7*i]+=this.off[2*i];mesh[7*i+1]+=this.off[2*i+1];}if(most<.0005&&!flow)this.off=null;
-      }
-      this.last=mesh;return mesh;
-    }
-    /** By how much `flow` was off in most of the last pictures: a shift, and how it changes across the design. */
-    steady(mesh,was,frames){
-      const n=was.length/2,d=[0,0,0,0,0,0];let uu=0,vv=0;
-      for(let i=0;i<n;i++){const u=mesh[7*i+2]-.5,v=mesh[7*i+3]-.5;uu+=u*u;vv+=v*v;for(let j=0;j<2;j++){const e=(this.off[2*i+j]-was[2*i+j])/frames;d[3*j]+=e;d[3*j+1]+=e*u;d[3*j+2]+=e*v;}}
-      for(let j=0;j<2;j++){d[3*j]/=n;d[3*j+1]/=uu;d[3*j+2]/=vv;}this.past.push(d);if(this.past.length>PAST)this.past.shift();
-      const mid=a=>a.sort((a,b)=>a-b)[a.length>>1];if(this.past.length<PAST/2)return null;
-      // Only what stands out from the trembling counts.
-      return d.map((_,k)=>{const m=mid(this.past.map(q=>q[k])),loose=mid(this.past.map(q=>Math.abs(q[k]-m)));return Math.sign(m)*Math.max(0,Math.abs(m)-LOOSE*loose);});
-    }
-    /** The person moved or resized the design to `mesh`: that shows at once. */
-    put(mesh){
-      const n=mesh.length/7;if(this.last?.length!==mesh.length){this.off=null;this.raw=mesh.slice();return this.last=mesh;}
-      this.raw=mesh.slice();if(this.off)for(let i=0;i<n;i++){mesh[7*i]+=this.off[2*i];mesh[7*i+1]+=this.off[2*i+1];}return this.last=mesh;
-    }
-  }
-  /** What is left of the movement between two meshes of the same shape when their turn, stretch and shift as a whole is taken out. */
-  function bending(from,to){
-    const n=from.length/7,M=[0,1,2].map(()=>new Array(5).fill(0));
-    for(let i=0;i<n;i++){const x=from[7*i],y=from[7*i+1],r=(from[7*i+2]-.5)**2+(from[7*i+3]-.5)**2,w=from[7*i+6]>.3?1/(1+8*r)**2:0,t=[x,y,1];for(let j=0;j<3;j++){for(let k=0;k<3;k++)M[j][k]+=w*t[j]*t[k];M[j][3]+=w*t[j]*to[7*i];M[j][4]+=w*t[j]*to[7*i+1];}}
-    const a=Surface.solve(M.map(r=>[r[0],r[1],r[2],r[3]])),b=Surface.solve(M.map(r=>[r[0],r[1],r[2],r[4]]));if(!a||!b)return null;
-    const out=new Float32Array(2*n);let most=0;for(let i=0;i<n;i++){const x=from[7*i],y=from[7*i+1];out[2*i]=to[7*i]-a[0]*x-a[1]*y-a[2];out[2*i+1]=to[7*i+1]-b[0]*x-b[1]*y-b[2];most=Math.max(most,Math.abs(out[2*i]),Math.abs(out[2*i+1]));}
-    return most<.03?out:null;
-  }
-  /** How the picture of the design was turned and scaled between two frames, as a 2 by 2 matrix, or null. */
-  function moved(from,to){
-    const n=from.length/7;let ax=0,ay=0,bx=0,by=0;for(let i=0;i<n;i++){ax+=from[7*i];ay+=from[7*i+1];bx+=to[7*i];by+=to[7*i+1];}ax/=n;ay/=n;bx/=n;by/=n;
-    let xx=0,xy=0,yy=0,ux=0,uy=0,vx=0,vy=0;for(let i=0;i<n;i++){const x=from[7*i]-ax,y=from[7*i+1]-ay,u=to[7*i]-bx,v=to[7*i+1]-by;xx+=x*x;xy+=x*y;yy+=y*y;ux+=u*x;uy+=u*y;vx+=v*x;vy+=v*y;}
-    const d=xx*yy-xy*xy;if(!(d>1e-3*(xx+yy)**2))return null;const m=[(ux*yy-uy*xy)/d,(uy*xx-ux*xy)/d,(vx*yy-vy*xy)/d,(vy*xx-vx*xy)/d],size=m[0]*m[3]-m[1]*m[2];return size>.7&&size<1.4&&m.every(v=>Math.abs(v)<1.4)?m:null;
-  }
   class Painter {
     constructor(){
       const canvas=this.canvas=document.createElement('canvas'),gl=this.gl=canvas.getContext('webgl',{alpha:true,premultipliedAlpha:true,antialias:true});
@@ -285,5 +209,5 @@ void main(){
     for(let y=ends[0][2];y<=ends.at(-1)[2];y++)for(let x=Math.ceil(left[y]);x<=right[y];x++){out[y*width+x]=255;full++;}
     return area>.92*full?out:mask;
   }
-  return {whole,Placement,Painter,Settle,content,designMesh,outlineMesh,maskMesh,proportion};
+  return {whole,Placement,Painter,content,designMesh,sideSpots,outlineMesh,maskMesh,proportion};
 });

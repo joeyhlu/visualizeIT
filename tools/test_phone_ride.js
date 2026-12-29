@@ -24,14 +24,28 @@ const I=[1,0,0,0,1,0],turn=(a,s,dx,dy)=>{const c=Math.cos(a)*s,n=Math.sin(a)*s,x
 }
 { // A correction is made up for over some pictures, and one thing never turns into another.
   const ride=new Ride(),a=design(),b=a.map((v,i)=>i%7===0?v+20/W:v),still=picture(I,I);ride.add(still,W,H,0);ride.show(a,0);ride.add(still,W,H,1);
-  let left=far(ride.show(b,1),b,I);assert.ok(left>5&&left<9,`first picture after a correction of 10 px: ${left.toFixed(1)} px left`);
+  let left=far(ride.show(b,1),b,I);assert.ok(left>5&&left<9.5,`first picture after a correction of 10 px: ${left.toFixed(1)} px left`);
   const same=far(ride.show(b,1),b,I);assert.ok(Math.abs(same-left)<.1,'drawing the same picture again changes nothing');
-  for(let i=2;i<14;i++){ride.add(still,W,H,i);const now=far(ride.show(b,1),b,I);assert.ok(now<=left+.1);left=now;}assert.ok(left<.6);
+  for(let i=2;i<24;i++){ride.add(still,W,H,i);const now=far(ride.show(b,1),b,I);assert.ok(now<=left+.1);left=now;}assert.ok(left<.6);
   assert.ok(far(ride.show(a,1,'outline'),a,I)<.1,'the outline does not start from where the design was');
 }
 { // Right after a tap nothing is drawn yet, and what lies around the finger is followed.
   const ride=new Ride(),mesh=design(30);ride.add(picture(I,I),W,H,0);ride.tap(W/2,H/2);let N=I,M=I;
   for(let i=1;i<=10;i++){M=after(turn(0,1,3,0),M);N=after(turn(0,1,5,1),N);ride.add(picture(M,N),W,H,i);}
   const off=far(ride.show(mesh,0,'tapped'),mesh,N);assert.ok(off<2,`the outline of the tapped object is ${off.toFixed(2)} px off`);
+}
+{ // A long walk: the object keeps turning and growing while the room goes the other way. Small errors must not add up.
+  const ride=new Ride(),mesh=design();ride.add(picture(I,I),W,H,0);ride.show(mesh,0);let M=I,N=I,shown;
+  for(let i=1;i<=40;i++){M=after(turn(.002,1.001,-1.3,.6),M);N=after(turn(-.004,1.003,.9,-.5),N);ride.add(picture(M,N),W,H,i);shown=ride.show(mesh,0);}
+  const off=far(shown,mesh,N);assert.ok(off<1,`after 40 pictures the design is ${off.toFixed(2)} px off`);
+}
+{ // Nothing to see under the design: what is around it on the same side says how it goes, not the room.
+  const ride=new Ride(),mesh=design(22),ring=[];for(let y=-66;y<=66;y+=5)for(let x=-66;x<=66;x+=5)if(Math.hypot(x,y)<64)ring.push(W/2+x,H/2+y);
+  const bare=(M,N)=>{const p=picture(M,N);for(let y=0;y<H;y++)for(let x=0;x<W;x++){const q=undo(N,x,y);if(Math.hypot(q[0]-W/2,q[1]-H/2)<38)p[y*W+x]=200;}return p;};
+  const run=side=>{ride.reset();ride.add(bare(I,I),W,H,0);ride.show(mesh,0,'design',side);let M=I,N=I,shown;for(let i=1;i<=12;i++){M=after(turn(0,1,2,0),M);N=after(turn(0,1,3.5,1),N);ride.add(bare(M,N),W,H,i);shown=ride.show(mesh,0,'design',side);}return far(shown,mesh,N);};
+  const off=run(new Float32Array(ring)),blind=run(null);assert.ok(off<1&&blind>5,`${off.toFixed(2)} px off with what is around it, ${blind.toFixed(2)} without`);
+}
+{ // The person drags the design: that shows at once.
+  const ride=new Ride(),a=design(),b=a.map((v,i)=>i%7===0?v+20/W:v),still=picture(I,I);ride.add(still,W,H,0);ride.show(a,0);ride.add(still,W,H,1);ride.put();assert.ok(far(ride.show(b,1),b,I)<.1);
 }
 console.log('phone ride: OK');

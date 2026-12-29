@@ -34,7 +34,7 @@
   const QUALITY_GATES=Object.freeze({freshMs:FRESH_MS,sourceMaxEdge:DISPLAY_EDGE,trackerMaxEdge:TRACK_EDGE,startupWatchdogMs:1500,tickIntervalMs:14});
   // The tracker gives up only for these; anything else it recovers from by itself.
   const FATAL=new Set(['insufficient-features','empty-mask','not-started','dimension-change']);
-  let stream=null,animation=null,busy=false,facing='environment',runtime='idle',hover={x:.5,y:.5},sourceTimestamp=0,sourceIdentity=null,lastTick=0,sourceOrientation='',trackingResult=null,trackingLost=false,searching=false,painter=null,placed=null,settle=null,placedSerial=0,lamp=null,artBounds=undefined,grabbed=null,grabbedAt=0,candidateReady=false,cameraStalled=false;
+  let stream=null,animation=null,busy=false,facing='environment',runtime='idle',hover={x:.5,y:.5},sourceTimestamp=0,sourceIdentity=null,lastTick=0,sourceOrientation='',trackingResult=null,trackingLost=false,searching=false,painter=null,placed=null,placedSerial=0,lamp=null,artBounds=undefined,grabbed=null,grabbedAt=0,candidateReady=false,cameraStalled=false;
   let decodedCallback=null,decodedSerial=0,decodedArrival=0,useDecodedCallback=false,counterSupported=false;
   let cameraGeneration=0;
   let renderMode='raw',cameraStarted=0,acceptedFrames=0,rejectedFrame='not-started',captureError=null,selectionError=null;
@@ -48,7 +48,7 @@
   // Segmentation: idle | pending | nonempty | rejected. Tap marker acknowledges a tap; it is not an outline.
   const segmentation={state:'idle',reason:null,startedAt:0,latencyMs:null,pixels:0,requests:0};
   let tapMarker=null;
-  const ride=root.PhoneRide?new root.PhoneRide.Ride():null;let eased=null,traced=null,tapped=null,seen=1;
+  const ride=root.PhoneRide?new root.PhoneRide.Ride():null;let drawn=null,traced=null,tapped=null,seen=1;
   const timings={rideMs:null,captureMs:null,readbackMs:null,trackerMs:null,renderMs:null,segmentationMs:null};
   // In-memory only, numeric/short-state entries. No images, masks, device IDs, storage or network.
   const traceLog=[];
@@ -451,14 +451,14 @@
       if(!painter||painter.lost)dress();
       // The shape is measured better as more sides are seen.
       if(!placed||placed.outline.key!==state.frame.frameId||(placed.surface.spec!==shape&&JSON.stringify(placed.surface.spec)!==JSON.stringify(shape)))
-        {if(placed?.outline.key!==state.frame.frameId)settle=new Overlay.Settle();const before=confirmed&&placed?.outline.key===state.frame.frameId&&(placed.shown||placed.surface.kind==='cylinder'&&shape.kind==='cylinder')?placed:null;placed=new Overlay.Placement(root.PhoneSurface.fromSpec(shape),{...trackingResult.outline,key:state.frame.frameId},before);placed.serial=++placedSerial;placed.shown=!!before?.shown;}
+        {const before=confirmed&&placed?.outline.key===state.frame.frameId&&(placed.shown||placed.surface.kind==='cylinder'&&shape.kind==='cylinder')?placed:null;placed=new Overlay.Placement(root.PhoneSurface.fromSpec(shape),{...trackingResult.outline,key:state.frame.frameId},before);placed.serial=++placedSerial;placed.shown=!!before?.shown;}
       painter.begin(scene.width,scene.height);if(lamp?.relief)painter.under(scene);
       // The design waits a moment until its place is measured, see `measured` in phone-live.js. Without a room there is nothing to wait for.
       if(confirmed&&appliedByUser&&(placed.shown||trackingResult.ready!==false)){
-        placed.shown=true;const put={...placement},moved=!!settle.placed&&['x','y','scale','rotation'].some(k=>settle.placed[k]!==put[k]),fresh=settle.drawn!==trackingResult;
-        if(fresh)eased=settle.ease(Overlay.designMesh(placed,where,w,h,moved?settle.placed:placement,artBounds),`${placed.serial}|${trackingResult.corrected}`,performance.now(),trackingResult.flow,[w,h],!!trackingResult.held,trackingResult.glue==='around').slice();
-        if(moved){eased=settle.put(Overlay.designMesh(placed,where,w,h,placement,artBounds)).slice();ride.off=ride.shown=null;}settle.placed=put;settle.drawn=trackingResult;
-        const mesh=ride.show(eased,trackingResult.timestamp);
+        placed.shown=true;const put=['x','y','scale','rotation'].map(k=>placement[k]).join(),moved=drawn?.of===placed.outline.key&&drawn.put!==put;
+        if(moved||drawn?.result!==trackingResult)drawn={of:placed.outline.key,put,result:trackingResult,mesh:Overlay.designMesh(placed,where,w,h,placement,artBounds),side:tapped&&Overlay.sideSpots(placed,where,w,placement,tapped.mask,tapped.wide)};
+        if(moved)ride.put();
+        const mesh=ride.show(drawn.mesh,trackingResult.timestamp,'design',drawn.side);
         // It fades out while newer outlines have the object somewhere else.
         seen=Math.max(0,Math.min(1,seen+(trackingResult.beside?-.2:.2)));if(mesh&&seen)painter.draw('design',mesh,{mask:'mask',light:gain,lean,scene:lamp,opacity:seen*placement.opacity/100});
       }
@@ -468,7 +468,7 @@
       }
       ctx.drawImage(painter.canvas,0,0);
     }else{
-      if(settle)settle.last=null;
+      drawn=null;
       if(candidateReady&&!trackingLost&&tapped&&!placed?.shown&&sourceTimestamp-tapped.id<LONGEST){if(!painter||painter.lost)dress();painter.begin(scene.width,scene.height);if(drawTapped())ctx.drawImage(painter.canvas,0,0);}
     }
     timings.renderMs=ms(performance.now()-start);
@@ -600,7 +600,7 @@
       trace('mask',{ms:segmentation.latencyMs,px:pixels});
       if(!pixels){rejectTap('segmentation','empty-mask','The tap produced an empty outline.');return;}
       // It shows at once. What can be done with it waits until the tracker has taken it for the tapped frame.
-      tapped={id:sourceId,mesh:Overlay.maskMesh(mask,tag.width,tag.height)};buildCandidate(mask,tag.width,tag.height);status('Outline found');
+      tapped={id:sourceId,mesh:Overlay.maskMesh(mask,tag.width,tag.height),mask,wide:tag.width};buildCandidate(mask,tag.width,tag.height);status('Outline found');
       const taken=await tracker.setMask({mask,width:tag.width,height:tag.height,point:onto(mask,tag.width,tag.height,point)});
       if(!taken||!state.accept(tag,mask))return;
       segmentation.state='nonempty';trackingResult=taken;trace('set-mask',{valid:!!taken.valid,reason:taken.reason});

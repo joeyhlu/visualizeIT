@@ -75,43 +75,20 @@ function cover(){
   assert(whole(bottle,W,H)===bottle,'the space beside the neck of a bottle is not the bottle');
 }
 
-/** A square of 2 by 2 points as the drawing gets it. In a picture 2 wide, 1 step in the drawing is 1 step in the picture. */
-const drawn=x=>Float32Array.from([[0,0],[.2,0],[0,.2],[.2,.2]].flatMap(([a,b])=>[x+a,b,a/.2,b/.2,0,0,1])),RIDE=[1,0,.01,0,1,0];
-const steps=seen=>seen.slice(1).map((v,i)=>v-seen[i]),largest=a=>Math.max(...a.map(Math.abs));
-
-function glide(){
-  // The object moves by .01 a picture. In picture 3 a better measurement puts the design .1 to the right.
-  const {Settle}=require(path.join(web,'phone-overlay.js')),settle=new Settle(),seen=[],N=240;
-  for(let i=0;i<N;i++)seen.push(settle.ease(drawn(.01*i+(i>2?.1:0)),i>2?'b':'a',null,RIDE,[2,2])[0]);
-  const s=steps(seen);assert(largest(s.slice(0,2).map(v=>v-.01))<1e-6,'the movement of the object shows at once');
-  assert(largest(s.map(v=>v-.01))<.003,'the correction is spread too thin to be seen');
-  assert(largest(steps(s))<.0015,'and starts and ends gently');
-  assert(Math.abs(seen.at(-1)-.01*(N-1)-.1)<.005,'and it arrives');
-}
-
-function glued(){
-  // The measured place trembles, while the print of the object says how it really moved.
-  const {Settle}=require(path.join(web,'phone-overlay.js'));let seed=5;const noise=()=>((seed=seed*16807%2147483647)/2147483647-.5)*.02;
-  for(const held of [false,true]){
-    const settle=new Settle(),off=[];for(let i=0;i<150;i++)off.push(settle.ease(drawn(.01*i+noise()),'a',null,RIDE,[2,2],held)[0]-.01*i);
-    assert(largest(steps(off))<.0045,`the design does not tremble along with its measurements: ${largest(steps(off)).toFixed(4)}`);assert(largest(off)<.02,'and does not wander off');
-  }
-  // The print is always read a little short, as on a shiny side. The look of the object still holds the design in place.
-  const settle=new Settle();let x=0;for(let i=0;i<150;i++)x=settle.ease(drawn(.01*i),'a',null,[1,0,.0085,0,1,0],[2,2],true)[0]-.01*i;assert(Math.abs(x)<.004,`no lag builds up: ${x.toFixed(4)}`);
-  // Far off for a second, then right again: the drawing hardly follows.
-  // A jerk: for one picture only the surroundings say how things moved, and wrongly, while the object's own look has found its place.
-  const jerk=new Settle();let left=0;for(let i=0;i<40;i++){const x=jerk.ease(drawn(.01*i),i<20?'a':'b',null,i===20?[1,0,.3,0,1,0]:RIDE,[2,2],true,i===20)[0]-.01*i;if(i>=20)left=Math.max(left,Math.abs(x));}assert(left<.09,`a jerk does not throw it off: ${left.toFixed(3)}`);
-  const calm=new Settle(),far=[];for(let i=0;i<100;i++)far.push(calm.ease(drawn(.01*i+(i>20&&i<50?.4:0)),'a',null,RIDE,[2,2])[0]-.01*i);assert(largest(far)<.09,`a place that is wrong for a second does not take the design along: ${largest(far).toFixed(3)}`);
-}
-
-function dragged(){
-  const {Settle}=require(path.join(web,'phone-overlay.js')),settle=new Settle();settle.ease(drawn(0),'a',null,RIDE,[2,2]);settle.ease(drawn(.05),'a',null,RIDE,[2,2]);
-  const before=settle.last[0],after=settle.put(drawn(.35))[0];assert(Math.abs(after-before-.3)<1e-6,'a finger moves the design at once');
+function side(){
+  // The spots the drawing is followed by lie on the tapped thing, around the design, and move with it.
+  const O=require(path.join(web,'phone-overlay.js')),S=require(path.join(web,'phone-surface.js'));
+  const wide=200,mask=new Uint8Array(wide*200);for(let y=60;y<140;y++)for(let x=50;x<150;x++)mask[y*wide+x]=1;
+  const place=new O.Placement(S.fromSpec({kind:'plane',width:200,height:200}),{box:[50,60,150,140],point:[100,100],left:[50,100],right:[150,100],quad:null}),put={x:0,y:0,scale:100,rotation:0};
+  const at=O.sideSpots(place,[1,0,0,0,1,0,0,0,1],200,put,mask,wide),gone=O.sideSpots(place,[1,0,9,0,1,-4,0,0,1],200,put,mask,wide),xs=[],ys=[];for(let i=0;i<at.length;i+=2){xs.push(at[i]);ys.push(at[i+1]);}
+  assert(Math.min(...xs)>=50&&Math.max(...xs)<=150&&Math.min(...ys)>=60&&Math.max(...ys)<=140,'none beside it');assert(Math.max(...xs)-Math.min(...xs)>90,'all across it');
+  assert.equal(at.length,gone.length);assert(Math.abs(gone[0]-at[0]-9)<1e-3&&Math.abs(gone[1]-at[1]+4)<1e-3,'they go where it goes');
+  assert.equal(O.sideSpots(place,[1,0,0,0,1,0,0,0,1],200,put,new Uint8Array(mask.length),wide),null,'nothing to go by');
 }
 
 async function main(){
   if(!fs.existsSync(file)){console.log('NOT tested: run python -m tools.phone_runtime --prepare');process.exitCode=1;return;}
   const cv=require(file);if(!cv.Mat)await new Promise(done=>{cv.onRuntimeInitialized=done;});
-  outlines(cv);grains();flat();light();relief();cover();glide();glued();dragged();console.log('Look of the design: outlines, place, light, folds, cover, corrections and a steady drawing passed.');
+  outlines(cv);grains();flat();light();relief();cover();side();console.log('Look of the design: outlines, place, light, folds, cover and spots to follow passed.');
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});

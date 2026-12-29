@@ -282,7 +282,7 @@
   /** How the object itself moved from one picture to the next, by the print under the design. Where the design is comes
    *  from a measurement of its own in every picture, and each is a little off to another side: drawn as they are, the
    *  design trembles. Two pictures in a row look nearly the same, so this movement is found to a tenth of a pixel, and
-   *  the drawing rides along with it (`Settle` in phone-overlay.js). */
+   *  the tapped spot rides along with it (`follows` in phone-live.js). */
   class Glue {
     constructor(grip){this.grip=grip;this.was=null;this.move=null;this.age=0;this.info=null;}
     close(){this.was?.image.mat.delete();this.was=null;}
