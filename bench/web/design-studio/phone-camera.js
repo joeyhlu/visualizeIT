@@ -29,7 +29,7 @@
   const trackingContext=tracking.getContext('2d',{willReadFrequently:true});
   const Overlay=root.PhoneOverlay,tracker=root.PhoneTrackerClient?new root.PhoneTrackerClient():null;
   const pictures=new Map();let outlining=null;         // small pictures of key frames, for more outlines of the object
-  const DISPLAY_EDGE=960,TRACK_EDGE=480,PICTURE_EDGE=640,PICTURES=24,FRESH_MS=700,OLDEST=600,LONGEST=3000,SEEN=700,GONE=300,HISTORY_LIMIT=6,TRACE_LIMIT=32;
+  const DISPLAY_EDGE=960,TRACK_EDGE=480,PICTURE_EDGE=640,PICTURES=24,FRESH_MS=700,OLDEST=600,LONGEST=3000,SEEN=700,GONE=300,DOUBT=2500,HISTORY_LIMIT=6,TRACE_LIMIT=32;
   // Limits reported with diagnostics.
   const QUALITY_GATES=Object.freeze({freshMs:FRESH_MS,sourceMaxEdge:DISPLAY_EDGE,trackerMaxEdge:TRACK_EDGE,startupWatchdogMs:1500,tickIntervalMs:14});
   // The tracker gives up only for these; anything else it recovers from by itself.
@@ -48,7 +48,7 @@
   // Segmentation: idle | pending | nonempty | rejected. Tap marker acknowledges a tap; it is not an outline.
   const segmentation={state:'idle',reason:null,startedAt:0,latencyMs:null,pixels:0,requests:0};
   let tapMarker=null;
-  const ride=root.PhoneRide?new root.PhoneRide.Ride():null;let drawn=null,traced=null,tapped=null,seen=1;
+  const ride=root.PhoneRide?new root.PhoneRide.Ride():null;let drawn=null,traced=null,tapped=null,seen=1,doubted=null;
   const timings={rideMs:null,captureMs:null,readbackMs:null,trackerMs:null,renderMs:null,segmentationMs:null};
   // In-memory only, numeric/short-state entries. No images, masks, device IDs, storage or network.
   const traceLog=[];
@@ -454,7 +454,7 @@
         {const before=confirmed&&placed?.outline.key===state.frame.frameId&&(placed.shown||placed.surface.kind==='cylinder'&&shape.kind==='cylinder')?placed:null;placed=new Overlay.Placement(root.PhoneSurface.fromSpec(shape),{...trackingResult.outline,key:state.frame.frameId},before);placed.serial=++placedSerial;placed.shown=!!before?.shown;}
       painter.begin(scene.width,scene.height);if(lamp?.relief)painter.under(scene);
       // The design waits a moment until its place is measured, see `measured` in phone-live.js. Without a room there is nothing to wait for.
-      if(confirmed&&appliedByUser&&(placed.shown||trackingResult.ready!==false)){
+      if(confirmed&&appliedByUser&&(placed.shown||trackingResult.ready!==false&&seemsRight())){
         placed.shown=true;const put=['x','y','scale','rotation'].map(k=>placement[k]).join(),moved=drawn?.of===placed.outline.key&&drawn.put!==put;
         if(moved||drawn?.result!==trackingResult)drawn={of:placed.outline.key,put,result:trackingResult,mesh:Overlay.designMesh(placed,where,w,h,placement,artBounds),side:tapped&&Overlay.sideSpots(placed,where,w,placement,tapped.mask,tapped.wide)};
         if(moved)ride.put();
@@ -462,7 +462,7 @@
         // It fades out while newer outlines have the object somewhere else.
         seen=Math.max(0,Math.min(1,seen+(trackingResult.beside?-.2:.2)));if(mesh&&seen)painter.draw('design',mesh,{mask:'mask',light:gain,lean,scene:lamp,opacity:seen*placement.opacity/100});
       }
-      else if(trackingResult.ready!==false||!drawTapped()){
+      else if(trackingResult.ready!==false&&!doubted||!drawTapped()){
         if(traced?.of!==trackingResult)traced={of:trackingResult,mesh:Overlay.outlineMesh(placed,where,w,h)};
         const mesh=ride.show(traced.mesh,trackingResult.timestamp,'outline');if(mesh)painter.draw('outline',mesh);
       }
@@ -473,11 +473,18 @@
     }
     timings.renderMs=ms(performance.now()-start);
   }
+  /** A first place can be wrong when the camera moves quickly right after the tap. If the object there does not look like what
+   *  was tapped, a better measured place is waited for, though not for ever: clear glass never looks the same. */
+  function seemsRight(){
+    if(doubted?.result===trackingResult)return false;
+    if(ride.fits(Overlay.designMesh(placed,trackingResult.state,tracking.width,tracking.height,placement,artBounds),trackingResult.timestamp)){doubted=null;return true;}
+    if(!doubted)trace('place-doubted',{like:+(ride.like||0).toFixed(2)});const since=doubted?.since??performance.now();doubted={since,result:trackingResult};return performance.now()-since>DOUBT;
+  }
   /** The outline just as it was found, carried along from the tapped picture. It is there before the tracker knows the shape and
    *  place of the object, and fits better than a first guess of them. It goes again before it could drift off. */
   function drawTapped(){
     if(!tapped)return false;tapped.first??=sourceTimestamp;const left=1-(sourceTimestamp-tapped.first-SEEN)/GONE;if(left<=0)return true;
-    const mesh=ride.show(tapped.mesh,tapped.id,'tapped');if(mesh)painter.draw('outline',mesh,{opacity:Math.min(1,left)});return !!mesh;
+    const mesh=ride.show(tapped.mesh,tapped.id,'tapped',tapped.side);if(mesh)painter.draw('outline',mesh,{opacity:Math.min(1,left)});return !!mesh;
   }
   /** Hand the pictures to the graphics chip: on first use, and again if the phone dropped them. */
   function dress(){painter=new Overlay.Painter();painter.picture('design',appliedArtwork);painter.picture('mask',maskCanvas);painter.picture('outline',candidate);}
@@ -582,7 +589,7 @@
     const tag=state.select(point,source.width,source.height,sourceOrientation,sourceTimestamp);if(!tag)return;
     snapshot.width=source.width;snapshot.height=source.height;snapshot.getContext('2d').drawImage(source,0,0);
     trackingResult=null;trackingLost=false;candidateReady=false;busy=true;
-    const sourceId=sourceTimestamp;tapped=null;seen=1;ride?.reset();ride?.add(smallGrey(source),tracking.width,tracking.height,sourceTimestamp);ride?.tap(point.x*tracking.width,point.y*tracking.height);
+    const sourceId=sourceTimestamp;tapped=null;seen=1;doubted=null;ride?.reset();ride?.add(smallGrey(source),tracking.width,tracking.height,sourceTimestamp);ride?.tap(point.x*tracking.width,point.y*tracking.height);
     Object.assign(segmentation,{state:'pending',reason:null,startedAt:performance.now(),latencyMs:null,pixels:0});segmentation.requests++;
     tracker.start(trackingFrame(source,sourceTimestamp,around(point),560),tag.epoch,point).catch(()=>{});
     render();ui();status('Outlining…');
@@ -600,7 +607,7 @@
       trace('mask',{ms:segmentation.latencyMs,px:pixels});
       if(!pixels){rejectTap('segmentation','empty-mask','The tap produced an empty outline.');return;}
       // It shows at once. What can be done with it waits until the tracker has taken it for the tapped frame.
-      tapped={id:sourceId,mesh:Overlay.maskMesh(mask,tag.width,tag.height),mask,wide:tag.width};buildCandidate(mask,tag.width,tag.height);status('Outline found');
+      tapped={id:sourceId,mesh:Overlay.maskMesh(mask,tag.width,tag.height),mask,wide:tag.width,side:Overlay.maskSpots(mask,tag.width,tracking.width)};buildCandidate(mask,tag.width,tag.height);status('Outline found');
       const taken=await tracker.setMask({mask,width:tag.width,height:tag.height,point:onto(mask,tag.width,tag.height,point)});
       if(!taken||!state.accept(tag,mask))return;
       segmentation.state='nonempty';trackingResult=taken;trace('set-mask',{valid:!!taken.valid,reason:taken.reason});

@@ -638,7 +638,7 @@ a second. Every label was in its place and the whole still looked bad. Judge the
   corners, and with them the room, at times for seconds. It now looks for them where the ride says. 17 clips, one run each: one cup had the
   room lost 72% of the time without this and never with it, another 9% and never. The other clips are about the same.
 - **The outline shows as soon as it is found**, about half a second after the tap, and rides along for a second. It drifts a little on round and
-  clear things, so it goes again before that is seen much.
+  clear things, so it goes again before that is seen much. (Since 29 December it is looked for in every picture, see below.)
 - **A straight start.** A round thing waits until it is known which way it stands, and a clear one until the room has measured its place.
   A flat side is shown as soon as its own marks have agreed with the room for five pictures (cereal box 2.7 to 2.0 seconds after the tap).
   Labels appear 1 to 2.5 seconds after the tap at this computer's speed.
@@ -647,6 +647,42 @@ a second. Every label was in its place and the whole still looked bad. Judge the
 
 In the page in an emulated iPhone, with software graphics, 17 to 24 pictures a second were shown. No physical phone has been tried.
 Still weak: wine glasses, one plain white mug on a shelf (label a little beside it for moments), a chair seat that slid 25 pixels in one of four runs.
+
+### Locked to the object's own print, 29 December 2026
+
+Next to the recorded version (`scripts/map_video.py`) on the same clips the live label still slipped and shook. The recorded one solves
+the whole clip at once and then holds the label to the object's print in every picture. Measured as how far the drawn label moves
+against the undrawn object below it over 6 pictures, typical, in pixels of 1080:
+
+| Clip | live, 27 December | live, now | recorded |
+|---|---|---|---|
+| book | .92 | .48 | .53 |
+| cereal box | 1.16 | .52 | .41 |
+| wine bottle | 1.17 | .76 | .57 |
+| hair oil bottle | 3.45 | 1.19 | 1.35 |
+| shoe | 1.7 | 1.08 | .73 |
+| chair | 2.2 | 1.59 | 1.07 |
+| yellow mug | 2.03 | 1.88 | .42 |
+| printed mug | 9.8 | 4.1 | 1.5 |
+| laptop | 4.1 | 5.0 | 2.7 |
+
+The last two are read with care: on the mug the number changes by a few pixels from run to run, and on the bright, empty screen flow has little to go by.
+Between two answers the ride there is now 7.5 pixels from the screen's own four edges at the most distant corner, before 13.
+
+- **No pull from the background** (`HOLD`, `STIFF`). The ride leaned on how the whole picture moved. An object that is walked around moves
+  differently, so the label lagged by up to a tenth of every movement. Now that only counts where there is nothing to see.
+- **Compared with some pictures ago** (`lock`). Small errors from picture to picture add up, so the object is also compared with how it looked up to 15
+  pictures ago.
+- **One smoothing, not two.** `Settle` smoothed the answers in the tracker's rhythm and the ride did so again in the camera's. The first one
+  worked against the ride and is gone. On the printed mug that alone more than halved the wander.
+- **The rest of the side** (`sideSpots`). Where there is little to see under the design (`PLAIN`), such as a screen or a seat, the tapped side
+  around it counts as well. On the chair a passing shadow had dragged the label along by up to 50 pixels.
+- **The outline is looked for** (`hug`, `seek`). It is compared with the tapped picture directly, so that it still fits when the camera moved
+  while it was being found. When it is not found it is not drawn.
+- **A doubtful first place waits** (`seemsRight` in phone-camera.js). In the page, with quick movement right after the tap, the printed mug's label
+  came up far too large and beside it. A design is now first shown when the object there looks like what was tapped, or after 2.5 seconds.
+
+Still weak: a plain chair seat in the page (label crooked or late in some runs), mugs turned quickly, clear glass. No physical phone has been tried.
 
 ## Verification
 

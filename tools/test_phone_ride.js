@@ -48,4 +48,21 @@ const I=[1,0,0,0,1,0],turn=(a,s,dx,dy)=>{const c=Math.cos(a)*s,n=Math.sin(a)*s,x
 { // The person drags the design: that shows at once.
   const ride=new Ride(),a=design(),b=a.map((v,i)=>i%7===0?v+20/W:v),still=picture(I,I);ride.add(still,W,H,0);ride.show(a,0);ride.add(still,W,H,1);ride.put();assert.ok(far(ride.show(b,1),b,I)<.1);
 }
+{ // Nothing to see round the finger and the object growing: once its outline is known, the whole of it is looked for in the newest picture.
+  const ride=new Ride(),mesh=design(45),all=[];for(let y=-66;y<=66;y+=5)for(let x=-66;x<=66;x+=5)if(Math.hypot(x,y)<66)all.push(W/2+x,H/2+y);
+  const bare=(M,N)=>{const p=picture(M,N);for(let y=0;y<H;y++)for(let x=0;x<W;x++){const q=undo(N,x,y);if(Math.hypot(q[0]-W/2,q[1]-H/2)<48)p[y*W+x]=200;}return p;};
+  const run=side=>{ride.reset();ride.add(bare(I,I),W,H,0);ride.tap(W/2,H/2);let M=I,N=I;for(let i=1;i<=15;i++){M=after(turn(0,1,1.5,0),M);N=after(turn(.004,1.006,2.2,.5),N);ride.add(bare(M,N),W,H,i);}return far(ride.show(mesh,0,'tapped',side),mesh,N);};
+  const off=run(new Float32Array(all)),blind=run(null);assert.ok(off<1.2&&blind>3,`the outline is ${off.toFixed(2)} px off, ${blind.toFixed(2)} without looking for it`);
+}
+{ // The camera moved a lot between two pictures right after the tap: the outline is looked for, and not drawn where it does not belong.
+  const ride=new Ride(),mesh=design(45),all=[];for(let y=-66;y<=66;y+=5)for(let x=-66;x<=66;x+=5)if(Math.hypot(x,y)<66)all.push(W/2+x,H/2+y);const side=new Float32Array(all);
+  let N=turn(.15,1.1,55,-70);ride.add(picture(I,I),W,H,0);ride.tap(W/2,H/2);ride.add(picture(after(N,turn(0,1,8,3)),N),W,H,1);
+  const shown=ride.show(mesh,0,'tapped',side);assert.ok(shown,'found again');assert.ok(far(shown,mesh,N)<2,`found again ${far(shown,mesh,N).toFixed(2)} px off`);
+  const none=new Uint8Array(W*H);for(let i=0;i<none.length;i++)none[i]=100+(i*7919%97);ride.reset();ride.add(picture(I,I),W,H,0);ride.tap(W/2,H/2);ride.add(none,W,H,1);assert.equal(ride.show(mesh,0,'tapped',side),null,'and nothing is drawn when it is gone');
+}
+{ // A design whose first place is wrong is seen through, a right one is not.
+  const ride=new Ride(),seen=design().map((v,i,m)=>i%7===4?(m[i-4]+1)/2:i%7===5?(1-m[i-4])/2:v),N=turn(.05,1.05,6,4);ride.add(picture(I,I),W,H,0);ride.tap(W/2,H/2);ride.add(picture(N,N,1.1),W,H,1);
+  const at=T=>seen.map((v,i,m)=>{if(i%7>1)return v;const j=i-i%7,q=go(T,...px(m,j));return i%7?1-(q[1]+.5)/H*2:(q[0]+.5)/W*2-1;});
+  assert.ok(ride.fits(at(N),1));assert.ok(!ride.fits(at(turn(.05,1.05,40,30)),1));
+}
 console.log('phone ride: OK');

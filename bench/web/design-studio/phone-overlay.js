@@ -144,6 +144,12 @@ void main(){
     }
     return p.length>120?new Float32Array(p):null;
   }
+  /** Spots all over the tapped object, in pixels of the tapped picture, `width` across. `mask` is `wide` across. */
+  function maskSpots(mask,wide,width){
+    let all=0;for(let i=0;i<mask.length;i+=7)if(mask[i])all+=7;const k=width/wide,step=Math.max(2,Math.sqrt(all/700)),tall=mask.length/wide,p=[];
+    for(let y=step/2;y<tall;y+=step)for(let x=step/2;x<wide;x+=step)if(mask[Math.floor(y)*wide+Math.floor(x)])p.push((x+.5)*k-.5,(y+.5)*k-.5);
+    return p.length>120?new Float32Array(p):null;
+  }
   /** Triangles for a picture the size of the tapped frame, such as its outline. */
   function outlineMesh(placement,state,width,height){
     const H=carry(placement,state),[x0,y0,x1,y1]=placement.outline.box,p=8;if(!H)return new Float32Array(0);
@@ -209,5 +215,5 @@ void main(){
     for(let y=ends[0][2];y<=ends.at(-1)[2];y++)for(let x=Math.ceil(left[y]);x<=right[y];x++){out[y*width+x]=255;full++;}
     return area>.92*full?out:mask;
   }
-  return {whole,Placement,Painter,content,designMesh,sideSpots,outlineMesh,maskMesh,proportion};
+  return {whole,Placement,Painter,content,designMesh,sideSpots,maskSpots,outlineMesh,maskMesh,proportion};
 });
