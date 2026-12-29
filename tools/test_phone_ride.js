@@ -72,5 +72,12 @@ const I=[1,0,0,0,1,0],turn=(a,s,dx,dy)=>{const c=Math.cos(a)*s,n=Math.sin(a)*s,x
   for(let i=1;i<=12;i++){N=after(turn(.004,1.004,2,.5),N);ride.add(bare(N,N),W,H,i);if(i===3)ride.show(mesh,0,'tapped',new Float32Array(all));}
   const at=T=>seen.map((v,i,m)=>{if(i%7>1)return v;const j=i-i%7,q=go(T,...px(m,j));return i%7?1-(q[1]+.5)/H*2:(q[0]+.5)/W*2-1;});
   assert.ok(ride.fits(at(N),12)&&ride.gone<.05,`right place is ${ride.gone} off`);ride.fits(at(after(turn(0,1,45,0),N)),12);assert.ok(ride.gone>.35,`half a design beside is ${ride.gone} off`);
+  ride.fits(at(after(turn(0,1.6,0,0),N)),12);assert.ok(ride.gone>.35,`far too large is ${ride.gone} off`);
+}
+{ // Clear glass: what is seen in it stands still while the tracker has the glass moving on. The steady slip is learnt.
+  const run=learn=>{const ride=new Ride(),still=picture(I,I),base=design();if(!learn)ride.learn=()=>{};let worst=0;
+    for(let i=0;i<40;i++){ride.add(still,W,H,i);const j=Math.max(0,i-3)-Math.max(0,i-3)%4,shown=ride.show(run[j]||=base.map((v,k)=>k%7===0?v+2*3*j/W:v),j,'design');if(i>24)worst=Math.max(worst,Math.abs((shown[0]-base[0])*W/2-3*i));}
+    return worst;};
+  const a=run(true),b=run(false);assert.ok(a<.6*b,`${a.toFixed(1)} px behind, ${b.toFixed(1)} without learning`);
 }
 console.log('phone ride: OK');

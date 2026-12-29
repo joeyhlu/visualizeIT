@@ -13,8 +13,9 @@
   const FADE=.85;                  // how much of a correction by the tracker is still to be made up one picture later
   const LIKELY=.8;                 // how much an object found again looks like it did (1 is the same)
   const SEEK=.2;                   // how far around it is looked for otherwise, in picture heights
-  const ALIKE=.3,ASTRAY=.35;                  // how much the object under a new design must look like it did when it was tapped
+  const ALIKE=.3,ASTRAY=.35,NEAR_BY=.2;                  // how much the object under a new design must look like it did when it was tapped
   const SEEN=6;                    // steps in brightness that count as something to see
+  const LEARN=.4,SLIPS=.004;       // how fast a steady slip is learnt, and from which on it counts, in halves of the picture
   const KEEP=90;                   // pictures remembered
   const STRAY=.03;                 // how far the object may move differently from the whole picture, in picture heights
   const STIFF=1,BODY=10;                 // how much more the turn and stretch of the whole picture count than where it went, on a small part of it
@@ -121,7 +122,7 @@
 
   class Ride {
     constructor(){this.reset();}
-    reset(){this.own=null;this.found=false;this.sought=0;this.origin=null;this.side=null;this.ref=null;this.alone=false;this.steps=[];this.last=null;this.shown=null;this.off=null;this.base=null;}
+    reset(){this.slip=null;this.from=null;this.own=null;this.found=false;this.sought=0;this.origin=null;this.side=null;this.ref=null;this.alone=false;this.steps=[];this.last=null;this.shown=null;this.off=null;this.base=null;}
     /** The next camera picture, numbered `id`. */
     add(gray,w,h,id){
       const now=[{a:gray,w,h}];while(now.length<LEVELS)now.push(halve(now.at(-1)));const was=this.last;this.last=now;
@@ -148,6 +149,12 @@
       }
       this.ref={pic:now,M:SAME,age:0,spots:move(spots,M)};return M;
     }
+    /** How many pictures ago picture `id` was. */
+    age(id){const i=this.steps.findIndex(s=>s.id===id);return i<0?0:this.steps.length-1-i;}
+    /** What is seen in a clear glass is mostly what stands behind it, and goes another way than the glass. So the answers of the
+     *  tracker keep putting the design back in the same direction. From how far, `x` and `y` a picture, the next pictures learn. */
+    learn(x,y){const p=this.slip||={x:0,y:0,far:0,n:0};p.x+=LEARN*(x-p.x);p.y+=LEARN*(y-p.y);p.far+=LEARN*(Math.hypot(x,y)-p.far);p.n++;}
+    slips(){const p=this.slip,far=p?Math.hypot(p.x,p.y):0;return far>SLIPS&&far>.5*p.far&&p.n>3?p:null;}
     /** The person moved the design: the next one shows at once where it belongs. */
     put(){this.shown=this.off=null;}
     /** Until something is drawn, what lies around the tapped spot [x,y] in the newest picture is followed. */
@@ -190,15 +197,15 @@
     /** Whether the object under a design at `mesh` in picture `id`, not drawn yet, looks like it did when it was tapped. */
     fits(mesh,id){
       const M=this.since(id),now=M&&this.carry(mesh,M),like=M&&this.alike(now);this.like=like;this.gone=now?this.strays(now):null;
-      return (like===null||like>=ALIKE)&&!(this.gone>ASTRAY);
+      return this.gone!==null&&this.gone<NEAR_BY||(like===null||like>=ALIKE)&&!(this.gone>ASTRAY);
     }
     /** How far a design at `mesh` in the newest picture is from the spot that was tapped, in parts of its own size. A plain side looks
      *  the same everywhere, so the whole object is followed from the tap until the design shows. Null when it was not found. */
     strays(mesh){
-      const M=this.own?.M;if(!M)return null;
-      const {w,h}=this.last[0];let x=0,y=0,n=0,l=1e9,r=-1e9,t=1e9,b=-1e9;
-      for(let i=0;i<mesh.length;i+=7){if(mesh[i+6]<.3)continue;const X=mesh[i+4]*w-.5,Y=mesh[i+5]*h-.5,u=(mesh[i]+1)/2*w-.5,v=(1-mesh[i+1])/2*h-.5;x+=u-(M[0]*X+M[1]*Y+M[2]);y+=v-(M[3]*X+M[4]*Y+M[5]);n++;l=Math.min(l,u);r=Math.max(r,u);t=Math.min(t,v);b=Math.max(b,v);}
-      return n?Math.hypot(x,y)/n/Math.max(8,Math.sqrt((r-l)*(b-t))):null;
+      const M=this.own?.M;if(!M)return null;const {w,h}=this.last[0],A=[],B=[];
+      for(let i=0;i<mesh.length;i+=7){if(mesh[i+6]<.3)continue;const X=mesh[i+4]*w-.5,Y=mesh[i+5]*h-.5;A.push([(mesh[i]+1)/2*w-.5,(1-mesh[i+1])/2*h-.5]);B.push([M[0]*X+M[1]*Y+M[2],M[3]*X+M[4]*Y+M[5]]);}
+      if(!A.length)return null;const mid=P=>[0,1].map(k=>P.reduce((s,p)=>s+p[k],0)/P.length),wide=(P,m)=>Math.sqrt(P.reduce((s,p)=>s+(p[0]-m[0])**2+(p[1]-m[1])**2,0)/P.length),a=mid(A),b=mid(B),size=wide(A,a),due=wide(B,b);
+      return Math.max(Math.hypot(a[0]-b[0],a[1]-b[1])/Math.max(8,2.4*size),Math.abs(Math.log(Math.max(1,size)/Math.max(1,due))));
     }
     /** How much the object under the drawn `mesh` looks like what the design was put on in the tapped picture, from -1 to 1.
      *  Null when there is hardly anything to see there. */
@@ -216,12 +223,17 @@
     show(mesh,id,what='design',side=null){
       if(this.what!==what){this.what=what;this.shown=this.off=this.base=null;}
       if(what==='tapped'&&side&&this.at!==this.steps.at(-1)?.id)this.found=this.hug(side,id);const M=this.since(id);if(!M){this.shown=this.off=this.side=null;return null;}this.alone=false;
-      const out=this.carry(mesh,M),step=this.steps.at(-1),n=mesh.length/7,again=this.at===step.id;
-            if(this.shown?.length===mesh.length&&step.M){
-        if(this.base!==mesh){const due=again?this.shown:this.carry(this.shown,step.M);this.off=new Float32Array(2*n);for(let i=0;i<n;i++){this.off[2*i]=due[7*i]-out[7*i];this.off[2*i+1]=due[7*i+1]-out[7*i+1];}}
+      const out=this.carry(mesh,M),step=this.steps.at(-1),n=mesh.length/7,again=this.at===step.id,age=this.age(id),slip=what==='design'&&this.slips();
+      if(slip)for(let i=0;i<n;i++){out[7*i]-=slip.x*age;out[7*i+1]-=slip.y*age;}
+      if(this.shown?.length===mesh.length&&step.M){
+        if(this.base!==mesh){
+          const due=again?this.shown:this.carry(this.shown,step.M),old=this.off,ago=this.age(this.from)-age;this.off=new Float32Array(2*n);let x=0,y=0;
+          for(let i=0;i<2*n;i++){const j=7*(i>>1)+i%2,o=this.off[i]=due[j]-out[j],more=(o-(old?old[i]:0))/n;if(i%2)y+=more;else x+=more;}
+          if(what==='design'&&ago>0)this.learn(x/ago,y/ago);
+        }
         if(this.off)for(let i=0;i<n;i++){if(!again){this.off[2*i]*=FADE;this.off[2*i+1]*=FADE;}out[7*i]+=this.off[2*i];out[7*i+1]+=this.off[2*i+1];}
       }else this.off=null;
-      if(this.base!==mesh)this.side=side&&move(side,M);this.base=mesh;this.at=step.id;this.shown=out;return what==='tapped'&&side&&!this.found?null:out;
+      if(this.base!==mesh)this.side=side&&move(side,M);this.base=mesh;this.from=id;this.at=step.id;this.shown=out;return what==='tapped'&&side&&!this.found?null:out;
     }
   }
   return {Ride,align,shift,halve,LEVELS};

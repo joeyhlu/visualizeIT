@@ -781,7 +781,7 @@
     }
     const {x,half,deep,top,off,side,foot,base}=found,k=step*width/wide,to=(p,q)=>[(mid[0]+p*axis[1]+q*axis[0])*k,(mid[1]-p*axis[0]+q*axis[1])*k];
     const sure=off<.015&&deep>.22*half&&foot-top<3.6*half&&base>.56*half;       // a tall thing with a domed top is no cup, and a bowl has no straight side
-    return {axis,sure,near:!sure&&off<.026&&deep>.22*half&&foot-top<3.6*half&&base>.56*half,top:to(x,top),at:to(x,top+2*deep),deep:deep/half,off,left:to(x-side,(top+deep+foot)/2),right:to(x+side,(top+deep+foot)/2),foot:to(x,foot)};
+    return {axis,sure,near:!sure&&off<.026&&deep>.22*half&&foot-top<4*half&&base>.56*half,top:to(x,top),at:to(x,top+2*deep),deep:deep/half,off,left:to(x-side,(top+deep+foot)/2),right:to(x+side,(top+deep+foot)/2),foot:to(x,foot)};
   }
   function rimAlong(spots,[cx,cy],[a,b]){
     const P=spots.map(([x,y])=>[(x-cx)*b-(y-cy)*a,(x-cx)*a+(y-cy)*b]);let top=Infinity;for(const p of P)top=Math.min(top,p[1]);

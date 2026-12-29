@@ -29,7 +29,7 @@
   const trackingContext=tracking.getContext('2d',{willReadFrequently:true});
   const Overlay=root.PhoneOverlay,tracker=root.PhoneTrackerClient?new root.PhoneTrackerClient():null;
   const pictures=new Map();let outlining=null;         // small pictures of key frames, for more outlines of the object
-  const DISPLAY_EDGE=960,TRACK_EDGE=480,PICTURE_EDGE=640,PICTURES=24,FRESH_MS=700,OLDEST=600,LONGEST=3000,SEEN=700,GONE=300,DOUBT=2500,HISTORY_LIMIT=6,TRACE_LIMIT=32;
+  const DISPLAY_EDGE=960,TRACK_EDGE=480,PICTURE_EDGE=640,PICTURES=24,FRESH_MS=700,OLDEST=600,LONGEST=3000,SEEN=700,GONE=300,DOUBT=2500,STEADY=400,HISTORY_LIMIT=6,TRACE_LIMIT=32;
   // Limits reported with diagnostics.
   const QUALITY_GATES=Object.freeze({freshMs:FRESH_MS,sourceMaxEdge:DISPLAY_EDGE,trackerMaxEdge:TRACK_EDGE,startupWatchdogMs:1500,tickIntervalMs:14});
   // The tracker gives up only for these; anything else it recovers from by itself.
@@ -462,7 +462,7 @@
         // It fades out while newer outlines have the object somewhere else.
         seen=Math.max(0,Math.min(1,seen+(trackingResult.beside?-.2:.2)));if(mesh&&seen)painter.draw('design',mesh,{mask:'mask',light:gain,lean,scene:lamp,opacity:seen*placement.opacity/100});
       }
-      else if(trackingResult.ready!==false&&!doubted||!drawTapped()){
+      else if(trackingResult.ready!==false&&!doubted||!drawTapped()&&!tapped){
         if(traced?.of!==trackingResult)traced={of:trackingResult,mesh:Overlay.outlineMesh(placed,where,w,h)};
         const mesh=ride.show(traced.mesh,trackingResult.timestamp,'outline');if(mesh)painter.draw('outline',mesh);
       }
@@ -478,7 +478,10 @@
   function seemsRight(){
     if(doubted?.result===trackingResult)return false;
     if(ride.fits(Overlay.designMesh(placed,trackingResult.state,tracking.width,tracking.height,placement,artBounds),trackingResult.timestamp)){doubted=null;return true;}
-    if(!doubted)trace('place-doubted',{like:+(ride.like||0).toFixed(2),gone:+(ride.gone||0).toFixed(2)});const since=doubted?.since??performance.now();doubted={since,result:trackingResult};return performance.now()-since>DOUBT;
+    if(!doubted)trace('place-doubted',{like:+(ride.like||0).toFixed(2),gone:+(ride.gone||0).toFixed(2)});const now=performance.now(),since=doubted?.since??now,r=trackingResult.surface.radius;
+    // A glass shows what is behind it, so its look says nothing. Something round that the room has measured the same for a while is right.
+    const same=trackingResult.by==='room'&&r&&Math.abs(r/doubted?.r-1)<.05,steady=same?doubted.steady:now;
+    doubted={since,result:trackingResult,r,steady};return now-since>DOUBT||now-steady>STEADY;
   }
   /** The outline just as it was found, carried along from the tapped picture. It is there before the tracker knows the shape and
    *  place of the object, and fits better than a first guess of them. It goes again before it could drift off. */

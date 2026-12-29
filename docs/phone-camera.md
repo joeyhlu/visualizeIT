@@ -693,7 +693,23 @@ Later that day the chair in the page, a plain seat with a shadow passing over it
 
 After that 9 of 9 runs kept the label on the seat, in one of them a little off centre. It shows up to two seconds later in some runs.
 
-Still weak: how late the label shows on a plain chair seat, mugs turned quickly, clear glass. No physical phone has been tried.
+The same evening, printed mug, clear glass and the slow start on a plain seat:
+
+- **Printed mug.** The table above compares the label with what lies under it, a blank and shiny patch on that mug. Against the
+  print on the whole front of the mug, in the same pictures, it wanders 2.7 pixels over six pictures and the recorded version 2.3. The
+  quickest part of the turn could not be measured that way; by eye the label keeps its place next to the lettering there.
+- **Clear glass.** What is seen in it is what stands behind, so the ride went the wrong way and every answer put the label back.
+  That steady slip is learnt now (`learn`): on a tumbler the worst tenth of the corrections went from 33 to 16 pixels, on opaque things nothing changed.
+  The look of a glass says nothing about its place either, so a round shape that the room has measured the same for .4 seconds is
+  believed (`STEADY`). An outline that is not found again is not drawn beside the glass any more.
+- **Clear mug with a handle.** In the page it was taken for flat and the label lay on the counter. Its rim was a hair too far
+  above its foot for the rule that finds one (`near`). In 4 of 4 runs the label is on the glass now. None of 211 other outlines is judged differently.
+- **Plain seat.** When the whole object, followed from the tap, agrees in place and size, the label does not wait for the look of the
+  seat (`NEAR_BY`). It shows 1.6 to 2.3 seconds after the tap instead of up to 4, right in 8 of 8 runs.
+
+Still weak: on tumblers and clear mugs the label shows only 2.5 to 4 seconds after the tap, and on a wine glass and a small crystal glass
+it is hardly seen, because the tapped side has turned away by then. A clear glass has no marks of its own, so its shape has to
+come from its outline seen from several sides. No physical phone has been tried.
 
 ## Verification
 
