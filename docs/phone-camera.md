@@ -667,10 +667,10 @@ against the undrawn object below it over 6 pictures, typical, in pixels of 1080:
 | laptop | 4.1 | 5.0 | 2.7 |
 
 The last two are read with care: on the mug the number changes by a few pixels from run to run, and on the bright, empty screen flow has little to go by.
-Between two answers the ride there is now 7.5 pixels from the screen's own four edges at the most distant corner, before 13.
+There the ride is typically 7.5 pixels from the screen's own four edges at the worst corner. With only the area under the label it was 13.
 
 - **No pull from the background** (`HOLD`, `STIFF`). The ride leaned on how the whole picture moved. An object that is walked around moves
-  differently, so the label lagged by up to a tenth of every movement. Now that only counts where there is nothing to see.
+  differently, so the label was pulled along with the background. Now that only counts where there is nothing to see.
 - **Compared with some pictures ago** (`lock`). Small errors from picture to picture add up, so the object is also compared with how it looked up to 15
   pictures ago.
 - **One smoothing, not two.** `Settle` smoothed the answers in the tracker's rhythm and the ride did so again in the camera's. The first one
