@@ -54,8 +54,10 @@ class PhoneStaticTests(unittest.TestCase):
         self.assertIn(b'id="start"', body)
         scripts = re.findall(rb'(?:src|href)="([^"#]+)"', body)
         self.assertIn(b'phone-overlay.js', scripts)
+        self.assertIn(b'phone-light.js', scripts)
+        self.assertIn(b'phone-ride.js', scripts)
         for name in {*scripts, b'phone-segment-worker.js', b'phone-track-worker.js', b'phone-tracker.js',
-                     b'phone-map-worker.js', b'phone-scene.js', b'phone-live.js'} - {b'./'}:
+                     b'phone-map-worker.js', b'phone-scene.js', b'phone-grip.js', b'phone-panel.js', b'phone-live.js'} - {b'./'}:
             self.assertFalse(name.startswith(b'/'), 'paths stay relative so that the page can be hosted under a folder')
             self.assertEqual(self.get(server, '/' + name.decode())[0], 200, name)
         self.assertNotIn("'unsafe-eval'", headers['Content-Security-Policy'])
@@ -135,7 +137,7 @@ class PhoneStaticTests(unittest.TestCase):
         with patch.object(runtime, 'RUNTIME', copies), patch.object(runtime, 'prepare'):
             site, _ = build_phone_site.build(self.root / 'site')
             first = (site / 'phone-offline.js').read_text()
-            (copies / 'opencv.js').write_bytes(b'changed')
+            (copies / 'opencv-simd.js').write_bytes(b'changed')
             build_phone_site.build(site)
             other = self.root / 'other'
             other.mkdir()

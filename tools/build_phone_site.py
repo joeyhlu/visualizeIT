@@ -41,7 +41,7 @@ def build(output):
     for name in phone_runtime.ASSETS:
         files['phone-runtime/' + name] = (phone_runtime.RUNTIME / name).read_bytes()
     # The spare copy for browsers without SIMD is fetched only when needed.
-    keep = sorted(name for name in files if 'nosimd' not in name)
+    keep = sorted(name for name in files if 'nosimd' not in name and name != 'phone-runtime/opencv.js')
     version = hashlib.sha256(b''.join(hashlib.sha256(name.encode() + files[name]).digest() for name in keep)).hexdigest()[:16]
     worker = (SOURCE / MARKER).read_text('utf-8')
     files[MARKER] = worker.replace('__VERSION__', version).replace("['__FILES__']", json.dumps(['./', *keep])).encode()

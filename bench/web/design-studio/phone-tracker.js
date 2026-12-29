@@ -46,7 +46,7 @@
     }
 
     /** `mask` belongs to the tapped frame. `shape` is auto, flat or round. */
-    setMask({mask,width,height,point,shape='auto'}){
+    setMask({mask,width,height,point,shape='auto',likely=null,body=null}){
       if(!this.first)return this.fail('not-started');
       const cv=this.cv,big=new cv.Mat(height,width,cv.CV_8UC1),region=new cv.Mat();
       big.data.set(mask);cv.resize(big,region,new cv.Size(this.width,this.height),0,0,cv.INTER_AREA);cv.threshold(region,region,127,255,cv.THRESH_BINARY);big.delete();
@@ -54,12 +54,21 @@
       this.region=new Uint8Array(region.data);this.whole=this.region;
       const outline=describe(cv,region,point?[point.x*this.width,point.y*this.height]:null);region.delete();
       if(!outline){inner.delete();return this.fail('empty-mask');}
+      // The long direction of a mug runs aslant through its handle. `body` has the sides without it, and its true axis.
+      if(body&&!outline.quad){
+        const [a,b]=outline.axis=body.axis,m=[0,1].map(i=>(body.left[i]+body.right[i])/2),wide=Math.hypot(body.right[0]-body.left[0],body.right[1]-body.left[1])/2,k=(outline.point[0]-m[0])*a+(outline.point[1]-m[1])*b,q=[m[0]+k*a,m[1]+k*b];
+        // Most cups widen towards the top, so the width is taken where it was tapped, on the side without a handle.
+        const run=way=>{let n=0;for(;n<2*wide;n++){const x=Math.round(q[0]-way*n*b),y=Math.round(q[1]+way*n*a);if(x<0||y<0||x>=this.width||y>=this.height)return Infinity;if(!this.region[y*this.width+x])break;}return n-.5;},here=Math.min(run(-1),run(1)),half=body.rim&&here>.6*wide&&here<1.6*wide?here:wide;
+        outline.left=[q[0]-half*b,q[1]+half*a];outline.right=[q[0]+half*b,q[1]-half*a];outline.open=true;
+      }
       if(!outline.quad)outline.across=squareTo(cv,this.first,outline,this.region);
       this.outline=outline;this.forced=shape==='flat'?'plane':shape==='round'?'cylinder':null;
       this.choices=candidates(outline,this.width,this.height);
       const round=this.choices.filter(s=>s.kind==='cylinder');
       // Any object looks flat over a small movement, so start there and let its movement tell.
-      this.surface=this.forced==='cylinder'&&round.length?round[0]:this.choices[0];
+      // `likely` is a lean read from the outline of something that looks round: begin with that, and let the print decide.
+      const first=this.forced!=='plane'&&round.length&&Number.isFinite(likely)?leaning(outline,this.width,this.height,likely):null;if(first)this.choices.push(first);
+      this.surface=first||(this.forced==='cylinder'&&round.length?round[0]:this.choices[0]);
       this.settled=this.forced==='plane'||!round.length;
       const pixels=this.corners(this.first,inner,POINTS,5),view=this.describe(this.first,inner);inner.delete();
       this.views=[{gray:copy(cv,this.first),state:this.surface.start,pixels,...view}];
@@ -110,19 +119,20 @@
         }
       }
       previous.delete();
-      if(this.lost)this.find();
+      if(this.lost&&!this.patient)this.find();       // `patient`: there is no time for a long search now
       return this.result();
     }
 
     // ------------------------------------------------------------ steps
+    // `swing`, when set from outside, is about how far the whole picture went since the one before.
     follow(previous,next){
-      const {to,ok}=this.track(previous,next,this.chain.map(c=>c.at),this.window,3);
+      const {to,ok}=this.track(previous,next,this.chain.map(c=>c.at),this.window,3,this.swing);
       this.chain=this.chain.map((c,i)=>({from:c.from,at:to[i],ok:ok[i]&&alike(previous,next,c.at,to[i])>.6})).filter(c=>c.ok);
     }
     flow(previous,next){
       const view=this.nearest(this.state),{uvs,pixels}=this.visible(view,this.state);
       if(uvs.length<8)return null;
-      const {to,ok}=this.track(previous,next,pixels,this.window,3),keep=ok.map((v,i)=>v?i:-1).filter(i=>i>=0);
+      const {to,ok}=this.track(previous,next,pixels,this.window,3,this.swing),keep=ok.map((v,i)=>v?i:-1).filter(i=>i>=0);
       return keep.length<8?null:this.fit(keep.map(i=>uvs[i]),keep.map(i=>to[i]),this.state);
     }
     /** Steps 2 and 3. On success the state is final for this frame. */
@@ -147,7 +157,7 @@
       const {fit,view}=best;
       this.state=fit.state;this.matches=fit.count;this.share=best.share;this.held=0;this.lost=false;this.search=0;this.reason='tracking';
       this.gain+=(Math.min(1.6,Math.max(.4,best.light))-this.gain)*.3;
-      if(this.chain)this.learnShape(best.share);
+      if(this.chain&&!this.patient)this.learnShape(best.share);
       this.learnView(best);
       return true;
     }
@@ -373,9 +383,9 @@
         if(a.distance<64&&a.distance<.8*b.distance&&(index||view.marks[a.queryIdx])&&!used.has(a.trainIdx)){used.add(a.trainIdx);out.push([index?a.queryIdx:view.marks[a.queryIdx],now.keys[a.trainIdx]]);}}pair.delete();}
       m.delete();return out;
     }
-    track(a,b,points,window,levels){
+    track(a,b,points,window,levels,hint=null){
       if(!points.length)return {to:[],ok:[]};
-      const cv=this.cv,p=cv.matFromArray(points.length,1,cv.CV_32FC2,points.flat()),q=copy(cv,p),status=new cv.Mat(),err=new cv.Mat();
+      const cv=this.cv,p=cv.matFromArray(points.length,1,cv.CV_32FC2,points.flat()),q=hint?cv.matFromArray(points.length,1,cv.CV_32FC2,points.flatMap(([x,y])=>[x+hint[0],y+hint[1]])):copy(cv,p),status=new cv.Mat(),err=new cv.Mat();
       cv.calcOpticalFlowPyrLK(a,b,p,q,status,err,window,levels,this.criteria,cv.OPTFLOW_USE_INITIAL_FLOW,1e-4);
       const to=[],ok=[];for(let i=0;i<points.length;i++){const x=q.data32F[i*2],y=q.data32F[i*2+1];to.push([x,y]);ok.push(!!status.data[i]&&x>5&&y>5&&x<this.width-6&&y<this.height-6);}
       for(const o of [p,q,status,err])o.delete();return {to,ok};
